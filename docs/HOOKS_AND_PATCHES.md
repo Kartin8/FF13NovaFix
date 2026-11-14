@@ -85,6 +85,10 @@ Files: [`factory_hooks.cpp`](../src/d3d9/device/factory_hooks.cpp), [`device_hoo
 
 ## XIII
 
+**Audio filter hang**
+- D `0x8FB350`, R `0x8FB3CB`: replace the blocking XAudio2 filter readback with the native setter and skip values already accepted for the current voice
+- D `0x8F91A0`: clear the cached filter when the game releases a voice
+
 **Frame pacing**
 - Writes: B5 `0xA8D65F`
 - Refs:

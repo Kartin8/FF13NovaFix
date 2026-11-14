@@ -1,4 +1,4 @@
-#include "game/shared/ui/scissor_fix.h"
+#include "game/titles/ff13/ui/scissor_fix.h"
 
 #include "diagnostics/log.h"
 #include "game/core/game_profile.h"
@@ -94,8 +94,9 @@ ScopedBypass::~ScopedBypass() {
     if (g_bypassDepth > 0) --g_bypassDepth;
 }
 
-void Initialize() {
+bool Initialize() {
     InitOnceExecuteOnce(&g_initializeOnce, &Initialize, nullptr, nullptr);
+    return g_supported;
 }
 
 void Pump() {

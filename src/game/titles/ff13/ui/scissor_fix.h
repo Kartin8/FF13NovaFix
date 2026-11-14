@@ -11,7 +11,7 @@ public:
     ScopedBypass& operator=(const ScopedBypass&) = delete;
 };
 
-void Initialize();
+bool Initialize();
 void Pump();
 bool IsActive();
 bool ShouldTransformCurrentThread();
