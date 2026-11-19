@@ -45,6 +45,7 @@ static_assert(sizeof(CallbackBase) == 12u);
 
 using SteamUtilsFn = void* (__cdecl*)();
 using RegisterCallbackFn = void (__cdecl*)(CallbackBase*, int);
+using UnregisterCallbackFn = void (__cdecl*)(CallbackBase*);
 using ShowGamepadTextInputFn = bool (__cdecl*)(
     void*, int, int, const char*, std::uint32_t, const char*);
 using GetEnteredGamepadTextLengthFn = std::uint32_t (__cdecl*)(void*);
@@ -54,6 +55,7 @@ using GetEnteredGamepadTextInputFn = bool (__cdecl*)(
 struct Api {
     void* utils{};
     RegisterCallbackFn registerCallback{};
+    UnregisterCallbackFn unregisterCallback{};
     ShowGamepadTextInputFn showGamepadTextInput{};
     GetEnteredGamepadTextLengthFn enteredTextLength{};
     GetEnteredGamepadTextInputFn enteredText{};
@@ -113,6 +115,15 @@ class DismissedCallback final : public CallbackBase {
 public:
     DismissedCallback() {
         callback = kGamepadTextInputDismissedCallback;
+    }
+
+    ~DismissedCallback() {
+        if (!g_callbackRegistered) return;
+        const UnregisterCallbackFn unregister = g_api.unregisterCallback;
+        g_callbackRegistered = false;
+        if (unregister && GetModuleHandleW(L"steam_api.dll")) {
+            guarded_call::Run([&] { unregister(this); });
+        }
     }
 
     void Run(void* parameter) override {
@@ -187,6 +198,8 @@ bool ResolveApiLocked() {
     Api api;
     api.registerCallback = Export<RegisterCallbackFn>(
         module, "SteamAPI_RegisterCallback");
+    api.unregisterCallback = Export<UnregisterCallbackFn>(
+        module, "SteamAPI_UnregisterCallback");
     api.showGamepadTextInput = Export<ShowGamepadTextInputFn>(
         module, "SteamAPI_ISteamUtils_ShowGamepadTextInput");
     api.enteredTextLength = Export<GetEnteredGamepadTextLengthFn>(

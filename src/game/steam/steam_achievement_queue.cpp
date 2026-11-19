@@ -1,7 +1,7 @@
 #include "game/steam/steam_achievement_queue.h"
 
 #include "diagnostics/log.h"
-#include "game/steam/steam_pending_journals.h"
+#include "game/steam/steam_save_files.h"
 
 #include <windows.h>
 
@@ -24,12 +24,11 @@ std::atomic_bool g_loaded{};
 bool g_persistFailureLogged{};
 
 bool ValidIdentifier(std::string_view name) {
-    return !name.empty() && name.size() <= 63 &&
+    return !name.empty() && name.size() <= 63u &&
            name.rfind("ACV_", 0) == 0;
 }
 
-bool Contains(const std::vector<std::string>& values,
-              std::string_view name) {
+bool Contains(const std::vector<std::string>& values, std::string_view name) {
     return std::find(values.begin(), values.end(), name) != values.end();
 }
 
@@ -48,16 +47,17 @@ void LoadOnce() {
     if (g_loaded.exchange(true, std::memory_order_acq_rel)) return;
     AcquireSRWLockExclusive(&g_lock);
     pending_journals::LoadAchievements(g_pending);
+    const std::size_t before = g_pending.size();
     g_pending.erase(
         std::remove_if(g_pending.begin(), g_pending.end(),
                        [](const std::string& name) {
                            return !ValidIdentifier(name);
                        }),
         g_pending.end());
-    PersistLocked();
+    if (g_pending.size() != before) PersistLocked();
     const std::size_t loaded = g_pending.size();
     ReleaseSRWLockExclusive(&g_lock);
-    if (loaded != 0) {
+    if (loaded != 0u) {
         Log("Loaded %u deferred Steam achievement(s)",
             static_cast<unsigned>(loaded));
     }
@@ -76,7 +76,7 @@ void Queue(std::string_view name) {
         }
         g_pending.emplace_back(name);
         PersistLocked();
-        Log("Steam achievement queued: %.*s",
+        Log("Steam achievement deferred offline: %.*s",
             static_cast<int>(name.size()), name.data());
     }
     ReleaseSRWLockExclusive(&g_lock);

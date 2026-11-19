@@ -2,7 +2,7 @@
 
 namespace novafix::game::steam_cloud {
 
-void InstallEarly();
+bool InstallEarly();
 bool InstallationViable();
 void Pump();
 
