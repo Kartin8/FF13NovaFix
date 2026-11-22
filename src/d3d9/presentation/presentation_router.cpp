@@ -2,7 +2,6 @@
 
 #include "diagnostics/log.h"
 #include "compat/compatibility.h"
-#include "d3d9/device/device_recovery_policy.h"
 #include "d3d9/device/redundant_state_filter.h"
 #include "display/display_profile.h"
 #include "game/core/features.h"
@@ -11,7 +10,6 @@
 #include "game/shared/ui/startup_module_notification.h"
 #include "notifications/sounds.h"
 #include "overlay/overlay.h"
-#include "patch/integrity_monitor.h"
 #include "performance/frame_limiter.h"
 #include "performance/frame_metrics.h"
 #include "performance/scheduling_stability.h"
@@ -53,8 +51,7 @@ bool Begin(IDirect3DDevice9* device, HWND window, Path path) {
         title == game::Title::FinalFantasyXIII;
     const HRESULT cooperativeResult = conservativeRecovery
         ? device->TestCooperativeLevel() : D3D_OK;
-    if (device_recovery::SuspendNovaFixWork(
-            conservativeRecovery, cooperativeResult)) {
+    if (conservativeRecovery && cooperativeResult != D3D_OK) {
         if (!g_ff13DeviceWorkSuspended.exchange(
                 true, std::memory_order_acq_rel)) {
             Log("XIII D3D9 work suspended while the device is lost: result=0x%08lX",
@@ -78,7 +75,6 @@ bool Begin(IDirect3DDevice9* device, HWND window, Path path) {
         compat::compatibility::AllowsNovaFixChanges();
     if (compatibilityAllowsChanges) performance::PumpSchedulingStability();
     game::features::Pump();
-    patch::integrity_monitor::PumpFallback();
     // LR Snapshot capture must run before NovaFix draws its own UI
     if (title == game::Title::LightningReturns) {
         game::lr_snapshot::OnPresent(device);
@@ -98,6 +94,10 @@ void End(HRESULT result) {
     }
     performance::EndFrame(result);
     g_insidePresent = false;
+}
+
+void ResetPath() {
+    g_selectedPath.store(SelectedPath::None, std::memory_order_release);
 }
 
 } // namespace novafix::d3d9::presentation

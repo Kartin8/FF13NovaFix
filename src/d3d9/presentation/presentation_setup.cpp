@@ -3,7 +3,6 @@
 #include "diagnostics/log.h"
 #include "compat/compatibility.h"
 #include "display/display_profile.h"
-#include "display/presentation_policy.h"
 #include "game/core/game_profile.h"
 #include "settings/graphics_settings.h"
 #include "settings/performance_settings.h"
@@ -42,6 +41,31 @@ unsigned ResolveRefreshRate(
     return 0;
 }
 
+void ApplyPresentationPolicy(D3DPRESENT_PARAMETERS& parameters,
+                             const settings::PerformanceSettings& settings,
+                             unsigned resolvedRefreshRate) {
+    switch (settings.vsyncMode) {
+    case settings::VSyncMode::GameDefault:
+        break;
+    case settings::VSyncMode::Off:
+        parameters.PresentationInterval = D3DPRESENT_INTERVAL_IMMEDIATE;
+        break;
+    case settings::VSyncMode::On:
+        parameters.PresentationInterval = D3DPRESENT_INTERVAL_ONE;
+        break;
+    }
+
+    parameters.FullScreen_RefreshRateInHz =
+        parameters.Windowed ? 0u : resolvedRefreshRate;
+
+    if (settings.tripleBuffering == settings::TripleBufferingMode::On) {
+        parameters.BackBufferCount = 2;
+        parameters.SwapEffect = D3DSWAPEFFECT_DISCARD;
+    } else if (settings.tripleBuffering == settings::TripleBufferingMode::Off) {
+        parameters.BackBufferCount = 1;
+    }
+}
+
 void ApplyRuntimePolicy(
     IDirect3D9* d3d, UINT adapter, D3DPRESENT_PARAMETERS* parameters) {
     if (!parameters || parameters->BackBufferWidth < 640 ||
@@ -68,7 +92,7 @@ void ApplyRuntimePolicy(
     const D3DSWAPEFFECT oldSwap = parameters->SwapEffect;
     const unsigned refresh = ResolveRefreshRate(
         d3d, adapter, *parameters, profile.refreshRate);
-    display::ApplyPresentationPolicy(*parameters, profile, {refresh});
+    ApplyPresentationPolicy(*parameters, profile, refresh);
     Log("Presentation policy applied: windowed=%d interval=%u->%u buffers=%u->%u swap=%u->%u refresh=%u",
         parameters->Windowed, oldInterval, parameters->PresentationInterval,
         oldBuffers, parameters->BackBufferCount,

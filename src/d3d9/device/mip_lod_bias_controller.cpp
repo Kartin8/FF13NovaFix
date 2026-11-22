@@ -1,7 +1,5 @@
 #include "d3d9/device/mip_lod_bias_controller.h"
 
-#include "display/texture_policy.h"
-
 #include <d3d9.h>
 
 #include <algorithm>
@@ -31,7 +29,6 @@ std::atomic<std::uint32_t> g_minimumBiasBits{0};
 std::atomic<bool> g_applyPending{false};
 std::array<std::array<std::atomic<std::uint32_t>, kTrackedStateCount>,
            kSamplerCount> g_nativeState{};
-thread_local bool g_applyingPendingState = false;
 
 float Normalize(float value) {
     return std::isfinite(value) ? std::clamp(value, -1.0f, 1.0f) : 0.0f;
@@ -43,16 +40,6 @@ unsigned NormalizeAnisotropy(unsigned value) {
         if (value == candidate) return value;
     }
     return 0u;
-}
-
-int TrackedStateIndex(std::uint32_t type) {
-    switch (type) {
-    case kMinFilter: return 0;
-    case kMipFilter: return 1;
-    case kMipMapLodBias: return 2;
-    case kMaxAnisotropy: return 3;
-    default: return -1;
-    }
 }
 
 std::uint32_t MakePolicy(bool enabled, bool clampMipBias,
@@ -83,9 +70,12 @@ std::uint32_t Adjust(std::uint32_t type, std::uint32_t value,
             ? D3DTEXF_LINEAR : value;
     case kMipMapLodBias:
         if (anisotropy > 1u && (policy & kClampMipBias) != 0u) {
-            return display::texture_policy::ClampNegativeMipLodBias(
-                type, value, std::bit_cast<float>(
-                    g_minimumBiasBits.load(std::memory_order_relaxed)));
+            const float bias = std::bit_cast<float>(value);
+            const float minimumBias = std::bit_cast<float>(
+                g_minimumBiasBits.load(std::memory_order_relaxed));
+            if (bias < 0.0f && bias < minimumBias) {
+                return std::bit_cast<std::uint32_t>(minimumBias);
+            }
         }
         return value;
     default:
@@ -94,6 +84,10 @@ std::uint32_t Adjust(std::uint32_t type, std::uint32_t value,
 }
 
 } // namespace
+
+volatile long g_adjustEnabledFast = 0;
+volatile long g_policyVersionFast = 1;
+volatile long g_applyingPendingStateFast = 0;
 
 void Configure(bool enabled, bool clampXiii2MipBias,
                unsigned anisotropy, float minimumBias) {
@@ -104,6 +98,7 @@ void Configure(bool enabled, bool clampXiii2MipBias,
     g_policy.store(
         MakePolicy(enabled, clampXiii2MipBias, normalizedAnisotropy),
         std::memory_order_release);
+    InterlockedExchange(&g_adjustEnabledFast, enabled ? 1L : 0L);
     ResetSamplerCache();
 }
 
@@ -122,22 +117,31 @@ void Preview(unsigned anisotropy, float minimumBias) {
     const std::uint32_t oldPolicy =
         g_policy.exchange(newPolicy, std::memory_order_release);
     if (oldPolicy != newPolicy || oldBiasBits != newBiasBits) {
+        InterlockedIncrement(&g_policyVersionFast);
         g_applyPending.store(true, std::memory_order_release);
+    }
+}
+
+std::size_t TrackedStateIndex(std::uint32_t type) {
+    switch (type) {
+    case kMinFilter: return 0u;
+    case kMipFilter: return 1u;
+    case kMipMapLodBias: return 2u;
+    case kMaxAnisotropy: return 3u;
+    default: return kTrackedStateCount;
     }
 }
 
 std::uint32_t AdjustSamplerState(std::uint32_t sampler, std::uint32_t type,
                                  std::uint32_t value) {
-    if (g_applyingPendingState) {
-        return value;
-    }
     const std::uint32_t policy = g_policy.load(std::memory_order_relaxed);
     if ((policy & kEnabled) == 0u) return value;
 
-    const int stateIndex = TrackedStateIndex(type);
-    if (sampler < kSamplerCount && stateIndex >= 0) {
-        auto& native =
-            g_nativeState[sampler][static_cast<std::size_t>(stateIndex)];
+    const std::size_t stateIndex = TrackedStateIndex(type);
+    if (stateIndex == kTrackedStateCount) return value;
+
+    if (sampler < kSamplerCount) {
+        auto& native = g_nativeState[sampler][stateIndex];
         if (native.load(std::memory_order_relaxed) != value) {
             native.store(value, std::memory_order_relaxed);
         }
@@ -160,7 +164,8 @@ void ApplyPendingState(IDirect3DDevice9* device) {
         D3DSAMP_MIPMAPLODBIAS,
         D3DSAMP_MAXANISOTROPY,
     };
-    g_applyingPendingState = true;
+    g_applyingPendingStateFast = 1;
+    MemoryBarrier();
     for (std::uint32_t sampler = 0; sampler < kSamplerCount; ++sampler) {
         for (std::size_t index = 0; index < kTrackedStateCount; ++index) {
             const std::uint32_t native =
@@ -173,7 +178,7 @@ void ApplyPendingState(IDirect3DDevice9* device) {
                        policy));
         }
     }
-    g_applyingPendingState = false;
+    g_applyingPendingStateFast = 0;
 }
 
 void ResetSamplerCache() {
@@ -182,6 +187,7 @@ void ResetSamplerCache() {
             state.store(kUnseen, std::memory_order_relaxed);
         }
     }
+    InterlockedIncrement(&g_policyVersionFast);
     g_applyPending.store(false, std::memory_order_release);
 }
 

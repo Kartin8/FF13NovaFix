@@ -2,9 +2,7 @@
 
 #include "diagnostics/hook_profiler.h"
 #include "diagnostics/log.h"
-#include "d3d9/device/mip_lod_bias_controller.h"
 #include "d3d9/presentation/presentation_router.h"
-#include "game/shared/timing/cutscene_terminal_frame.h"
 
 #include <d3d9.h>
 
@@ -13,6 +11,11 @@
 #include <new>
 #include <vector>
 
+// Keep a COM proxy instead of patching CBaseSwapChain::vtable[3]:
+// Steam's gameoverlayrenderer.dll inline-hooks CBaseSwapChain::Present AND
+// re-hooks whatever function pointer sits in vtable[3] into its single global
+// trampoline, creating SwapChainPresentHook -> d3d9!Present -> Steam ->
+// SwapChainPresentHook infinite recursion (stack overflow).
 namespace novafix::d3d9::swap_chain {
 namespace {
 
@@ -28,17 +31,9 @@ SRWLOCK g_cacheLock = SRWLOCK_INIT;
 
 class Proxy final : public IDirect3DSwapChain9Ex {
 public:
-    Proxy(IDirect3DSwapChain9* real, IDirect3DDevice9* device, HWND window,
-          bool extended)
-        : real_(real), device_(device), window_(window) {
-        if (extended) {
-            void* interfacePointer = nullptr;
-            if (SUCCEEDED(real_->QueryInterface(
-                    IID_IDirect3DSwapChain9Ex, &interfacePointer))) {
-                realEx_ = static_cast<IDirect3DSwapChain9Ex*>(interfacePointer);
-            }
-        }
-    }
+    Proxy(IDirect3DSwapChain9* real, IDirect3DSwapChain9Ex* realEx,
+          IDirect3DDevice9* device, HWND window)
+        : real_(real), realEx_(realEx), device_(device), window_(window) {}
 
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** output) noexcept override {
         if (!output) return E_POINTER;
@@ -83,18 +78,12 @@ public:
             "hook.d3d9.swap-chain-present-total");
         static const auto originalPoint = hook_profiler::RegisterDynamicPoint(
             "hook.d3d9.swap-chain-present-original");
-        hook_profiler::Scope totalTiming(totalPoint);
-        const bool owner = presentation::Begin(device_, window_, presentation::Path::SwapChain);
-        if (owner) mip_lod_bias::ApplyPendingState(device_);
-        const bool held = owner &&
-            game::cutscene_terminal_frame::ShouldSuppressPresent();
-        HRESULT result = D3D_OK;
-        if (!held) {
-            hook_profiler::Scope originalTiming(originalPoint);
-            result = real_->Present(
-                source, destination, overrideWindow, dirty, flags);
-        }
-        if (owner) presentation::End(result);
+        const HRESULT result = presentation::RunPresent(
+            device_, window_, presentation::Path::SwapChain,
+            totalPoint, originalPoint, [&] {
+                return real_->Present(
+                    source, destination, overrideWindow, dirty, flags);
+            });
         if (!hasPresentResult_ || result != lastPresentResult_) {
             Log("Swap-chain Present result changed: proxy=%p result=0x%08lX", this,
                 static_cast<unsigned long>(result));
@@ -157,20 +146,43 @@ HRESULT Wrap(HRESULT result, IDirect3DSwapChain9** output,
     if (FAILED(result) || !output || !*output) return result;
     IDirect3DSwapChain9* real = *output;
 
+    AcquireSRWLockShared(&g_cacheLock);
+    for (auto& entry : g_cache) {
+        if (entry.real == real && entry.proxy) {
+            entry.proxy->AddRef();
+            *output = entry.proxy;
+            ReleaseSRWLockShared(&g_cacheLock);
+            real->Release();
+            return result;
+        }
+    }
+    ReleaseSRWLockShared(&g_cacheLock);
+
+    IDirect3DSwapChain9Ex* realEx = nullptr;
+    if (extended) {
+        void* interfacePointer = nullptr;
+        if (SUCCEEDED(real->QueryInterface(
+                IID_IDirect3DSwapChain9Ex, &interfacePointer))) {
+            realEx = static_cast<IDirect3DSwapChain9Ex*>(interfacePointer);
+        }
+    }
+
     AcquireSRWLockExclusive(&g_cacheLock);
     for (auto& entry : g_cache) {
         if (entry.real == real && entry.proxy) {
             entry.proxy->AddRef();
             *output = entry.proxy;
             ReleaseSRWLockExclusive(&g_cacheLock);
+            if (realEx) realEx->Release();
             real->Release();
             return result;
         }
     }
 
-    auto* proxy = new (std::nothrow) Proxy(real, device, window, extended);
+    auto* proxy = new (std::nothrow) Proxy(real, realEx, device, window);
     if (!proxy) {
         ReleaseSRWLockExclusive(&g_cacheLock);
+        if (realEx) realEx->Release();
         return result;
     }
     g_cache.push_back({real, proxy});

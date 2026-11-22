@@ -1,11 +1,10 @@
 #include "d3d9/device/factory_hooks.h"
 
 #include "diagnostics/log.h"
-#include "patch/vtable_hook.h"
+#include "patch/pointer_hook.h"
 #include "d3d9/device/device_hooks.h"
 #include "d3d9/presentation/presentation_setup.h"
 #include "game/core/features.h"
-#include "game/core/game_profile.h"
 #include "game/shared/ui/startup_module_notification.h"
 
 #include <windows.h>
@@ -34,29 +33,14 @@ struct FactoryVtable {
 SRWLOCK g_factoryLock = SRWLOCK_INIT;
 std::vector<FactoryVtable> g_factoryVtables;
 
-CreateDeviceFn FindCreateDevice(IDirect3D9* d3d) {
-    if (!d3d) return nullptr;
-    void** const table = *reinterpret_cast<void***>(d3d);
-    CreateDeviceFn result{};
+FactoryVtable FindFactory(const void* d3d) {
+    if (!d3d) return {};
+    void** const table = *reinterpret_cast<void** const*>(d3d);
+    FactoryVtable result{};
     AcquireSRWLockShared(&g_factoryLock);
     for (const FactoryVtable& record : g_factoryVtables) {
         if (record.vtable == table) {
-            result = record.createDevice;
-            break;
-        }
-    }
-    ReleaseSRWLockShared(&g_factoryLock);
-    return result;
-}
-
-CreateDeviceExFn FindCreateDeviceEx(IDirect3D9Ex* d3d) {
-    if (!d3d) return nullptr;
-    void** const table = *reinterpret_cast<void***>(d3d);
-    CreateDeviceExFn result{};
-    AcquireSRWLockShared(&g_factoryLock);
-    for (const FactoryVtable& record : g_factoryVtables) {
-        if (record.vtable == table) {
-            result = record.createDeviceEx;
+            result = record;
             break;
         }
     }
@@ -101,7 +85,7 @@ HRESULT STDMETHODCALLTYPE CreateDeviceHook(
     HWND focusWindow, DWORD behavior,
     D3DPRESENT_PARAMETERS* parameters,
     IDirect3DDevice9** output) {
-    const CreateDeviceFn createDevice = FindCreateDevice(self);
+    const CreateDeviceFn createDevice = FindFactory(self).createDevice;
     if (!createDevice) return D3DERR_INVALIDCALL;
 
     const presentation_setup::DeviceCreationState state =
@@ -121,7 +105,7 @@ HRESULT STDMETHODCALLTYPE CreateDeviceExHook(
     D3DPRESENT_PARAMETERS* parameters,
     D3DDISPLAYMODEEX* fullscreenMode,
     IDirect3DDevice9Ex** output) {
-    const CreateDeviceExFn createDeviceEx = FindCreateDeviceEx(self);
+    const CreateDeviceExFn createDeviceEx = FindFactory(self).createDeviceEx;
     if (!createDeviceEx) return D3DERR_INVALIDCALL;
 
     const presentation_setup::DeviceCreationState state =
@@ -164,23 +148,18 @@ void InstallFactoryHooks(IDirect3D9* d3d, bool extended) {
     }
 
     if (!found->createDevice) {
-        void* original = nullptr;
-        if (ReplaceVtableSlot(
-                "d3d9:create-device", table, 16,
-                reinterpret_cast<void*>(&CreateDeviceHook), &original,
-                &found->createDeviceClaim)) {
-            found->createDevice = reinterpret_cast<CreateDeviceFn>(original);
-        }
+        (void)ReplaceVtableSlot(
+            "d3d9:create-device", table, 16,
+            reinterpret_cast<void*>(&CreateDeviceHook),
+            reinterpret_cast<void**>(&found->createDevice),
+            &found->createDeviceClaim);
     }
     if (extended && !found->createDeviceEx) {
-        void* original = nullptr;
-        if (ReplaceVtableSlot(
-                "d3d9:create-device-ex", table, 20,
-                reinterpret_cast<void*>(&CreateDeviceExHook), &original,
-                &found->createDeviceExClaim)) {
-            found->createDeviceEx =
-                reinterpret_cast<CreateDeviceExFn>(original);
-        }
+        (void)ReplaceVtableSlot(
+            "d3d9:create-device-ex", table, 20,
+            reinterpret_cast<void*>(&CreateDeviceExHook),
+            reinterpret_cast<void**>(&found->createDeviceEx),
+            &found->createDeviceExClaim);
     }
     ReleaseSRWLockExclusive(&g_factoryLock);
 }

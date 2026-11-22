@@ -58,10 +58,12 @@ std::filesystem::path ConfigFile(const std::wstring& reshadeDll) {
     const std::filesystem::path gameDirectory = moduleDirectory.parent_path();
     const std::wstring basePath = ReadIni(
         (gameDirectory / L"ReShade.ini").wstring(), L"INSTALL", L"BasePath");
-    std::filesystem::path directory = ExistingDirectory(basePath, moduleDirectory);
+    // BasePath inside <gameDir>\ReShade.ini is relative to the game directory,
+    // not ReShade\ (which would wrongly resolve "ReShade" to ReShade\ReShade\).
+    std::filesystem::path directory = ExistingDirectory(basePath, gameDirectory);
     if (directory.empty()) {
         directory = ExistingDirectory(
-            EnvironmentValue(L"RESHADE_BASE_PATH_OVERRIDE"), moduleDirectory);
+            EnvironmentValue(L"RESHADE_BASE_PATH_OVERRIDE"), gameDirectory);
     }
     if (directory.empty()) directory = moduleDirectory;
     return directory / L"ReShade.ini";
@@ -119,6 +121,22 @@ bool PrepareLocalDxvk(const std::wstring& reshadeDll,
     LogInfo("ReShade proxy configured for Local DXVK: %ls -> %ls",
             config.c_str(), dxvkDll.c_str());
     return true;
+}
+
+void RestoreIfPointingToLocalDxvk(const std::wstring& reshadeDll,
+                                  const std::wstring& dxvkDll) {
+    if (reshadeDll.empty() || dxvkDll.empty()) return;
+    const std::wstring config = ConfigFile(reshadeDll).wstring();
+    if (!PointsToLocalDxvk(config, dxvkDll)) return;
+
+    const std::array<settings::ini::Entry, 2> entries{{
+        {L"EnableProxyLibrary", L"0"},
+        {L"ProxyLibrary", L""},
+    }};
+    if (settings::ini::WriteValues(config, L"PROXY", entries)) {
+        LogInfo("ReShade Local DXVK proxy cleared for Automatic renderer: %ls",
+                config.c_str());
+    }
 }
 
 } // namespace novafix::d3d9::reshade_chain

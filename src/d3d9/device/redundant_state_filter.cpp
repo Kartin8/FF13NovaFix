@@ -1,352 +1,762 @@
 #include "d3d9/device/redundant_state_filter.h"
 
 #include <windows.h>
+#include <emmintrin.h>
+#include <intrin.h>
 
-#include <algorithm>
-#include <array>
-#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 
 namespace novafix::d3d9::redundant_state_filter {
+
+volatile LONG g_enabledFast = 0;
+
 namespace {
 
-constexpr std::size_t kSamplerCount = 16u;
-constexpr std::size_t kSamplerStateCount = 14u;
-constexpr std::size_t kRenderStateCount = 256u;
-constexpr std::size_t kTextureStageCount = 16u;
-constexpr std::size_t kTextureStageStateCount = 33u;
-constexpr std::size_t kPixelConstantRegisterCount = 224u;
-constexpr std::size_t kVertexConstantRegisterCount = 256u;
-constexpr std::size_t kStreamCount = 16u;
+constexpr uint32_t kSamplerCount = 16u;
+constexpr uint32_t kSamplerStateCount = 14u;
+constexpr uint32_t kRenderStateCount = 256u;
+constexpr uint32_t kTextureStageCount = 16u;
+constexpr uint32_t kVertexTextureSlotCount = 4u;
+constexpr uint32_t kTextureSlotCount = kTextureStageCount + kVertexTextureSlotCount;
+constexpr uint32_t kVertexBoolRegisterCount = 16u;
+constexpr uint32_t kVertexFloatRegisterCount = 256u;
+constexpr uint32_t kPixelFloatRegisterCount = 224u;
+constexpr uint32_t kStreamCount = 16u;
+constexpr uint32_t kRenderStateWords = kRenderStateCount / 32u;
+constexpr uint32_t kVertexFloatWords = kVertexFloatRegisterCount / 32u;
+constexpr uint32_t kPixelFloatWords = kPixelFloatRegisterCount / 32u;
+
+static_assert(kSamplerStateCount <= 16u);
+static_assert(kTextureStageCount <= 16u);
+static_assert(kTextureSlotCount <= 32u);
+static_assert(kStreamCount <= 16u);
+static_assert((kRenderStateCount % 32u) == 0u);
+static_assert((kVertexFloatRegisterCount % 32u) == 0u);
+static_assert((kPixelFloatRegisterCount % 32u) == 0u);
+
+__forceinline uint32_t MapTextureSlot(DWORD stage) noexcept {
+    if (stage < kTextureStageCount) return stage;
+    if (stage >= D3DVERTEXTEXTURESAMPLER0 &&
+        stage < D3DVERTEXTEXTURESAMPLER0 + kVertexTextureSlotCount) {
+        return kTextureStageCount + (stage - D3DVERTEXTEXTURESAMPLER0);
+    }
+    return kTextureSlotCount;
+}
 
 struct StreamState {
-    IDirect3DVertexBuffer9* buffer{};
-    UINT offset{};
-    UINT stride{};
+    IDirect3DVertexBuffer9* buffer;
+    UINT offset;
+    UINT stride;
 };
 
-struct StateCache {
-    IDirect3DDevice9* device{};
-    std::uint64_t generation{};
-    bool recordingStateBlock{};
-    std::array<std::array<DWORD, kSamplerStateCount>, kSamplerCount>
-        samplers{};
-    std::array<std::array<bool, kSamplerStateCount>, kSamplerCount>
-        samplerValid{};
-    std::array<DWORD, kRenderStateCount> renderStates{};
-    std::array<bool, kRenderStateCount> renderStateValid{};
-    std::array<IDirect3DBaseTexture9*, kTextureStageCount> textures{};
-    std::array<bool, kTextureStageCount> textureValid{};
-    std::array<std::array<DWORD, kTextureStageStateCount>,
-               kTextureStageCount> textureStageStates{};
-    std::array<std::array<bool, kTextureStageStateCount>,
-               kTextureStageCount> textureStageStateValid{};
-    std::array<float, kPixelConstantRegisterCount * 4u> pixelConstants{};
-    std::array<bool, kPixelConstantRegisterCount> pixelConstantValid{};
-    IDirect3DPixelShader9* pixelShader{};
-    bool pixelShaderValid{};
-    std::array<float, kVertexConstantRegisterCount * 4u> vertexConstants{};
-    std::array<bool, kVertexConstantRegisterCount> vertexConstantValid{};
-    IDirect3DVertexShader9* vertexShader{};
-    bool vertexShaderValid{};
-    std::array<StreamState, kStreamCount> streams{};
-    std::array<bool, kStreamCount> streamValid{};
+struct ValidBits {
+    uint16_t sampler[kSamplerCount];
+    uint16_t rawSampler[kSamplerCount];
+    uint32_t renderState[kRenderStateWords];
+    uint32_t vertexConstantF[kVertexFloatWords];
+    uint32_t pixelConstantF[kPixelFloatWords];
+    uint32_t texture;
+    uint16_t stream;
+    uint16_t streamFreq;
+    uint16_t nullStreamMask;
+    uint16_t unitFreqMask;
+    uint16_t vertexConstantB;
+    BYTE pixelShader;
+    BYTE vertexShader;
+    BYTE vertexDeclaration;
+    BYTE indexBuffer;
 };
 
-std::atomic_bool g_enabled{false};
-std::atomic<IDirect3DDevice9*> g_device{nullptr};
-std::atomic<DWORD> g_renderThread{};
-std::atomic_uint64_t g_generation{1u};
-thread_local StateCache g_cache{};
+struct alignas(16) StateCache {
+    IDirect3DDevice9* device;
+    LONG generation;
+    DWORD tid;
+    uint32_t streamEpoch;
+    uint32_t declEpoch;
+    uint32_t textureEpoch;
+    LONG rawSamplerPolicyVersion;
+    ValidBits valid;
+    DWORD samplers[kSamplerCount][kSamplerStateCount];
+    DWORD rawSamplers[kSamplerCount][kSamplerStateCount];
+    DWORD renderStates[kRenderStateCount];
+    IDirect3DBaseTexture9* textures[kTextureSlotCount];
+    IDirect3DPixelShader9* pixelShader;
+    uint16_t vertexConstantBValues;
+    IDirect3DVertexShader9* vertexShader;
+    IDirect3DVertexDeclaration9* vertexDeclaration;
+    IDirect3DIndexBuffer9* indexBuffer;
+    StreamState streams[kStreamCount];
+    UINT streamFreqs[kStreamCount];
+    alignas(16) uint32_t vertexConstantsF[kVertexFloatRegisterCount][4];
+    alignas(16) uint32_t pixelConstantsF[kPixelFloatRegisterCount][4];
+};
+static_assert((offsetof(StateCache, vertexConstantsF) & 15u) == 0u);
+static_assert((offsetof(StateCache, pixelConstantsF) & 15u) == 0u);
 
-void ResetTrackedState(StateCache& cache) {
-    for (auto& valid : cache.samplerValid) valid.fill(false);
-    cache.renderStateValid.fill(false);
-    cache.textureValid.fill(false);
-    for (auto& valid : cache.textureStageStateValid) valid.fill(false);
-    cache.pixelConstantValid.fill(false);
-    cache.pixelShaderValid = false;
-    cache.vertexConstantValid.fill(false);
-    cache.vertexShaderValid = false;
-    cache.streamValid.fill(false);
-    cache.recordingStateBlock = false;
+void* volatile g_device = nullptr;
+volatile LONG g_renderThread = 0;
+// Always odd (incremented by 2), so it never wraps to 0 (uninitialized sentinel).
+volatile LONG g_generation = 1;
+alignas(16) StateCache g_renderCache{};
+// Track StateBlock recording independently of g_enabledFast so XIII-2 shader
+// hooks skip replacement while recording even when state filtering is Off.
+// Fast global counter avoids a TLS dereference on 99.99% of D3D9 hot calls.
+volatile LONG g_recordingStateBlockCount = 0;
+thread_local IDirect3DDevice9* g_recordingStateBlockDevice = nullptr;
+
+__forceinline bool IsRecordingStateBlockFast(IDirect3DDevice9* device) noexcept {
+    if (g_recordingStateBlockCount == 0) return false;
+    return g_recordingStateBlockDevice == device;
 }
 
-StateCache* ActiveCache(IDirect3DDevice9* device) {
-    if (!device || !g_enabled.load(std::memory_order_relaxed) ||
-        g_device.load(std::memory_order_acquire) != device ||
-        g_renderThread.load(std::memory_order_acquire) !=
-            GetCurrentThreadId()) {
+__forceinline DWORD CurrentThreadIdFast() noexcept {
+    return __readfsdword(0x24u);
+}
+
+__forceinline void BumpGeneration() {
+    InterlockedExchangeAdd(&g_generation, 2);
+}
+
+__forceinline void ResetTrackedState(StateCache& cache) {
+    memset(&cache.valid, 0, sizeof(cache.valid));
+    cache.rawSamplerPolicyVersion = 0;
+}
+
+__declspec(noinline)
+StateCache* ActiveCacheSlow(IDirect3DDevice9* device, LONG gen) {
+    if (!device || ReadAcquire(&g_enabledFast) == 0) {
         return nullptr;
     }
-    const std::uint64_t generation =
-        g_generation.load(std::memory_order_acquire);
-    if (g_cache.device != device || g_cache.generation != generation) {
-        g_cache.device = device;
-        g_cache.generation = generation;
-        ResetTrackedState(g_cache);
+    const DWORD tid = CurrentThreadIdFast();
+    if (ReadPointerAcquire(&g_device) != device ||
+        static_cast<DWORD>(ReadAcquire(&g_renderThread)) != tid) {
+        return nullptr;
     }
-    return &g_cache;
+    g_renderCache.device = device;
+    g_renderCache.tid = tid;
+    g_renderCache.generation = gen;
+    ResetTrackedState(g_renderCache);
+    return &g_renderCache;
 }
 
+__forceinline StateCache* ActiveCache(IDirect3DDevice9* device) {
+    if (!IsEnabledFast()) return nullptr;
+    const LONG gen = ReadAcquire(&g_generation);
+    if (g_renderCache.device == device &&
+        g_renderCache.generation == gen &&
+        g_renderCache.tid == CurrentThreadIdFast()) {
+        return &g_renderCache;
+    }
+    return ActiveCacheSlow(device, gen);
+}
+
+__declspec(noinline)
 void InvalidateForeignMutation(IDirect3DDevice9* device) {
-    if (device && g_device.load(std::memory_order_acquire) == device &&
-        g_renderThread.load(std::memory_order_acquire) != 0u) {
-        g_generation.fetch_add(1u, std::memory_order_acq_rel);
+    if (!IsEnabledFast()) return;
+    if (device && ReadPointerAcquire(&g_device) == device &&
+        ReadAcquire(&g_renderThread) != 0) {
+        BumpGeneration();
     }
 }
 
-template <std::size_t RegisterCount>
-bool ConstantsMatch(const std::array<float, RegisterCount * 4u>& stored,
-                    const std::array<bool, RegisterCount>& valid,
-                    UINT startRegister, const float* values,
-                    UINT vectorCount) {
-    if (!values || vectorCount == 0u || startRegister >= RegisterCount ||
-        vectorCount > RegisterCount - startRegister) {
-        return false;
-    }
-    for (UINT index = 0u; index < vectorCount; ++index) {
-        if (!valid[startRegister + index]) return false;
-    }
-    return std::memcmp(
-               stored.data() + static_cast<std::size_t>(startRegister) * 4u,
-               values, static_cast<std::size_t>(vectorCount) * 4u *
-                           sizeof(float)) == 0;
+__forceinline bool BitTest(const uint32_t* words, uint32_t index) {
+    return (words[index >> 5] & (1u << (index & 31u))) != 0u;
 }
 
-template <std::size_t RegisterCount>
-void CommitConstants(std::array<float, RegisterCount * 4u>& stored,
-                     std::array<bool, RegisterCount>& valid,
-                     UINT startRegister, const float* values,
-                     UINT vectorCount) {
-    if (!values || vectorCount == 0u || startRegister >= RegisterCount ||
-        vectorCount > RegisterCount - startRegister) {
-        return;
+__forceinline uint32_t WordRangeMask(uint32_t loBit, uint32_t hiBit) noexcept {
+    // Inclusive [loBit..hiBit], 0 <= loBit <= hiBit <= 31.
+    const uint32_t width = hiBit - loBit + 1u;
+    if (width >= 32u) return 0xFFFFFFFFu;
+    return ((1u << width) - 1u) << loBit;
+}
+
+__forceinline bool AreAllRangeBitsSet(const uint32_t* words, uint32_t start,
+                                      uint32_t count) noexcept {
+    uint32_t reg = start;
+    const uint32_t end = start + count - 1u;
+    while (reg <= end) {
+        const uint32_t wordIdx = reg >> 5;
+        const uint32_t lo = reg & 31u;
+        const uint32_t wordEnd = (wordIdx << 5) | 31u;
+        const uint32_t hi = (end < wordEnd) ? (end & 31u) : 31u;
+        const uint32_t mask = WordRangeMask(lo, hi);
+        if ((words[wordIdx] & mask) != mask) return false;
+        reg = wordEnd + 1u;
     }
-    std::memcpy(
-        stored.data() + static_cast<std::size_t>(startRegister) * 4u, values,
-        static_cast<std::size_t>(vectorCount) * 4u * sizeof(float));
-    std::fill_n(valid.data() + startRegister, vectorCount, true);
+    return true;
+}
+
+__forceinline void SetRangeBits(uint32_t* words, uint32_t start,
+                                uint32_t count) noexcept {
+    uint32_t reg = start;
+    const uint32_t end = start + count - 1u;
+    while (reg <= end) {
+        const uint32_t wordIdx = reg >> 5;
+        const uint32_t lo = reg & 31u;
+        const uint32_t wordEnd = (wordIdx << 5) | 31u;
+        const uint32_t hi = (end < wordEnd) ? (end & 31u) : 31u;
+        words[wordIdx] |= WordRangeMask(lo, hi);
+        reg = wordEnd + 1u;
+    }
+}
+
+__forceinline bool RegEqual128(const float* incoming,
+                               const uint32_t cached[4]) noexcept {
+    const __m128i a = _mm_loadu_si128(reinterpret_cast<const __m128i*>(incoming));
+    const __m128i b = _mm_load_si128(reinterpret_cast<const __m128i*>(cached));
+    return _mm_movemask_epi8(_mm_cmpeq_epi32(a, b)) == 0xFFFF;
+}
+
+template <uint32_t kMaxRegisters, typename OrigFn>
+__forceinline HRESULT FilterShaderConstantFImpl(
+    IDirect3DDevice9* device, OrigFn orig, UINT startRegister,
+    const float* values, UINT vectorCount,
+    uint32_t* (*getValidWords)(StateCache&),
+    uint32_t (*(*getRegTable)(StateCache&))[4]) {
+    StateCache* cache = ActiveCache(device);
+    if (!cache) {
+        const HRESULT hr = orig(device, startRegister, values, vectorCount);
+        if (SUCCEEDED(hr)) InvalidateForeignMutation(device);
+        return hr;
+    }
+    if (IsRecordingStateBlockFast(device) || !values || vectorCount == 0u ||
+        startRegister >= kMaxRegisters ||
+        vectorCount > kMaxRegisters - startRegister) {
+        return orig(device, startRegister, values, vectorCount);
+    }
+
+    uint32_t* const validWords = getValidWords(*cache);
+    uint32_t (*const regTable)[4] = getRegTable(*cache);
+
+    if (vectorCount == 1u) {
+        const uint32_t wordIdx = startRegister >> 5;
+        const uint32_t bit = 1u << (startRegister & 31u);
+        const __m128i incoming =
+            _mm_loadu_si128(reinterpret_cast<const __m128i*>(values));
+        if ((validWords[wordIdx] & bit) != 0u) {
+            const __m128i cached = _mm_load_si128(
+                reinterpret_cast<const __m128i*>(regTable[startRegister]));
+            if (_mm_movemask_epi8(_mm_cmpeq_epi32(incoming, cached)) == 0xFFFF) {
+                return D3D_OK;
+            }
+        }
+        const HRESULT hr = orig(device, startRegister, values, 1u);
+        if (SUCCEEDED(hr)) {
+            _mm_store_si128(
+                reinterpret_cast<__m128i*>(regTable[startRegister]), incoming);
+            validWords[wordIdx] |= bit;
+        }
+        return hr;
+    }
+
+    if (vectorCount > 4u) {
+        if (AreAllRangeBitsSet(validWords, startRegister, vectorCount)) {
+            UINT i = 0u;
+            while (i < vectorCount &&
+                   RegEqual128(values + i * 4u, regTable[startRegister + i])) {
+                ++i;
+            }
+            if (i == vectorCount) {
+                return D3D_OK;
+            }
+        }
+        const HRESULT hr = orig(device, startRegister, values, vectorCount);
+        if (SUCCEEDED(hr)) {
+            std::memcpy(regTable[startRegister], values,
+                        static_cast<size_t>(vectorCount) * 16u);
+            SetRangeBits(validWords, startRegister, vectorCount);
+        }
+        return hr;
+    }
+
+    UINT first = 0u;
+    while (first < vectorCount) {
+        const uint32_t reg = startRegister + first;
+        if (!BitTest(validWords, reg) ||
+            !RegEqual128(values + first * 4u, regTable[reg])) {
+            break;
+        }
+        ++first;
+    }
+    if (first == vectorCount) {
+        return D3D_OK;
+    }
+
+    UINT last = vectorCount - 1u;
+    while (last > first) {
+        const uint32_t reg = startRegister + last;
+        if (!BitTest(validWords, reg) ||
+            !RegEqual128(values + last * 4u, regTable[reg])) {
+            break;
+        }
+        --last;
+    }
+
+    const UINT trimmedCount = last - first + 1u;
+    const HRESULT hr = orig(
+        device, startRegister + first, values + first * 4u, trimmedCount);
+    if (SUCCEEDED(hr)) {
+        std::memcpy(regTable[startRegister + first], values + first * 4u,
+                    static_cast<size_t>(trimmedCount) * 16u);
+        SetRangeBits(validWords, startRegister + first, trimmedCount);
+    }
+    return hr;
 }
 
 } // namespace
 
 void Configure(bool enabled) {
-    g_enabled.store(enabled, std::memory_order_release);
+    WriteRelease(&g_enabledFast, enabled ? 1 : 0);
     if (!enabled) Invalidate();
 }
 
+IDirect3DDevice9* TrackedDevice() {
+    if (ReadAcquire(&g_enabledFast) == 0) return nullptr;
+    return static_cast<IDirect3DDevice9*>(ReadPointerAcquire(&g_device));
+}
+
 void BeginFrame(IDirect3DDevice9* device) {
-    if (!device || !g_enabled.load(std::memory_order_relaxed)) return;
-    const DWORD thread = GetCurrentThreadId();
-    const bool changed =
-        g_device.load(std::memory_order_acquire) != device ||
-        g_renderThread.load(std::memory_order_acquire) != thread;
-    if (changed) {
-        g_device.store(device, std::memory_order_release);
-        g_renderThread.store(thread, std::memory_order_release);
-        g_generation.fetch_add(1u, std::memory_order_acq_rel);
+    if (!device || ReadAcquire(&g_enabledFast) == 0) return;
+    const DWORD thread = CurrentThreadIdFast();
+    if (ReadPointerAcquire(&g_device) != device ||
+        static_cast<DWORD>(ReadAcquire(&g_renderThread)) != thread) {
+        WritePointerRelease(&g_device, device);
+        WriteRelease(&g_renderThread, static_cast<LONG>(thread));
+        BumpGeneration();
     }
     ActiveCache(device);
 }
 
 void Invalidate(IDirect3DDevice9* device) {
-    if (!device || g_device.load(std::memory_order_acquire) == device) {
-        g_generation.fetch_add(1u, std::memory_order_acq_rel);
+    if (!device || ReadPointerAcquire(&g_device) == device) {
+        BumpGeneration();
     }
 }
 
 void BeginStateBlock(IDirect3DDevice9* device, bool succeeded) {
     if (!succeeded) return;
-    StateCache* cache = ActiveCache(device);
-    if (cache) {
-        cache->recordingStateBlock = true;
-    } else {
+    if (g_recordingStateBlockDevice == nullptr) {
+        InterlockedIncrement(&g_recordingStateBlockCount);
+    }
+    g_recordingStateBlockDevice = device;
+    if (IsEnabledFast() && !ActiveCache(device)) {
         InvalidateForeignMutation(device);
     }
 }
 
 void EndStateBlock(IDirect3DDevice9* device, bool succeeded) {
-    StateCache* cache = ActiveCache(device);
-    if (cache) cache->recordingStateBlock = false;
-    if (succeeded) Invalidate(device);
+    if (!succeeded) return;
+    if (IsRecordingStateBlockFast(device)) {
+        g_recordingStateBlockDevice = nullptr;
+        InterlockedDecrement(&g_recordingStateBlockCount);
+    }
+    if (IsEnabledFast()) Invalidate(device);
 }
 
-bool SamplerState(IDirect3DDevice9* device, DWORD sampler,
-                  D3DSAMPLERSTATETYPE type, DWORD value) {
+bool IsRecordingStateBlock(IDirect3DDevice9* device) {
+    return device && IsRecordingStateBlockFast(device);
+}
+
+void InvalidateIndices(IDirect3DDevice9* device) {
+    if (!IsEnabledFast()) return;
     StateCache* cache = ActiveCache(device);
-    const std::size_t state = static_cast<std::size_t>(type);
-    if (!cache || cache->recordingStateBlock || sampler >= kSamplerCount ||
-        state >= kSamplerStateCount || !cache->samplerValid[sampler][state] ||
-        cache->samplers[sampler][state] != value) {
+    if (!cache) return InvalidateForeignMutation(device);
+    if (IsRecordingStateBlockFast(device)) return;
+    cache->valid.indexBuffer = 0u;
+}
+
+bool TryGetRenderState(IDirect3DDevice9* device, D3DRENDERSTATETYPE state,
+                       DWORD* outValue) {
+    if (!outValue) return false;
+    StateCache* cache = ActiveCache(device);
+    const uint32_t index = static_cast<uint32_t>(state);
+    if (!cache || IsRecordingStateBlockFast(device) ||
+        index >= kRenderStateCount || !BitTest(cache->valid.renderState, index)) {
         return false;
     }
+    *outValue = cache->renderStates[index];
     return true;
 }
 
-void CommitSamplerState(IDirect3DDevice9* device, DWORD sampler,
-                        D3DSAMPLERSTATETYPE type, DWORD value) {
+bool CaptureStreamSnapshot(IDirect3DDevice9* device, StreamSnapshot* out) {
+    if (!out) return false;
     StateCache* cache = ActiveCache(device);
-    const std::size_t state = static_cast<std::size_t>(type);
-    if (!cache) return InvalidateForeignMutation(device);
-    if (cache->recordingStateBlock || sampler >= kSamplerCount ||
-        state >= kSamplerStateCount) return;
-    cache->samplers[sampler][state] = value;
-    cache->samplerValid[sampler][state] = true;
-}
-
-bool RenderState(IDirect3DDevice9* device, D3DRENDERSTATETYPE state,
-                 DWORD value) {
-    StateCache* cache = ActiveCache(device);
-    const std::size_t index = static_cast<std::size_t>(state);
-    if (!cache || cache->recordingStateBlock || index >= kRenderStateCount ||
-        !cache->renderStateValid[index] ||
-        cache->renderStates[index] != value) return false;
+    if (!cache || IsRecordingStateBlockFast(device)) return false;
+    out->generation = cache->generation;
+    out->streamEpoch = cache->streamEpoch;
+    out->declEpoch = cache->declEpoch;
+    out->nullStreamMask = cache->valid.nullStreamMask;
+    out->unitFreqMask = cache->valid.unitFreqMask;
+    out->stream7FreqValid = (cache->valid.streamFreq & (1u << 7u)) != 0u ? 1u : 0u;
+    out->stream7Freq = cache->streamFreqs[7];
     return true;
 }
 
-void CommitRenderState(IDirect3DDevice9* device, D3DRENDERSTATETYPE state,
-                       DWORD value) {
+bool ReadStreamEpochs(IDirect3DDevice9* device, LONG* outGen,
+                      uint32_t* outStreamEpoch, uint32_t* outDeclEpoch) {
     StateCache* cache = ActiveCache(device);
-    const std::size_t index = static_cast<std::size_t>(state);
-    if (!cache) return InvalidateForeignMutation(device);
-    if (cache->recordingStateBlock || index >= kRenderStateCount) return;
-    cache->renderStates[index] = value;
-    cache->renderStateValid[index] = true;
+    if (!cache || IsRecordingStateBlockFast(device)) return false;
+    if (outGen) *outGen = cache->generation;
+    if (outStreamEpoch) *outStreamEpoch = cache->streamEpoch;
+    if (outDeclEpoch) *outDeclEpoch = cache->declEpoch;
+    return true;
 }
 
-bool Texture(IDirect3DDevice9* device, DWORD stage,
-             IDirect3DBaseTexture9* texture) {
+bool ReadTextureEpoch(IDirect3DDevice9* device, LONG* outGen,
+                      uint32_t* outTextureEpoch) {
     StateCache* cache = ActiveCache(device);
-    if (!cache || cache->recordingStateBlock || stage >= kTextureStageCount ||
-        !cache->textureValid[stage] || cache->textures[stage] != texture) {
+    if (!cache || IsRecordingStateBlockFast(device)) return false;
+    if (outGen) *outGen = cache->generation;
+    if (outTextureEpoch) *outTextureEpoch = cache->textureEpoch;
+    return true;
+}
+
+void InvalidateVertexDeclaration(IDirect3DDevice9* device) {
+    if (!IsEnabledFast()) return;
+    StateCache* cache = ActiveCache(device);
+    if (!cache) return InvalidateForeignMutation(device);
+    if (IsRecordingStateBlockFast(device)) return;
+    cache->valid.vertexDeclaration = 0u;
+    ++cache->declEpoch;
+}
+
+bool IsRedundantRawSamplerState(IDirect3DDevice9* device, DWORD sampler,
+                                D3DSAMPLERSTATETYPE type, DWORD rawValue,
+                                LONG policyVersion) {
+    StateCache* cache = ActiveCache(device);
+    const uint32_t state = static_cast<uint32_t>(type);
+    if (!cache || IsRecordingStateBlockFast(device) ||
+        sampler >= kSamplerCount || state >= kSamplerStateCount ||
+        cache->rawSamplerPolicyVersion != policyVersion) {
         return false;
     }
-    return true;
+    const uint16_t bit = static_cast<uint16_t>(1u << state);
+    return (cache->valid.rawSampler[sampler] & bit) != 0u &&
+           cache->rawSamplers[sampler][state] == rawValue;
 }
 
-void CommitTexture(IDirect3DDevice9* device, DWORD stage,
-                   IDirect3DBaseTexture9* texture) {
+HRESULT FilterSamplerStateWithRaw(IDirect3DDevice9* device,
+                                  SetSamplerStateFn orig, DWORD sampler,
+                                  D3DSAMPLERSTATETYPE type, DWORD rawValue,
+                                  DWORD adjustedValue, LONG policyVersion,
+                                  bool recordRaw) {
     StateCache* cache = ActiveCache(device);
-    if (!cache) return InvalidateForeignMutation(device);
-    if (cache->recordingStateBlock || stage >= kTextureStageCount) return;
-    cache->textures[stage] = texture;
-    cache->textureValid[stage] = true;
+    if (!cache) {
+        const HRESULT hr = orig(device, sampler, type, adjustedValue);
+        if (SUCCEEDED(hr)) InvalidateForeignMutation(device);
+        return hr;
+    }
+    const uint32_t state = static_cast<uint32_t>(type);
+    if (IsRecordingStateBlockFast(device) || sampler >= kSamplerCount ||
+        state >= kSamplerStateCount) {
+        return orig(device, sampler, type, adjustedValue);
+    }
+    if (cache->rawSamplerPolicyVersion != policyVersion) {
+        memset(cache->valid.rawSampler, 0, sizeof(cache->valid.rawSampler));
+        cache->rawSamplerPolicyVersion = policyVersion;
+    }
+    const uint16_t bit = static_cast<uint16_t>(1u << state);
+    if ((cache->valid.sampler[sampler] & bit) != 0u &&
+        cache->samplers[sampler][state] == adjustedValue) {
+        if (recordRaw) {
+            cache->rawSamplers[sampler][state] = rawValue;
+            cache->valid.rawSampler[sampler] |= bit;
+        }
+        return D3D_OK;
+    }
+    const HRESULT hr = orig(device, sampler, type, adjustedValue);
+    if (SUCCEEDED(hr)) {
+        cache->samplers[sampler][state] = adjustedValue;
+        cache->valid.sampler[sampler] |= bit;
+        if (recordRaw) {
+            cache->rawSamplers[sampler][state] = rawValue;
+            cache->valid.rawSampler[sampler] |= bit;
+        } else {
+            cache->valid.rawSampler[sampler] &= static_cast<uint16_t>(~bit);
+        }
+    }
+    return hr;
 }
 
-bool TextureStageState(IDirect3DDevice9* device, DWORD stage,
-                       D3DTEXTURESTAGESTATETYPE type, DWORD value) {
+HRESULT FilterRenderState(IDirect3DDevice9* device, SetRenderStateFn orig,
+                          D3DRENDERSTATETYPE state, DWORD value) {
     StateCache* cache = ActiveCache(device);
-    const std::size_t state = static_cast<std::size_t>(type);
-    if (!cache || cache->recordingStateBlock || stage >= kTextureStageCount ||
-        state >= kTextureStageStateCount ||
-        !cache->textureStageStateValid[stage][state] ||
-        cache->textureStageStates[stage][state] != value) return false;
-    return true;
+    if (!cache) {
+        const HRESULT hr = orig(device, state, value);
+        if (SUCCEEDED(hr)) InvalidateForeignMutation(device);
+        return hr;
+    }
+    const uint32_t index = static_cast<uint32_t>(state);
+    if (IsRecordingStateBlockFast(device) || index >= kRenderStateCount) {
+        return orig(device, state, value);
+    }
+    const uint32_t wordIdx = index >> 5;
+    const uint32_t bit = 1u << (index & 31u);
+    if ((cache->valid.renderState[wordIdx] & bit) != 0u &&
+        cache->renderStates[index] == value) {
+        return D3D_OK;
+    }
+    const HRESULT hr = orig(device, state, value);
+    if (SUCCEEDED(hr)) {
+        cache->renderStates[index] = value;
+        cache->valid.renderState[wordIdx] |= bit;
+    }
+    return hr;
 }
 
-void CommitTextureStageState(IDirect3DDevice9* device, DWORD stage,
-                             D3DTEXTURESTAGESTATETYPE type, DWORD value) {
+HRESULT FilterTexture(IDirect3DDevice9* device, SetTextureFn orig,
+                      DWORD stage, IDirect3DBaseTexture9* texture) {
     StateCache* cache = ActiveCache(device);
-    const std::size_t state = static_cast<std::size_t>(type);
-    if (!cache) return InvalidateForeignMutation(device);
-    if (cache->recordingStateBlock || stage >= kTextureStageCount ||
-        state >= kTextureStageStateCount) return;
-    cache->textureStageStates[stage][state] = value;
-    cache->textureStageStateValid[stage][state] = true;
+    if (!cache) {
+        const HRESULT hr = orig(device, stage, texture);
+        if (SUCCEEDED(hr)) InvalidateForeignMutation(device);
+        return hr;
+    }
+    const uint32_t slot = MapTextureSlot(stage);
+    if (IsRecordingStateBlockFast(device) || slot >= kTextureSlotCount) {
+        return orig(device, stage, texture);
+    }
+    const uint32_t bit = 1u << slot;
+    if ((cache->valid.texture & bit) != 0u &&
+        cache->textures[slot] == texture) {
+        return D3D_OK;
+    }
+    const HRESULT hr = orig(device, stage, texture);
+    if (SUCCEEDED(hr)) {
+        cache->textures[slot] = texture;
+        cache->valid.texture |= bit;
+        ++cache->textureEpoch;
+    }
+    return hr;
 }
 
-bool PixelShaderConstantF(IDirect3DDevice9* device, UINT startRegister,
-                          const float* values, UINT vectorCount) {
+HRESULT FilterPixelShader(IDirect3DDevice9* device, SetPixelShaderFn orig,
+                          IDirect3DPixelShader9* shader) {
     StateCache* cache = ActiveCache(device);
-    if (!cache || cache->recordingStateBlock ||
-        !ConstantsMatch(cache->pixelConstants, cache->pixelConstantValid,
-                        startRegister, values, vectorCount)) return false;
-    return true;
+    if (!cache) {
+        const HRESULT hr = orig(device, shader);
+        if (SUCCEEDED(hr)) InvalidateForeignMutation(device);
+        return hr;
+    }
+    if (IsRecordingStateBlockFast(device)) {
+        return orig(device, shader);
+    }
+    if (cache->valid.pixelShader && cache->pixelShader == shader) {
+        return D3D_OK;
+    }
+    const HRESULT hr = orig(device, shader);
+    if (SUCCEEDED(hr)) {
+        cache->pixelShader = shader;
+        cache->valid.pixelShader = 1u;
+    }
+    return hr;
 }
 
-void CommitPixelShaderConstantF(IDirect3DDevice9* device, UINT startRegister,
-                                const float* values, UINT vectorCount) {
+HRESULT FilterVertexShader(IDirect3DDevice9* device, SetVertexShaderFn orig,
+                           IDirect3DVertexShader9* shader) {
     StateCache* cache = ActiveCache(device);
-    if (!cache) return InvalidateForeignMutation(device);
-    if (cache->recordingStateBlock) return;
-    CommitConstants(cache->pixelConstants, cache->pixelConstantValid,
-                    startRegister, values, vectorCount);
+    if (!cache) {
+        const HRESULT hr = orig(device, shader);
+        if (SUCCEEDED(hr)) InvalidateForeignMutation(device);
+        return hr;
+    }
+    if (IsRecordingStateBlockFast(device)) {
+        return orig(device, shader);
+    }
+    if (cache->valid.vertexShader && cache->vertexShader == shader) {
+        return D3D_OK;
+    }
+    const HRESULT hr = orig(device, shader);
+    if (SUCCEEDED(hr)) {
+        cache->vertexShader = shader;
+        cache->valid.vertexShader = 1u;
+    }
+    return hr;
 }
 
-bool PixelShader(IDirect3DDevice9* device, IDirect3DPixelShader9* shader) {
+HRESULT FilterVertexShaderConstantB(IDirect3DDevice9* device,
+                                    SetVertexShaderConstantBFn orig,
+                                    UINT startRegister, const BOOL* values,
+                                    UINT boolCount) {
     StateCache* cache = ActiveCache(device);
-    if (!cache || cache->recordingStateBlock || !cache->pixelShaderValid ||
-        cache->pixelShader != shader) return false;
-    return true;
+    if (!cache) {
+        const HRESULT hr = orig(device, startRegister, values, boolCount);
+        if (SUCCEEDED(hr)) InvalidateForeignMutation(device);
+        return hr;
+    }
+    if (IsRecordingStateBlockFast(device) || !values || boolCount == 0u ||
+        startRegister >= kVertexBoolRegisterCount ||
+        boolCount > kVertexBoolRegisterCount - startRegister) {
+        return orig(device, startRegister, values, boolCount);
+    }
+    if (boolCount == 1u) {
+        const uint16_t bit = static_cast<uint16_t>(1u << startRegister);
+        const uint16_t nextBit = values[0] != 0 ? bit : 0u;
+        if ((cache->valid.vertexConstantB & bit) != 0u &&
+            (cache->vertexConstantBValues & bit) == nextBit) {
+            return D3D_OK;
+        }
+        const HRESULT hr = orig(device, startRegister, values, 1u);
+        if (SUCCEEDED(hr)) {
+            cache->valid.vertexConstantB |= bit;
+            cache->vertexConstantBValues =
+                static_cast<uint16_t>((cache->vertexConstantBValues & ~bit) | nextBit);
+        }
+        return hr;
+    }
+    const uint16_t mask =
+        static_cast<uint16_t>(((1u << boolCount) - 1u) << startRegister);
+    uint16_t packed = 0u;
+    for (UINT i = 0u; i < boolCount; ++i) {
+        if (values[i] != 0) {
+            packed |= static_cast<uint16_t>(1u << (startRegister + i));
+        }
+    }
+    if ((cache->valid.vertexConstantB & mask) == mask &&
+        (cache->vertexConstantBValues & mask) == packed) {
+        return D3D_OK;
+    }
+    const HRESULT hr = orig(device, startRegister, values, boolCount);
+    if (SUCCEEDED(hr)) {
+        cache->valid.vertexConstantB |= mask;
+        cache->vertexConstantBValues =
+            static_cast<uint16_t>((cache->vertexConstantBValues & ~mask) | packed);
+    }
+    return hr;
 }
 
-void CommitPixelShader(IDirect3DDevice9* device,
-                       IDirect3DPixelShader9* shader) {
-    StateCache* cache = ActiveCache(device);
-    if (!cache) return InvalidateForeignMutation(device);
-    if (cache->recordingStateBlock) return;
-    cache->pixelShader = shader;
-    cache->pixelShaderValid = true;
+HRESULT FilterVertexShaderConstantF(IDirect3DDevice9* device,
+                                    SetVertexShaderConstantFFn orig,
+                                    UINT startRegister, const float* values,
+                                    UINT vectorCount) {
+    return FilterShaderConstantFImpl<kVertexFloatRegisterCount>(
+        device, orig, startRegister, values, vectorCount,
+        [](StateCache& c) -> uint32_t* { return c.valid.vertexConstantF; },
+        [](StateCache& c) -> uint32_t (*)[4] { return c.vertexConstantsF; });
 }
 
-bool VertexShaderConstantF(IDirect3DDevice9* device, UINT startRegister,
-                           const float* values, UINT vectorCount) {
-    StateCache* cache = ActiveCache(device);
-    if (!cache || cache->recordingStateBlock ||
-        !ConstantsMatch(cache->vertexConstants, cache->vertexConstantValid,
-                        startRegister, values, vectorCount)) return false;
-    return true;
+HRESULT FilterPixelShaderConstantF(IDirect3DDevice9* device,
+                                   SetPixelShaderConstantFFn orig,
+                                   UINT startRegister, const float* values,
+                                   UINT vectorCount) {
+    return FilterShaderConstantFImpl<kPixelFloatRegisterCount>(
+        device, orig, startRegister, values, vectorCount,
+        [](StateCache& c) -> uint32_t* { return c.valid.pixelConstantF; },
+        [](StateCache& c) -> uint32_t (*)[4] { return c.pixelConstantsF; });
 }
 
-void CommitVertexShaderConstantF(IDirect3DDevice9* device,
-                                 UINT startRegister, const float* values,
-                                 UINT vectorCount) {
+HRESULT FilterStreamSource(IDirect3DDevice9* device, SetStreamSourceFn orig,
+                           UINT stream, IDirect3DVertexBuffer9* buffer,
+                           UINT offset, UINT stride) {
     StateCache* cache = ActiveCache(device);
-    if (!cache) return InvalidateForeignMutation(device);
-    if (cache->recordingStateBlock) return;
-    CommitConstants(cache->vertexConstants, cache->vertexConstantValid,
-                    startRegister, values, vectorCount);
+    if (!cache) {
+        const HRESULT hr = orig(device, stream, buffer, offset, stride);
+        if (SUCCEEDED(hr)) InvalidateForeignMutation(device);
+        return hr;
+    }
+    if (IsRecordingStateBlockFast(device) || stream == 0u ||
+        stream >= kStreamCount) {
+        return orig(device, stream, buffer, offset, stride);
+    }
+    const uint16_t bit = static_cast<uint16_t>(1u << stream);
+    if ((cache->valid.stream & bit) != 0u) {
+        const StreamState& prev = cache->streams[stream];
+        if (prev.buffer == buffer && prev.offset == offset &&
+            prev.stride == stride) {
+            return D3D_OK;
+        }
+    }
+    const HRESULT hr = orig(device, stream, buffer, offset, stride);
+    if (SUCCEEDED(hr)) {
+        cache->streams[stream] = {buffer, offset, stride};
+        cache->valid.stream |= bit;
+        if (buffer == nullptr && offset == 0u && stride == 0u) {
+            cache->valid.nullStreamMask |= bit;
+        } else {
+            cache->valid.nullStreamMask &= static_cast<uint16_t>(~bit);
+        }
+        ++cache->streamEpoch;
+    }
+    return hr;
 }
 
-bool VertexShader(IDirect3DDevice9* device, IDirect3DVertexShader9* shader) {
+HRESULT FilterStreamSourceFreq(IDirect3DDevice9* device,
+                               SetStreamSourceFreqFn orig, UINT stream,
+                               UINT setting) {
     StateCache* cache = ActiveCache(device);
-    if (!cache || cache->recordingStateBlock || !cache->vertexShaderValid ||
-        cache->vertexShader != shader) return false;
-    return true;
+    if (!cache) {
+        const HRESULT hr = orig(device, stream, setting);
+        if (SUCCEEDED(hr)) InvalidateForeignMutation(device);
+        return hr;
+    }
+    if (IsRecordingStateBlockFast(device) || stream >= kStreamCount) {
+        return orig(device, stream, setting);
+    }
+    const uint16_t bit = static_cast<uint16_t>(1u << stream);
+    if ((cache->valid.streamFreq & bit) != 0u &&
+        cache->streamFreqs[stream] == setting) {
+        return D3D_OK;
+    }
+    const HRESULT hr = orig(device, stream, setting);
+    if (SUCCEEDED(hr)) {
+        cache->streamFreqs[stream] = setting;
+        cache->valid.streamFreq |= bit;
+        if (setting == 1u) {
+            cache->valid.unitFreqMask |= bit;
+        } else {
+            cache->valid.unitFreqMask &= static_cast<uint16_t>(~bit);
+        }
+        ++cache->streamEpoch;
+    }
+    return hr;
 }
 
-void CommitVertexShader(IDirect3DDevice9* device,
-                        IDirect3DVertexShader9* shader) {
+HRESULT FilterIndices(IDirect3DDevice9* device, SetIndicesFn orig,
+                      IDirect3DIndexBuffer9* indexBuffer) {
     StateCache* cache = ActiveCache(device);
-    if (!cache) return InvalidateForeignMutation(device);
-    if (cache->recordingStateBlock) return;
-    cache->vertexShader = shader;
-    cache->vertexShaderValid = true;
+    if (!cache) {
+        const HRESULT hr = orig(device, indexBuffer);
+        if (SUCCEEDED(hr)) InvalidateForeignMutation(device);
+        return hr;
+    }
+    if (IsRecordingStateBlockFast(device)) {
+        return orig(device, indexBuffer);
+    }
+    if (cache->valid.indexBuffer && cache->indexBuffer == indexBuffer) {
+        return D3D_OK;
+    }
+    const HRESULT hr = orig(device, indexBuffer);
+    if (SUCCEEDED(hr)) {
+        cache->indexBuffer = indexBuffer;
+        cache->valid.indexBuffer = 1u;
+    }
+    return hr;
 }
 
-bool StreamSource(IDirect3DDevice9* device, UINT stream,
-                  IDirect3DVertexBuffer9* buffer, UINT offset, UINT stride) {
+HRESULT FilterVertexDeclaration(IDirect3DDevice9* device,
+                                SetVertexDeclarationFn orig,
+                                IDirect3DVertexDeclaration9* decl) {
     StateCache* cache = ActiveCache(device);
-    if (!cache || cache->recordingStateBlock || stream == 0u ||
-        stream >= kStreamCount || !cache->streamValid[stream]) return false;
-    const StreamState& previous = cache->streams[stream];
-    if (previous.buffer != buffer || previous.offset != offset ||
-        previous.stride != stride) return false;
-    return true;
-}
-
-void CommitStreamSource(IDirect3DDevice9* device, UINT stream,
-                        IDirect3DVertexBuffer9* buffer, UINT offset,
-                        UINT stride) {
-    StateCache* cache = ActiveCache(device);
-    if (!cache) return InvalidateForeignMutation(device);
-    if (cache->recordingStateBlock || stream == 0u ||
-        stream >= kStreamCount) return;
-    cache->streams[stream] = {buffer, offset, stride};
-    cache->streamValid[stream] = true;
+    if (!cache) {
+        const HRESULT hr = orig(device, decl);
+        if (SUCCEEDED(hr)) InvalidateForeignMutation(device);
+        return hr;
+    }
+    if (IsRecordingStateBlockFast(device)) {
+        return orig(device, decl);
+    }
+    if (cache->valid.vertexDeclaration && cache->vertexDeclaration == decl) {
+        return D3D_OK;
+    }
+    const HRESULT hr = orig(device, decl);
+    if (SUCCEEDED(hr)) {
+        cache->vertexDeclaration = decl;
+        cache->valid.vertexDeclaration = 1u;
+        ++cache->declEpoch;
+    }
+    return hr;
 }
 
 } // namespace novafix::d3d9::redundant_state_filter

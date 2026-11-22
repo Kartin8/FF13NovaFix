@@ -1,6 +1,5 @@
 #pragma once
 
-#include "d3d9/device/device_hook_policy.h"
 #include "patch/registry.h"
 
 #include <windows.h>
@@ -9,6 +8,33 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+
+namespace novafix::d3d9 {
+
+struct DeviceHookPolicy {
+    bool createVertexBuffer{};
+    bool drawPrimitiveUp{};
+    bool setScissorRect{};
+    bool setSamplerState{};
+    bool createPixelShader{};
+    bool createVertexShader{};
+    bool setPixelShader{};
+    bool setPixelShaderConstantF{};
+    bool setRenderState{};
+    bool setTexture{};
+    bool setVertexShaderConstantF{};
+    bool setVertexShaderConstantB{};
+    bool setVertexShader{};
+    bool setVertexDeclaration{};
+    bool setFvf{};
+    bool setStreamSource{};
+    bool setStreamSourceFreq{};
+    bool setIndices{};
+    bool stateBlocks{};
+    bool redundantStateFilter{};
+};
+
+} // namespace novafix::d3d9
 
 namespace novafix::d3d9::device_registry {
 

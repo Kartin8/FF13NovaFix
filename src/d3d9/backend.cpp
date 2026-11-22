@@ -3,11 +3,9 @@
 #include "diagnostics/log.h"
 #include "common/module_path.h"
 #include "compat/compatibility.h"
-#include "compat/platform.h"
 #include "d3d9/reshade_chain.h"
 #include "settings/performance_settings.h"
 
-#include <array>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -55,15 +53,6 @@ const char* KindName(Kind kind) {
     return "unknown";
 }
 
-HMODULE OwnModule() {
-    HMODULE module = nullptr;
-    GetModuleHandleExW(
-        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
-            GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-        reinterpret_cast<LPCWSTR>(&g_module), &module);
-    return module;
-}
-
 std::wstring EnvironmentValue(const wchar_t* name) {
     const DWORD required = GetEnvironmentVariableW(name, nullptr, 0);
     if (!required) return {};
@@ -82,7 +71,7 @@ bool IsAbsolute(std::wstring_view value) {
 }
 
 std::wstring BesideProxy(std::wstring_view fileName) {
-    const std::wstring directory = path::Directory(path::ModuleFile(OwnModule()));
+    const std::wstring directory = path::Directory(path::ModuleFile(path::OwnModule()));
     if (directory.empty()) return {};
     return directory + L"\\" + std::wstring(fileName);
 }
@@ -149,7 +138,21 @@ bool SameFile(const std::wstring& left, const std::wstring& right) {
 }
 
 bool IsProxyPath(const std::wstring& candidatePath) {
-    return SameFile(path::ModuleFile(OwnModule()), candidatePath);
+    return SameFile(path::ModuleFile(path::OwnModule()), candidatePath);
+}
+
+void ConfigureDxvkConfigFile() {
+    if (!EnvironmentValue(L"DXVK_CONFIG_FILE").empty()) return;
+    const std::wstring besideConfig = BesideProxy(L"dxvk.conf");
+    if (besideConfig.empty()) return;
+    const DWORD attrs = GetFileAttributesW(besideConfig.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES ||
+        (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0u) {
+        return;
+    }
+    if (SetEnvironmentVariableW(L"DXVK_CONFIG_FILE", besideConfig.c_str())) {
+        LogInfo("DXVK config file: %ls", besideConfig.c_str());
+    }
 }
 
 HMODULE LoadBackendLibrary(const std::wstring& filePath, DWORD* error) {
@@ -190,7 +193,7 @@ Kind ClassifyLoaded(HMODULE module, const std::wstring& loadedPath,
 }
 
 bool IsProxyItself(HMODULE loaded, const std::wstring& loadedPath) {
-    const HMODULE ownModule = OwnModule();
+    const HMODULE ownModule = path::OwnModule();
     if (loaded == ownModule) return true;
     const std::wstring ownPath = path::ModuleFile(ownModule);
     return SameFile(ownPath, loadedPath);
@@ -219,10 +222,18 @@ BOOL CALLBACK Load(PINIT_ONCE, PVOID, PVOID*) {
             if (candidate.kind == Kind::DXVK) requestedDxvkFailed = true;
             continue;
         }
-        if (candidate.localDxvkChain &&
-            !reshade_chain::PrepareLocalDxvk(
-                candidate.path, BesideProxy(L"dxvk.dll"))) {
-            continue;
+        if (candidate.localDxvkChain) {
+            if (!reshade_chain::PrepareLocalDxvk(
+                    candidate.path, BesideProxy(L"dxvk.dll"))) {
+                continue;
+            }
+        } else if (candidate.kind == Kind::ReShade) {
+            reshade_chain::RestoreIfPointingToLocalDxvk(
+                candidate.path, BesideProxy(L"dxvk.dll"));
+        }
+
+        if (candidate.kind != Kind::System) {
+            ConfigureDxvkConfigFile();
         }
 
         DWORD loadError = ERROR_SUCCESS;
@@ -289,7 +300,7 @@ FARPROC ExportOrdinal(WORD ordinal) {
 bool IsDxvk() {
     EnsureLoaded();
     if (g_kind == Kind::DXVK) return true;
-    if (!g_localDxvkChain) return false;
+    if (!g_localDxvkChain && g_kind != Kind::ReShade) return false;
     const HMODULE module = GetModuleHandleW(L"dxvk.dll");
     return HasDxvkAnnotationBridge(module) &&
            SameFile(path::ModuleFile(module), BesideProxy(L"dxvk.dll"));

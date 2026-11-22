@@ -1,11 +1,12 @@
 #include "d3d9/device/device_state_hooks.h"
 
 #include "diagnostics/log.h"
-#include "d3d9/device/device_hook_policy.h"
+#include "d3d9/device/device_registry.h"
 #include "d3d9/shaders/minimap_shader_variant.h"
+#include "d3d9/shaders/shader_corrections.h"
 #include "d3d9/device/redundant_state_filter.h"
 #include "game/titles/ff13_2/camera/aspect_ratio.h"
-#include "patch/vtable_hook.h"
+#include "patch/vtable_cache.h"
 
 #include <windows.h>
 #include <d3d9.h>
@@ -14,7 +15,6 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <deque>
 
 namespace novafix::d3d9::device_state_hooks {
 namespace {
@@ -23,16 +23,26 @@ using SetRenderStateFn = HRESULT (STDMETHODCALLTYPE*)(
     IDirect3DDevice9*, D3DRENDERSTATETYPE, DWORD);
 using SetTextureFn = HRESULT (STDMETHODCALLTYPE*)(
     IDirect3DDevice9*, DWORD, IDirect3DBaseTexture9*);
-using SetTextureStageStateFn = HRESULT (STDMETHODCALLTYPE*)(
-    IDirect3DDevice9*, DWORD, D3DTEXTURESTAGESTATETYPE, DWORD);
 using SetVertexShaderConstantFFn = HRESULT (STDMETHODCALLTYPE*)(
     IDirect3DDevice9*, UINT, const float*, UINT);
+using SetVertexShaderConstantBFn = HRESULT (STDMETHODCALLTYPE*)(
+    IDirect3DDevice9*, UINT, const BOOL*, UINT);
 using SetVertexShaderFn = HRESULT (STDMETHODCALLTYPE*)(
     IDirect3DDevice9*, IDirect3DVertexShader9*);
 using CreateVertexShaderFn = HRESULT (STDMETHODCALLTYPE*)(
     IDirect3DDevice9*, const DWORD*, IDirect3DVertexShader9**);
+using SetVertexDeclarationFn = HRESULT (STDMETHODCALLTYPE*)(
+    IDirect3DDevice9*, IDirect3DVertexDeclaration9*);
+using SetFvfFn = HRESULT (STDMETHODCALLTYPE*)(IDirect3DDevice9*, DWORD);
 using SetStreamSourceFn = HRESULT (STDMETHODCALLTYPE*)(
     IDirect3DDevice9*, UINT, IDirect3DVertexBuffer9*, UINT, UINT);
+using SetStreamSourceFreqFn = HRESULT (STDMETHODCALLTYPE*)(
+    IDirect3DDevice9*, UINT, UINT);
+using SetIndicesFn = HRESULT (STDMETHODCALLTYPE*)(
+    IDirect3DDevice9*, IDirect3DIndexBuffer9*);
+using DrawIndexedPrimitiveUPFn = HRESULT (STDMETHODCALLTYPE*)(
+    IDirect3DDevice9*, D3DPRIMITIVETYPE, UINT, UINT, UINT, const void*,
+    D3DFORMAT, const void*, UINT);
 using CreateStateBlockFn = HRESULT (STDMETHODCALLTYPE*)(
     IDirect3DDevice9*, D3DSTATEBLOCKTYPE, IDirect3DStateBlock9**);
 using BeginStateBlockFn = HRESULT (STDMETHODCALLTYPE*)(IDirect3DDevice9*);
@@ -43,11 +53,16 @@ using StateBlockApplyFn = HRESULT (STDMETHODCALLTYPE*)(IDirect3DStateBlock9*);
 enum class Claim : std::uint8_t {
     RenderState,
     Texture,
-    TextureStageState,
     VertexShaderConstantF,
+    VertexShaderConstantB,
     VertexShader,
     CreateVertexShader,
+    VertexDeclaration,
+    Fvf,
     StreamSource,
+    StreamSourceFreq,
+    Indices,
+    DrawIndexedPrimitiveUp,
     CreateStateBlock,
     BeginStateBlock,
     EndStateBlock,
@@ -60,11 +75,16 @@ struct VtableRecord {
     void** vtable{};
     SetRenderStateFn setRenderState{};
     SetTextureFn setTexture{};
-    SetTextureStageStateFn setTextureStageState{};
     SetVertexShaderConstantFFn setVertexShaderConstantF{};
+    SetVertexShaderConstantBFn setVertexShaderConstantB{};
     SetVertexShaderFn setVertexShader{};
     CreateVertexShaderFn createVertexShader{};
+    SetVertexDeclarationFn setVertexDeclaration{};
+    SetFvfFn setFvf{};
     SetStreamSourceFn setStreamSource{};
+    SetStreamSourceFreqFn setStreamSourceFreq{};
+    SetIndicesFn setIndices{};
+    DrawIndexedPrimitiveUPFn drawIndexedPrimitiveUP{};
     CreateStateBlockFn createStateBlock{};
     BeginStateBlockFn beginStateBlock{};
     EndStateBlockFn endStateBlock{};
@@ -77,69 +97,47 @@ struct StateBlockVtableRecord {
     patch::registry::ClaimId claim{};
 };
 
-std::deque<VtableRecord> g_vtables;
-SRWLOCK g_vtableLock = SRWLOCK_INIT;
-std::deque<StateBlockVtableRecord> g_stateBlockVtables;
-SRWLOCK g_stateBlockLock = SRWLOCK_INIT;
+patch::VtableCache<VtableRecord, 4u> g_vtables;
+patch::VtableCache<StateBlockVtableRecord, 1u> g_stateBlockVtables;
 std::atomic_bool g_stateBlockHookFailureLogged{false};
 std::atomic_bool g_minimapShaderFailureLogged{false};
+volatile LONG g_minimapVariantBoundAny = 0;
 thread_local bool g_minimapVariantBound{};
+
+__forceinline void SetMinimapVariantBound(bool bound) noexcept {
+    if (bound) {
+        if (!g_minimapVariantBound) {
+            g_minimapVariantBound = true;
+            InterlockedIncrement(&g_minimapVariantBoundAny);
+        }
+    } else if (g_minimapVariantBoundAny != 0 && g_minimapVariantBound) {
+        g_minimapVariantBound = false;
+        InterlockedDecrement(&g_minimapVariantBoundAny);
+    }
+}
 
 patch::registry::ClaimId* ClaimSlot(VtableRecord& record, Claim claim) {
     return &record.claims[static_cast<std::size_t>(claim)];
 }
 
-const VtableRecord* FindVtable(IDirect3DDevice9* device) {
-    void** table = device ? *reinterpret_cast<void***>(device) : nullptr;
-    if (!table) return nullptr;
-    thread_local void** cachedTable{};
-    thread_local const VtableRecord* cachedRecord{};
-    if (table == cachedTable && cachedRecord) return cachedRecord;
-    const VtableRecord* result{};
-    AcquireSRWLockShared(&g_vtableLock);
-    for (const auto& record : g_vtables) {
-        if (record.vtable == table) {
-            result = &record;
-            break;
-        }
-    }
-    ReleaseSRWLockShared(&g_vtableLock);
-    if (result) {
-        cachedTable = table;
-        cachedRecord = result;
-    }
-    return result;
+__forceinline const VtableRecord* FindVtable(IDirect3DDevice9* device) {
+    return g_vtables.Find(device);
 }
 
-const StateBlockVtableRecord* FindStateBlockVtable(
+__forceinline const StateBlockVtableRecord* FindStateBlockVtable(
     IDirect3DStateBlock9* stateBlock) {
-    void** table = stateBlock
-        ? *reinterpret_cast<void***>(stateBlock) : nullptr;
-    if (!table) return nullptr;
-    thread_local void** cachedTable{};
-    thread_local const StateBlockVtableRecord* cachedRecord{};
-    if (table == cachedTable && cachedRecord) return cachedRecord;
-    const StateBlockVtableRecord* result{};
-    AcquireSRWLockShared(&g_stateBlockLock);
-    for (const auto& record : g_stateBlockVtables) {
-        if (record.vtable == table) {
-            result = &record;
-            break;
-        }
-    }
-    ReleaseSRWLockShared(&g_stateBlockLock);
-    if (result) {
-        cachedTable = table;
-        cachedRecord = result;
-    }
-    return result;
+    return g_stateBlockVtables.Find(stateBlock);
 }
 
 HRESULT STDMETHODCALLTYPE StateBlockApplyHook(IDirect3DStateBlock9* self) {
     const StateBlockVtableRecord* record = FindStateBlockVtable(self);
     if (!record || !record->apply) return D3DERR_INVALIDCALL;
     const HRESULT result = record->apply(self);
-    if (SUCCEEDED(result)) redundant_state_filter::Invalidate();
+    if (SUCCEEDED(result)) {
+        SetMinimapVariantBound(false);
+        shader_corrections::g_opaqueShadowProducerBoundFlag = 0;
+        redundant_state_filter::Invalidate();
+    }
     return result;
 }
 
@@ -147,75 +145,38 @@ void TrackStateBlock(IDirect3DStateBlock9* stateBlock) {
     if (!stateBlock) return;
     void** table = *reinterpret_cast<void***>(stateBlock);
     if (!table) return;
-    AcquireSRWLockExclusive(&g_stateBlockLock);
-    for (const auto& record : g_stateBlockVtables) {
-        if (record.vtable == table) {
-            ReleaseSRWLockExclusive(&g_stateBlockLock);
-            return;
-        }
-    }
-    g_stateBlockVtables.emplace_back();
-    StateBlockVtableRecord& record = g_stateBlockVtables.back();
-    record.vtable = table;
-    void* original{};
-    const bool installed = ReplaceVtableSlot(
-        "d3d9-state-block:apply", table, 5u,
-        reinterpret_cast<void*>(&StateBlockApplyHook), &original,
-        &record.claim);
-    if (installed) {
-        record.apply = reinterpret_cast<StateBlockApplyFn>(original);
-    } else {
-        g_stateBlockVtables.pop_back();
-    }
-    ReleaseSRWLockExclusive(&g_stateBlockLock);
-    if (!installed && !g_stateBlockHookFailureLogged.exchange(true)) {
-        LogWarning("XIII-2 could not hook a D3D9 state block: redundant-state filtering will fail open");
+    bool installAttempted = false;
+    bool installed = false;
+    g_stateBlockVtables.RegisterIfAbsent(
+        table, [&](StateBlockVtableRecord& record) {
+            installAttempted = true;
+            installed = patch::InstallVtableSlot(
+                true, "d3d9-state-block:apply", table, 5u,
+                reinterpret_cast<void*>(&StateBlockApplyHook),
+                record.apply, &record.claim);
+            return installed;
+        });
+    if (installAttempted && !installed &&
+        !g_stateBlockHookFailureLogged.exchange(true)) {
+        LogWarning("D3D9 state block hook failed: redundant-state filtering will fail open");
         redundant_state_filter::Configure(false);
     }
 }
 
 HRESULT STDMETHODCALLTYPE SetRenderStateHook(
     IDirect3DDevice9* self, D3DRENDERSTATETYPE state, DWORD value) {
-    if (redundant_state_filter::RenderState(self, state, value)) {
-        return D3D_OK;
-    }
     const VtableRecord* functions = FindVtable(self);
     if (!functions || !functions->setRenderState) return D3DERR_INVALIDCALL;
-    const HRESULT result = functions->setRenderState(self, state, value);
-    if (SUCCEEDED(result)) {
-        redundant_state_filter::CommitRenderState(self, state, value);
-    }
-    return result;
+    return redundant_state_filter::FilterRenderState(
+        self, functions->setRenderState, state, value);
 }
 
 HRESULT STDMETHODCALLTYPE SetTextureHook(
     IDirect3DDevice9* self, DWORD stage, IDirect3DBaseTexture9* texture) {
-    if (redundant_state_filter::Texture(self, stage, texture)) return D3D_OK;
     const VtableRecord* functions = FindVtable(self);
     if (!functions || !functions->setTexture) return D3DERR_INVALIDCALL;
-    const HRESULT result = functions->setTexture(self, stage, texture);
-    if (SUCCEEDED(result)) {
-        redundant_state_filter::CommitTexture(self, stage, texture);
-    }
-    return result;
-}
-
-HRESULT STDMETHODCALLTYPE SetTextureStageStateHook(
-    IDirect3DDevice9* self, DWORD stage, D3DTEXTURESTAGESTATETYPE type,
-    DWORD value) {
-    if (redundant_state_filter::TextureStageState(
-            self, stage, type, value)) return D3D_OK;
-    const VtableRecord* functions = FindVtable(self);
-    if (!functions || !functions->setTextureStageState) {
-        return D3DERR_INVALIDCALL;
-    }
-    const HRESULT result =
-        functions->setTextureStageState(self, stage, type, value);
-    if (SUCCEEDED(result)) {
-        redundant_state_filter::CommitTextureStageState(
-            self, stage, type, value);
-    }
-    return result;
+    return redundant_state_filter::FilterTexture(
+        self, functions->setTexture, stage, texture);
 }
 
 HRESULT STDMETHODCALLTYPE SetVertexShaderConstantFHook(
@@ -225,28 +186,26 @@ HRESULT STDMETHODCALLTYPE SetVertexShaderConstantFHook(
     if (!functions || !functions->setVertexShaderConstantF) {
         return D3DERR_INVALIDCALL;
     }
-    const bool redundant = redundant_state_filter::VertexShaderConstantF(
-        self, startRegister, values, vectorCount);
-    const HRESULT result = redundant ? D3D_OK :
-        functions->setVertexShaderConstantF(
-            self, startRegister, values, vectorCount);
-    if (SUCCEEDED(result)) {
-        if (!redundant) {
-            redundant_state_filter::CommitVertexShaderConstantF(
-                self, startRegister, values, vectorCount);
-        }
-        if (g_minimapVariantBound && startRegister <= 3u &&
-            startRegister + vectorCount >= 4u) {
-            const auto clip =
-                game::xiii2_aspect_ratio::CurrentMinimapClipCorrection();
-            if (clip.active) {
-                const HRESULT correction = functions->setVertexShaderConstantF(
-                    self, 254u, clip.constants.data(), 2u);
-                if (SUCCEEDED(correction)) {
-                    redundant_state_filter::CommitVertexShaderConstantF(
-                        self, 254u, clip.constants.data(), 2u);
-                }
-            }
+    const HRESULT result = redundant_state_filter::IsEnabledFast()
+        ? redundant_state_filter::FilterVertexShaderConstantF(
+              self, functions->setVertexShaderConstantF,
+              startRegister, values, vectorCount)
+        : functions->setVertexShaderConstantF(
+              self, startRegister, values, vectorCount);
+    if (SUCCEEDED(result) &&
+        g_minimapVariantBoundAny != 0 &&
+        game::xiii2_aspect_ratio::IsMinimapClipActive() &&
+        startRegister <= 3u && startRegister + vectorCount >= 4u &&
+        g_minimapVariantBound) {
+        const auto clip =
+            game::xiii2_aspect_ratio::CurrentMinimapClipCorrection();
+        if (clip.active) {
+            (void)(redundant_state_filter::IsEnabledFast()
+                ? redundant_state_filter::FilterVertexShaderConstantF(
+                      self, functions->setVertexShaderConstantF,
+                      254u, clip.constants.data(), 2u)
+                : functions->setVertexShaderConstantF(
+                      self, 254u, clip.constants.data(), 2u));
         }
     }
     return result;
@@ -268,7 +227,7 @@ HRESULT STDMETHODCALLTYPE CreateVertexShaderHook(
     const HRESULT variantResult = functions->createVertexShader(
         self, minimap_shader_variant::CorrectedBytecode(), &corrected);
     if (SUCCEEDED(variantResult) && corrected) {
-        minimap_shader_variant::Record(*output, corrected);
+        minimap_shader_variant::Record(self, *output, corrected);
     } else if (!g_minimapShaderFailureLogged.exchange(true)) {
         LogWarning("XIII-2 minimap clip vertex shader creation failed: result=0x%08lX",
                    static_cast<unsigned long>(variantResult));
@@ -280,24 +239,35 @@ HRESULT STDMETHODCALLTYPE SetVertexShaderHook(
     IDirect3DDevice9* self, IDirect3DVertexShader9* shader) {
     const VtableRecord* functions = FindVtable(self);
     if (!functions || !functions->setVertexShader) return D3DERR_INVALIDCALL;
+    if (redundant_state_filter::IsRecordingStateBlock(self)) {
+        return functions->setVertexShader(self, shader);
+    }
+    if (!game::xiii2_aspect_ratio::IsMinimapClipActive()) {
+        SetMinimapVariantBound(false);
+        if (!redundant_state_filter::IsEnabledFast()) {
+            return functions->setVertexShader(self, shader);
+        }
+        return redundant_state_filter::FilterVertexShader(
+            self, functions->setVertexShader, shader);
+    }
+
     const auto clip = game::xiii2_aspect_ratio::CurrentMinimapClipCorrection();
     IDirect3DVertexShader9* const resolved = clip.active
         ? minimap_shader_variant::Resolve(shader) : shader;
-    g_minimapVariantBound = clip.active && resolved != shader;
-    const bool redundant = redundant_state_filter::VertexShader(self, resolved);
-    const HRESULT result = redundant ? D3D_OK :
-        functions->setVertexShader(self, resolved);
+    const bool variantBound = clip.active && resolved != shader;
+    const HRESULT result = redundant_state_filter::IsEnabledFast()
+        ? redundant_state_filter::FilterVertexShader(
+              self, functions->setVertexShader, resolved)
+        : functions->setVertexShader(self, resolved);
     if (SUCCEEDED(result)) {
-        if (!redundant) {
-            redundant_state_filter::CommitVertexShader(self, resolved);
-        }
-        if (g_minimapVariantBound && functions->setVertexShaderConstantF) {
-            const HRESULT correction = functions->setVertexShaderConstantF(
-                self, 254u, clip.constants.data(), 2u);
-            if (SUCCEEDED(correction)) {
-                redundant_state_filter::CommitVertexShaderConstantF(
-                    self, 254u, clip.constants.data(), 2u);
-            }
+        SetMinimapVariantBound(variantBound);
+        if (variantBound && functions->setVertexShaderConstantF) {
+            (void)(redundant_state_filter::IsEnabledFast()
+                ? redundant_state_filter::FilterVertexShaderConstantF(
+                      self, functions->setVertexShaderConstantF,
+                      254u, clip.constants.data(), 2u)
+                : functions->setVertexShaderConstantF(
+                      self, 254u, clip.constants.data(), 2u));
         }
     }
     return result;
@@ -306,17 +276,81 @@ HRESULT STDMETHODCALLTYPE SetVertexShaderHook(
 HRESULT STDMETHODCALLTYPE SetStreamSourceHook(
     IDirect3DDevice9* self, UINT stream, IDirect3DVertexBuffer9* buffer,
     UINT offset, UINT stride) {
-    if (redundant_state_filter::StreamSource(
-            self, stream, buffer, offset, stride)) return D3D_OK;
     const VtableRecord* functions = FindVtable(self);
     if (!functions || !functions->setStreamSource) return D3DERR_INVALIDCALL;
-    const HRESULT result = functions->setStreamSource(
-        self, stream, buffer, offset, stride);
+    return redundant_state_filter::FilterStreamSource(
+        self, functions->setStreamSource, stream, buffer, offset, stride);
+}
+
+HRESULT STDMETHODCALLTYPE SetStreamSourceFreqHook(
+    IDirect3DDevice9* self, UINT stream, UINT setting) {
+    const VtableRecord* functions = FindVtable(self);
+    if (!functions || !functions->setStreamSourceFreq) {
+        return D3DERR_INVALIDCALL;
+    }
+    return redundant_state_filter::FilterStreamSourceFreq(
+        self, functions->setStreamSourceFreq, stream, setting);
+}
+
+HRESULT STDMETHODCALLTYPE SetIndicesHook(
+    IDirect3DDevice9* self, IDirect3DIndexBuffer9* indexBuffer) {
+    const VtableRecord* functions = FindVtable(self);
+    if (!functions || !functions->setIndices) {
+        return D3DERR_INVALIDCALL;
+    }
+    return redundant_state_filter::FilterIndices(
+        self, functions->setIndices, indexBuffer);
+}
+
+HRESULT STDMETHODCALLTYPE DrawIndexedPrimitiveUPHook(
+    IDirect3DDevice9* self, D3DPRIMITIVETYPE primitiveType,
+    UINT minVertexIndex, UINT numVertices, UINT primitiveCount,
+    const void* indexData, D3DFORMAT indexDataFormat,
+    const void* vertexStreamZeroData, UINT vertexStreamZeroStride) {
+    const VtableRecord* functions = FindVtable(self);
+    if (!functions || !functions->drawIndexedPrimitiveUP) {
+        return D3DERR_INVALIDCALL;
+    }
+    const HRESULT result = functions->drawIndexedPrimitiveUP(
+        self, primitiveType, minVertexIndex, numVertices, primitiveCount,
+        indexData, indexDataFormat, vertexStreamZeroData,
+        vertexStreamZeroStride);
     if (SUCCEEDED(result)) {
-        redundant_state_filter::CommitStreamSource(
-            self, stream, buffer, offset, stride);
+        redundant_state_filter::InvalidateIndices(self);
     }
     return result;
+}
+
+HRESULT STDMETHODCALLTYPE SetVertexDeclarationHook(
+    IDirect3DDevice9* self, IDirect3DVertexDeclaration9* decl) {
+    const VtableRecord* functions = FindVtable(self);
+    if (!functions || !functions->setVertexDeclaration) {
+        return D3DERR_INVALIDCALL;
+    }
+    return redundant_state_filter::FilterVertexDeclaration(
+        self, functions->setVertexDeclaration, decl);
+}
+
+HRESULT STDMETHODCALLTYPE SetFvfHook(IDirect3DDevice9* self, DWORD fvf) {
+    const VtableRecord* functions = FindVtable(self);
+    if (!functions || !functions->setFvf) return D3DERR_INVALIDCALL;
+    const HRESULT result = functions->setFvf(self, fvf);
+    if (SUCCEEDED(result)) {
+        redundant_state_filter::InvalidateVertexDeclaration(self);
+    }
+    return result;
+}
+
+HRESULT STDMETHODCALLTYPE SetVertexShaderConstantBHook(
+    IDirect3DDevice9* self, UINT startRegister, const BOOL* values,
+    UINT boolCount) {
+    const VtableRecord* functions = FindVtable(self);
+    if (!functions || !functions->setVertexShaderConstantB) {
+        return D3DERR_INVALIDCALL;
+    }
+    return redundant_state_filter::FilterVertexShaderConstantB(
+        self, functions->setVertexShaderConstantB,
+        startRegister, values, boolCount);
 }
 
 HRESULT STDMETHODCALLTYPE CreateStateBlockHook(
@@ -347,132 +381,133 @@ HRESULT STDMETHODCALLTYPE EndStateBlockHook(
     return result;
 }
 
-template <typename Function>
-bool InstallSlot(bool enabled, const char* feature, void** table,
-                 std::size_t index, void* replacement, Function& destination,
-                 patch::registry::ClaimId* claim) {
-    if (!enabled) return false;
-    void* original{};
-    const bool installed = ReplaceVtableSlot(
-        feature, table, index, replacement, &original, claim);
-    if (installed) destination = reinterpret_cast<Function>(original);
-    return installed;
-}
-
 } // namespace
 
 void Install(void** table, const DeviceHookPolicy& policy) {
-    if (!table) return;
-    AcquireSRWLockExclusive(&g_vtableLock);
-    VtableRecord* record{};
-    for (auto& candidate : g_vtables) {
-        if (candidate.vtable == table) {
-            record = &candidate;
-            break;
-        }
-    }
-    if (record) {
-        ReleaseSRWLockExclusive(&g_vtableLock);
-        return;
-    }
-    g_vtables.emplace_back();
-    record = &g_vtables.back();
-    record->vtable = table;
-    (void)InstallSlot(
-        policy.setRenderState,
-        "d3d9-device:set-render-state", table, 57u,
-        reinterpret_cast<void*>(&SetRenderStateHook), record->setRenderState,
-        ClaimSlot(*record, Claim::RenderState));
-    (void)InstallSlot(
-        policy.setTexture, "d3d9-device:set-texture", table,
-        65u, reinterpret_cast<void*>(&SetTextureHook), record->setTexture,
-        ClaimSlot(*record, Claim::Texture));
-    (void)InstallSlot(
-        policy.setTextureStageState,
-        "d3d9-device:set-texture-stage-state", table, 67u,
-        reinterpret_cast<void*>(&SetTextureStageStateHook),
-        record->setTextureStageState,
-        ClaimSlot(*record, Claim::TextureStageState));
-    (void)InstallSlot(
-        policy.setVertexShaderConstantF,
-        "d3d9-device:set-vertex-constants", table, 94u,
-        reinterpret_cast<void*>(&SetVertexShaderConstantFHook),
-        record->setVertexShaderConstantF,
-        ClaimSlot(*record, Claim::VertexShaderConstantF));
-    (void)InstallSlot(
-        policy.createVertexShader,
-        "d3d9-device:create-vertex-shader", table, 91u,
-        reinterpret_cast<void*>(&CreateVertexShaderHook),
-        record->createVertexShader,
-        ClaimSlot(*record, Claim::CreateVertexShader));
-    (void)InstallSlot(
-        policy.setVertexShader,
-        "d3d9-device:set-vertex-shader", table, 92u,
-        reinterpret_cast<void*>(&SetVertexShaderHook), record->setVertexShader,
-        ClaimSlot(*record, Claim::VertexShader));
-    (void)InstallSlot(
-        policy.setStreamSource,
-        "d3d9-device:set-stream-source", table, 100u,
-        reinterpret_cast<void*>(&SetStreamSourceHook), record->setStreamSource,
-        ClaimSlot(*record, Claim::StreamSource));
-    const bool createStateBlock = InstallSlot(
-        policy.stateBlocks, "d3d9-device:create-state-block",
-        table, 59u, reinterpret_cast<void*>(&CreateStateBlockHook),
-        record->createStateBlock, ClaimSlot(*record, Claim::CreateStateBlock));
-    const bool beginStateBlock = InstallSlot(
-        policy.stateBlocks, "d3d9-device:begin-state-block",
-        table, 60u, reinterpret_cast<void*>(&BeginStateBlockHook),
-        record->beginStateBlock, ClaimSlot(*record, Claim::BeginStateBlock));
-    const bool endStateBlock = InstallSlot(
-        policy.stateBlocks, "d3d9-device:end-state-block",
-        table, 61u, reinterpret_cast<void*>(&EndStateBlockHook),
-        record->endStateBlock, ClaimSlot(*record, Claim::EndStateBlock));
-    ReleaseSRWLockExclusive(&g_vtableLock);
+    bool createStateBlock = true;
+    bool beginStateBlock = true;
+    bool endStateBlock = true;
+    const bool installed = g_vtables.RegisterIfAbsent(
+        table, [&](VtableRecord& record) {
+            (void)patch::InstallVtableSlot(
+                policy.setRenderState,
+                "d3d9-device:set-render-state", table, 57u,
+                reinterpret_cast<void*>(&SetRenderStateHook),
+                record.setRenderState, ClaimSlot(record, Claim::RenderState));
+            (void)patch::InstallVtableSlot(
+                policy.setTexture, "d3d9-device:set-texture", table,
+                65u, reinterpret_cast<void*>(&SetTextureHook),
+                record.setTexture, ClaimSlot(record, Claim::Texture));
+            (void)patch::InstallVtableSlot(
+                policy.setVertexShaderConstantF,
+                "d3d9-device:set-vertex-constants", table, 94u,
+                reinterpret_cast<void*>(&SetVertexShaderConstantFHook),
+                record.setVertexShaderConstantF,
+                ClaimSlot(record, Claim::VertexShaderConstantF));
+            (void)patch::InstallVtableSlot(
+                policy.setVertexShaderConstantB,
+                "d3d9-device:set-vertex-constants-b", table, 98u,
+                reinterpret_cast<void*>(&SetVertexShaderConstantBHook),
+                record.setVertexShaderConstantB,
+                ClaimSlot(record, Claim::VertexShaderConstantB));
+            (void)patch::InstallVtableSlot(
+                policy.createVertexShader,
+                "d3d9-device:create-vertex-shader", table, 91u,
+                reinterpret_cast<void*>(&CreateVertexShaderHook),
+                record.createVertexShader,
+                ClaimSlot(record, Claim::CreateVertexShader));
+            (void)patch::InstallVtableSlot(
+                policy.setVertexShader,
+                "d3d9-device:set-vertex-shader", table, 92u,
+                reinterpret_cast<void*>(&SetVertexShaderHook),
+                record.setVertexShader, ClaimSlot(record, Claim::VertexShader));
+            (void)patch::InstallVtableSlot(
+                policy.setVertexDeclaration,
+                "d3d9-device:set-vertex-declaration", table, 87u,
+                reinterpret_cast<void*>(&SetVertexDeclarationHook),
+                record.setVertexDeclaration,
+                ClaimSlot(record, Claim::VertexDeclaration));
+            (void)patch::InstallVtableSlot(
+                policy.setFvf,
+                "d3d9-device:set-fvf", table, 89u,
+                reinterpret_cast<void*>(&SetFvfHook), record.setFvf,
+                ClaimSlot(record, Claim::Fvf));
+            (void)patch::InstallVtableSlot(
+                policy.setStreamSource,
+                "d3d9-device:set-stream-source", table, 100u,
+                reinterpret_cast<void*>(&SetStreamSourceHook),
+                record.setStreamSource, ClaimSlot(record, Claim::StreamSource));
+            (void)patch::InstallVtableSlot(
+                policy.setStreamSourceFreq,
+                "d3d9-device:set-stream-source-freq", table, 102u,
+                reinterpret_cast<void*>(&SetStreamSourceFreqHook),
+                record.setStreamSourceFreq,
+                ClaimSlot(record, Claim::StreamSourceFreq));
+            (void)patch::InstallVtableSlot(
+                policy.setIndices,
+                "d3d9-device:set-indices", table, 104u,
+                reinterpret_cast<void*>(&SetIndicesHook),
+                record.setIndices, ClaimSlot(record, Claim::Indices));
+            (void)patch::InstallVtableSlot(
+                policy.setIndices,
+                "d3d9-device:draw-indexed-primitive-up", table, 84u,
+                reinterpret_cast<void*>(&DrawIndexedPrimitiveUPHook),
+                record.drawIndexedPrimitiveUP,
+                ClaimSlot(record, Claim::DrawIndexedPrimitiveUp));
+            createStateBlock = patch::InstallVtableSlot(
+                policy.stateBlocks, "d3d9-device:create-state-block",
+                table, 59u, reinterpret_cast<void*>(&CreateStateBlockHook),
+                record.createStateBlock,
+                ClaimSlot(record, Claim::CreateStateBlock));
+            beginStateBlock = patch::InstallVtableSlot(
+                policy.stateBlocks, "d3d9-device:begin-state-block",
+                table, 60u, reinterpret_cast<void*>(&BeginStateBlockHook),
+                record.beginStateBlock,
+                ClaimSlot(record, Claim::BeginStateBlock));
+            endStateBlock = patch::InstallVtableSlot(
+                policy.stateBlocks, "d3d9-device:end-state-block",
+                table, 61u, reinterpret_cast<void*>(&EndStateBlockHook),
+                record.endStateBlock, ClaimSlot(record, Claim::EndStateBlock));
+            return true;
+        });
 
-    if (policy.stateBlocks &&
+    if (installed && policy.stateBlocks &&
         (!createStateBlock || !beginStateBlock || !endStateBlock)) {
         redundant_state_filter::Configure(false);
     }
 }
 
 void Reactivate(void** table) {
-    if (!table) return;
-    std::array<patch::registry::ClaimId, kClaimCount> claims{};
-    AcquireSRWLockShared(&g_vtableLock);
-    for (const auto& record : g_vtables) {
-        if (record.vtable == table) {
-            claims = record.claims;
-            break;
+    const VtableRecord* record = g_vtables.FindByTable(table);
+    bool reactivated = true;
+    if (record) {
+        for (const patch::registry::ClaimId claim : record->claims) {
+            if (claim && !patch::registry::ReactivateVtableClaim(claim)) {
+                reactivated = false;
+            }
         }
     }
-    ReleaseSRWLockShared(&g_vtableLock);
-    bool reactivated = true;
-    for (const patch::registry::ClaimId claim : claims) {
-        if (claim && !patch::registry::ReactivateVtableClaim(claim)) {
+    g_stateBlockVtables.ForEachShared([&](const StateBlockVtableRecord& sb) {
+        if (sb.claim && !patch::registry::ReactivateVtableClaim(sb.claim)) {
             reactivated = false;
         }
-    }
+    });
     if (!reactivated) {
         redundant_state_filter::Configure(false);
-        LogError("XIII-2 D3D9 state-hook reactivation failed: table=%p redundant-state-filter=disabled",
+        LogError("D3D9 state-hook reactivation failed: table=%p redundant-state-filter=disabled",
                  table);
     }
 }
 
 void MarkDormant(void** table) {
-    if (!table) return;
-    std::array<patch::registry::ClaimId, kClaimCount> claims{};
-    AcquireSRWLockShared(&g_vtableLock);
-    for (const auto& record : g_vtables) {
-        if (record.vtable == table) {
-            claims = record.claims;
-            break;
+    if (const VtableRecord* record = g_vtables.FindByTable(table)) {
+        for (const patch::registry::ClaimId claim : record->claims) {
+            if (claim) patch::registry::MarkDormant(claim);
         }
     }
-    ReleaseSRWLockShared(&g_vtableLock);
-    for (const patch::registry::ClaimId claim : claims) {
-        if (claim) patch::registry::MarkDormant(claim);
-    }
+    g_stateBlockVtables.ForEachShared([](const StateBlockVtableRecord& sb) {
+        if (sb.claim) patch::registry::MarkDormant(sb.claim);
+    });
 }
 
 } // namespace novafix::d3d9::device_state_hooks

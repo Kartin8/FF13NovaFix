@@ -5,13 +5,12 @@
 #include "d3d9/shaders/bytecode/alpha_shadow.h"
 #include "d3d9/shaders/bytecode/opaque_shadow_fixed_depth.h"
 #include "d3d9/shaders/shader_bytecode_identity.h"
+#include "d3d9/shaders/shader_variant_table.h"
 #include "game/core/game_profile.h"
 #include "settings/graphics_settings.h"
 
 #include <windows.h>
 
-#include <algorithm>
-#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -20,24 +19,33 @@
 namespace novafix::d3d9::shader_corrections {
 namespace {
 
-struct OpaqueShadowVariants {
-    std::atomic<IDirect3DPixelShader9*> original{nullptr};
-    std::atomic<IDirect3DPixelShader9*> fixedDepth{nullptr};
-};
-
 constexpr std::uint64_t kOpaqueShadowProducerHash =
     0x060B9A63A30B8F34ull;
-constexpr std::size_t kOpaqueShadowVariantCapacity = 16u;
-std::array<OpaqueShadowVariants, kOpaqueShadowVariantCapacity>
-    g_opaqueShadowVariants{};
-SRWLOCK g_opaqueShadowVariantLock = SRWLOCK_INIT;
-std::atomic_uint g_opaqueShadowVariantCount{0};
+ShaderVariantTable<IDirect3DPixelShader9> g_opaqueShadowTable;
 std::atomic_bool g_opaqueShadowFixedDepthRejected{false};
 std::atomic_bool g_shaderReplacementFailureLogged{false};
 std::atomic_bool g_opaqueShadowTableFullLogged{false};
 std::atomic<OpaqueShadowMode> g_opaqueShadowMode{OpaqueShadowMode::Native};
-std::atomic_bool g_opaqueShadowProducerBound{false};
 std::atomic_uint32_t g_opaqueShadowBiasBits{0};
+
+} // namespace
+
+volatile long g_opaqueShadowActive = 0;
+volatile long g_opaqueShadowVariantCountFast = 0;
+volatile long g_opaqueShadowProducerBoundFlag = 0;
+IDirect3DPixelShader9* volatile g_fastOpaqueOriginal = nullptr;
+IDirect3DPixelShader9* volatile g_fastOpaqueFixedDepth = nullptr;
+
+namespace {
+
+void SyncOpaqueShadowFastState() noexcept {
+    const unsigned count = g_opaqueShadowTable.Count();
+    const OpaqueShadowMode mode =
+        g_opaqueShadowMode.load(std::memory_order_acquire);
+    g_opaqueShadowVariantCountFast = static_cast<long>(count);
+    g_opaqueShadowActive =
+        (mode != OpaqueShadowMode::Native && count != 0u) ? 1L : 0L;
+}
 
 ShaderKind IdentifyOriginalShader(std::uint64_t hash) {
     return hash == 0xE3FFDEC520D824B2ull
@@ -50,29 +58,21 @@ bool ShouldReplaceShader(ShaderKind kind, bool correctionsEnabled) {
 }
 
 const DWORD* ReplacementBytecode(ShaderKind kind) {
-    switch (kind) {
-    case ShaderKind::AlphaShadow:
-        return reinterpret_cast<const DWORD*>(g_alpha_shadow);
-    case ShaderKind::Unknown:
-    case ShaderKind::Count:
-        return nullptr;
-    }
-    return nullptr;
+    return kind == ShaderKind::AlphaShadow
+        ? reinterpret_cast<const DWORD*>(g_alpha_shadow)
+        : nullptr;
 }
 
 const char* ShaderName(ShaderKind kind) {
-    switch (kind) {
-    case ShaderKind::AlphaShadow: return "alpha-tested shadow";
-    case ShaderKind::Unknown:
-    case ShaderKind::Count:
-        return "unknown";
-    }
-    return "unknown";
+    return kind == ShaderKind::AlphaShadow
+        ? "alpha-tested shadow"
+        : "unknown";
 }
 
 void PublishOpaqueShadowProducerBound(bool bound) {
-    if (g_opaqueShadowProducerBound.load(std::memory_order_relaxed) != bound) {
-        g_opaqueShadowProducerBound.store(bound, std::memory_order_release);
+    const long desired = bound ? 1L : 0L;
+    if (g_opaqueShadowProducerBoundFlag != desired) {
+        g_opaqueShadowProducerBoundFlag = desired;
     }
 }
 
@@ -142,8 +142,8 @@ const DWORD* OpaqueShadowBytecode(OpaqueShadowMode mode) {
 }
 
 void RecordOpaqueShadowVariant(
-    IDirect3DPixelShader9* original, OpaqueShadowMode mode,
-    IDirect3DPixelShader9* variant, HRESULT result) {
+    IDirect3DDevice9* device, IDirect3DPixelShader9* original,
+    OpaqueShadowMode mode, IDirect3DPixelShader9* variant, HRESULT result) {
     if (!original || mode == OpaqueShadowMode::Native) return;
     if (FAILED(result) || !variant) {
         if (mode == OpaqueShadowMode::FixedFunctionDepth) {
@@ -157,35 +157,23 @@ void RecordOpaqueShadowVariant(
         return;
     }
 
-    AcquireSRWLockExclusive(&g_opaqueShadowVariantLock);
-    OpaqueShadowVariants* target = nullptr;
-    for (auto& record : g_opaqueShadowVariants) {
-        IDirect3DPixelShader9* const recorded =
-            record.original.load(std::memory_order_relaxed);
-        if (recorded == original) {
-            target = &record;
-            break;
-        }
-        if (!recorded && !target) target = &record;
-    }
-    if (target && !target->original.load(std::memory_order_relaxed)) {
-        if (mode == OpaqueShadowMode::FixedFunctionDepth) {
-            target->fixedDepth.store(variant, std::memory_order_relaxed);
-        }
-        // Store original last with release semantics so lock-free readers can't see it before the matching variant is initialized.
-        target->original.store(original, std::memory_order_release);
-        g_opaqueShadowVariantCount.fetch_add(1u, std::memory_order_relaxed);
-    } else if (target && mode == OpaqueShadowMode::FixedFunctionDepth) {
-        target->fixedDepth.store(variant, std::memory_order_release);
-    }
-    ReleaseSRWLockExclusive(&g_opaqueShadowVariantLock);
-    if (!target) {
-        variant->Release();
+    if (mode != OpaqueShadowMode::FixedFunctionDepth) return;
+    const auto recorded = g_opaqueShadowTable.Record(
+        device, original, variant,
+        [](const auto& rec, IDirect3DPixelShader9* firstOrig,
+           IDirect3DPixelShader9* firstFixed) {
+            if (rec.updatedFirst) {
+                g_fastOpaqueFixedDepth = firstFixed;
+                MemoryBarrier();
+                g_fastOpaqueOriginal = firstOrig;
+            }
+            SyncOpaqueShadowFastState();
+        });
+    if (recorded.full) {
         if (!g_opaqueShadowTableFullLogged.exchange(
                 true, std::memory_order_acq_rel)) {
             LogWarning("XIII-2 fixed-depth shadow shader table full: variant discarded; repeats suppressed");
         }
-        return;
     }
 }
 
@@ -198,29 +186,18 @@ IDirect3DPixelShader9* ResolveOpaqueShadowMode(
         return original;
     }
 
-    IDirect3DPixelShader9* resolved{};
     bool matched = false;
-    const unsigned published = (std::min)(
-        g_opaqueShadowVariantCount.load(std::memory_order_acquire),
-        static_cast<unsigned>(g_opaqueShadowVariants.size()));
-    for (unsigned index = 0; index < published; ++index) {
-        const auto& record = g_opaqueShadowVariants[index];
-        if (record.original.load(std::memory_order_acquire) != original) {
-            continue;
-        }
-        matched = true;
-        if (mode == OpaqueShadowMode::FixedFunctionDepth) {
-            resolved = record.fixedDepth.load(std::memory_order_acquire);
-        }
-        break;
-    }
+    IDirect3DPixelShader9* const resolved =
+        g_opaqueShadowTable.Resolve(original, &matched);
     PublishOpaqueShadowProducerBound(matched);
-    if (!resolved) return original;
-    return resolved;
+    return mode == OpaqueShadowMode::FixedFunctionDepth ? resolved : original;
 }
 
 void SetOpaqueShadowMode(OpaqueShadowMode mode) {
+    AcquireSRWLockExclusive(&g_opaqueShadowTable.Lock());
     g_opaqueShadowMode.store(mode, std::memory_order_release);
+    SyncOpaqueShadowFastState();
+    ReleaseSRWLockExclusive(&g_opaqueShadowTable.Lock());
 }
 
 OpaqueShadowMode GetOpaqueShadowMode() {
@@ -229,18 +206,8 @@ OpaqueShadowMode GetOpaqueShadowMode() {
 
 bool OpaqueShadowModeAvailable(OpaqueShadowMode mode) {
     if (mode == OpaqueShadowMode::Native) return true;
-    bool available = false;
-    const unsigned published = (std::min)(
-        g_opaqueShadowVariantCount.load(std::memory_order_acquire),
-        static_cast<unsigned>(g_opaqueShadowVariants.size()));
-    for (unsigned index = 0; index < published; ++index) {
-        const auto& record = g_opaqueShadowVariants[index];
-        if (!record.original.load(std::memory_order_acquire)) continue;
-        available = mode == OpaqueShadowMode::FixedFunctionDepth &&
-                    record.fixedDepth.load(std::memory_order_acquire) != nullptr;
-        if (available) break;
-    }
-    return available;
+    return mode == OpaqueShadowMode::FixedFunctionDepth &&
+           g_opaqueShadowTable.AnyAvailable();
 }
 
 bool OpaqueShadowModeRejected(OpaqueShadowMode mode) {
@@ -251,8 +218,7 @@ bool OpaqueShadowModeRejected(OpaqueShadowMode mode) {
 void ObserveOpaqueShadowConstants(std::uint32_t startRegister,
                                   const float* values,
                                   std::uint32_t vectorCount) {
-    if (!values || vectorCount == 0u ||
-        !g_opaqueShadowProducerBound.load(std::memory_order_acquire)) {
+    if (!values || vectorCount == 0u || g_opaqueShadowProducerBoundFlag == 0) {
         return;
     }
     constexpr std::uint32_t biasRegister = 4u;
@@ -271,6 +237,23 @@ void ObserveOpaqueShadowConstants(std::uint32_t startRegister,
 
 std::uint32_t OpaqueShadowBiasBits() {
     return g_opaqueShadowBiasBits.load(std::memory_order_acquire);
+}
+
+void ReleaseOpaqueShadowVariantsForDevice(IDirect3DDevice9* device) {
+    g_opaqueShadowTable.ReleaseForDevice(
+        device,
+        [](unsigned remaining, IDirect3DPixelShader9* firstOrig,
+           IDirect3DPixelShader9* firstFixed) {
+            g_opaqueShadowProducerBoundFlag = 0L;
+            g_fastOpaqueFixedDepth = firstFixed;
+            MemoryBarrier();
+            g_fastOpaqueOriginal = firstOrig;
+            g_opaqueShadowVariantCountFast = static_cast<long>(remaining);
+            const OpaqueShadowMode mode =
+                g_opaqueShadowMode.load(std::memory_order_acquire);
+            g_opaqueShadowActive =
+                (mode != OpaqueShadowMode::Native && remaining != 0u) ? 1L : 0L;
+        });
 }
 
 } // namespace novafix::d3d9::shader_corrections
