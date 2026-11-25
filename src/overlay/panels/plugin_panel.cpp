@@ -554,7 +554,7 @@ void DrawPluginPanel() {
                     flags |= ImGuiTreeNodeFlags_DefaultOpen;
                 }
                 const std::wstring sectionStateKey =
-                    PluginOpenStateKey(plugin.id) + L"_Section_" +
+                    headerStateKey + L"_Section_" +
                     std::to_wstring(controlIndex);
                 sectionOpen = state::CollapsingHeader(
                     control.label.c_str(), sectionStateKey.c_str(), flags);

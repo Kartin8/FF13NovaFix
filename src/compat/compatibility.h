@@ -1,14 +1,17 @@
 #pragma once
 
-#include "compat/modules/foreign_fix.h"
-
 #include <string>
 #include <vector>
 
 namespace novafix::compat::compatibility {
 
+enum class ForeignProduct {
+    None,
+    FF13FixFamily,
+};
+
 struct Detection {
-    foreign_fix::Product product{foreign_fix::Product::None};
+    ForeignProduct product{ForeignProduct::None};
     std::wstring path;
 };
 
@@ -18,10 +21,7 @@ struct Report {
 };
 
 bool ShouldBlockBackend(const std::wstring& path);
-
 bool ShouldBlockExtraLibrary(const std::wstring& path);
-
-void Initialize();
 bool AllowsNovaFixChanges();
 Report CurrentReport();
 

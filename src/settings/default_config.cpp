@@ -1,7 +1,7 @@
 #include "settings/default_config.h"
 
 #include "game/core/game_profile.h"
-#include "settings/config_path.h"
+#include "common/module_path.h"
 #include "settings/game_settings.h"
 #include "settings/graphics_settings.h"
 #include "settings/input_settings.h"
@@ -11,7 +11,7 @@
 #include <windows.h>
 
 #include <algorithm>
-#include <cstdio>
+#include <charconv>
 #include <span>
 #include <string>
 #include <string_view>
@@ -33,10 +33,16 @@ void AppendValue(std::string& output, std::string_view key, unsigned value) {
 
 void AppendValue(std::string& output, std::string_view key, float value) {
     char formatted[32]{};
-    _snprintf_s(formatted, sizeof(formatted), _TRUNCATE, "%.2f", value);
+    const auto result = std::to_chars(
+        formatted, formatted + sizeof(formatted), value,
+        std::chars_format::fixed, 2);
     output.append(key);
     output.push_back('=');
-    AppendLine(output, formatted);
+    if (result.ec == std::errc{}) {
+        AppendLine(output, std::string_view(formatted, static_cast<std::size_t>(result.ptr - formatted)));
+    } else {
+        AppendLine(output, "0.00");
+    }
 }
 
 void AppendValue(std::string& output, std::string_view key,
@@ -96,12 +102,8 @@ void AppendGraphics(std::string& output, game::Title title) {
     AppendValue(output, "AnisotropicFiltering", value.anisotropicFiltering);
 
     if (title == game::Title::FinalFantasyXIII2) {
-        char bias[16]{};
-        _snprintf_s(bias, sizeof(bias), _TRUNCATE, "%.2f",
-                    value.xiii2MipLodBias);
         AppendLine(output, "; -1.00 = sharper | 0.00 = neutral | 1.00 = softer");
-        output.append("XIII2MipLodBias=");
-        AppendLine(output, bias);
+        AppendValue(output, "XIII2MipLodBias", value.xiii2MipLodBias);
     }
 
     AppendLine(output);
@@ -110,15 +112,12 @@ void AppendGraphics(std::string& output, game::Title title) {
         AppendBoolean(output, "HighResolutionScissorFix",
                       value.highResolutionScissorFix);
     }
-    if (title == game::Title::FinalFantasyXIII ||
-        title == game::Title::FinalFantasyXIII2) {
-        AppendBoolean(output, "RoundMinimap", value.roundMinimap);
-        AppendValue(output, "MinimapScale", value.minimapScale);
-        AppendValue(output, "MinimapHorizontalOffset",
-                    value.minimapHorizontalOffset);
-        AppendValue(output, "MinimapVerticalOffset",
-                    value.minimapVerticalOffset);
-    }
+    AppendBoolean(output, "RoundMinimap", value.roundMinimap);
+    AppendValue(output, "MinimapScale", value.minimapScale);
+    AppendValue(output, "MinimapHorizontalOffset",
+                value.minimapHorizontalOffset);
+    AppendValue(output, "MinimapVerticalOffset",
+                value.minimapVerticalOffset);
     AppendBoolean(output, "OptimizeUiVertexBuffer",
                   value.optimizeUiVertexBuffer);
     AppendBoolean(output, "CorrectScreenSpaceAlignment",
@@ -164,7 +163,8 @@ void AppendPerformance(std::string& output, game::Title title) {
                   value.smartControllerHotplug);
     AppendBoolean(output, "SchedulingStability",
                   value.schedulingStability);
-    if (title == game::Title::FinalFantasyXIII2) {
+    if (title == game::Title::FinalFantasyXIII ||
+        title == game::Title::FinalFantasyXIII2) {
         AppendBoolean(output, "XIII2OptimizeStateSubmission",
                       value.xiii2OptimizeStateSubmission);
     }
@@ -191,12 +191,6 @@ void AppendPerformance(std::string& output, game::Title title) {
 }
 
 void AppendGame(std::string& output, game::Title title) {
-    if (title != game::Title::FinalFantasyXIII &&
-        title != game::Title::FinalFantasyXIII2 &&
-        title != game::Title::LightningReturns) {
-        return;
-    }
-
     const GameSettings value{};
     AppendLine(output, "[Game]");
     AppendLine(output);

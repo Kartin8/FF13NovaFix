@@ -14,17 +14,13 @@ std::optional<std::array<std::byte, 5>> EncodeRelativeCall32(
     if (instruction > (std::numeric_limits<std::uintptr_t>::max)() - 5u) {
         return std::nullopt;
     }
-    const std::int64_t displacement =
-        static_cast<std::int64_t>(destination) -
-        static_cast<std::int64_t>(instruction + 5u);
-    if (displacement < (std::numeric_limits<std::int32_t>::min)() ||
-        displacement > (std::numeric_limits<std::int32_t>::max)()) {
-        return std::nullopt;
-    }
+
+    // On 32-bit x86, near CALL rel32 wraps modulo 2^32, so any 32-bit target is reachable.
+    const std::uint32_t relative =
+        static_cast<std::uint32_t>(destination - (instruction + 5u));
 
     std::array<std::byte, 5> encoded{};
     encoded[0] = std::byte{0xE8};
-    const std::int32_t relative = static_cast<std::int32_t>(displacement);
     std::memcpy(encoded.data() + 1u, &relative, sizeof(relative));
     return encoded;
 }

@@ -16,7 +16,7 @@ public:
     Detour32() = default;
     Detour32(const Detour32&) = delete;
     Detour32& operator=(const Detour32&) = delete;
-    ~Detour32() = default;
+    ~Detour32();
 
     bool Install(std::string_view featureName, void* target, void* hook,
                  std::span<const std::byte> expectedPrefix,
@@ -35,18 +35,46 @@ public:
     }
 
 private:
+    friend class DetourBatchScope;
+
     enum class State : unsigned char {
         Inactive,
+        Queued,
         Enabled,
         Disabled,
     };
 
+    bool FinalizeQueuedEnable(bool appliedByBatch);
+    bool CommitEnabledHook(std::string_view featureName, void** originalOut);
+
     void* target_{};
     void* trampoline_{};
+    void** originalOut_{};
     registry::ClaimId claim_{};
     std::vector<std::byte> expectedPrefix_;
     std::vector<std::byte> installedPrefix_;
     State state_{State::Inactive};
+};
+
+// Batches MinHook enables into a single MH_ApplyQueued() call.
+class DetourBatchScope {
+public:
+    DetourBatchScope();
+    DetourBatchScope(const DetourBatchScope&) = delete;
+    DetourBatchScope& operator=(const DetourBatchScope&) = delete;
+    ~DetourBatchScope();
+
+    bool Commit();
+
+private:
+    friend class Detour32;
+
+    void Add(Detour32* detour);
+    void Remove(Detour32* detour);
+
+    bool ownsBatch_{false};
+    bool committed_{false};
+    std::vector<Detour32*> pending_;
 };
 
 } // namespace novafix::patch

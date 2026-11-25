@@ -3,6 +3,7 @@
 #include <windows.h>
 
 #include <cerrno>
+#include <charconv>
 #include <cmath>
 #include <cwchar>
 #include <cwctype>
@@ -90,14 +91,22 @@ float ReadFloat(const std::wstring& path, const wchar_t* section,
 
     const wchar_t* begin = text;
     while (std::iswspace(*begin)) ++begin;
-    errno = 0;
-    wchar_t* end = nullptr;
-    const float parsed = std::wcstof(begin, &end);
-    if (end == begin || errno == ERANGE || !std::isfinite(parsed)) {
+    char ascii[64]{};
+    std::size_t length = 0;
+    while (*begin && !std::iswspace(*begin)) {
+        if (*begin > 0x7F || length + 1 >= std::size(ascii)) return fallback;
+        ascii[length++] = static_cast<char>(*begin++);
+    }
+    while (std::iswspace(*begin)) ++begin;
+    if (*begin != L'\0' || length == 0) return fallback;
+
+    float parsed{};
+    const auto result = std::from_chars(ascii, ascii + length, parsed);
+    if (result.ec != std::errc{} || result.ptr != ascii + length ||
+        !std::isfinite(parsed)) {
         return fallback;
     }
-    while (end && std::iswspace(*end)) ++end;
-    return end && *end == L'\0' ? parsed : fallback;
+    return parsed;
 }
 
 std::wstring FormatChoice(
@@ -115,50 +124,15 @@ bool WriteValues(const std::wstring& path, const wchar_t* section,
     if (path.empty() || !section || entries.empty()) return false;
 
     AcquireSRWLockExclusive(&g_writeLock);
-
-    struct PreviousValue {
-        bool existed{};
-        std::wstring value;
-    };
-    constexpr wchar_t missing[] = L"\x1F";
-    std::vector<PreviousValue> previous;
-    previous.reserve(entries.size());
+    bool saved = true;
     for (const Entry& entry : entries) {
-        wchar_t value[256]{};
-        const DWORD length = entry.key
-            ? GetPrivateProfileStringW(
-                  section, entry.key, missing, value,
-                  static_cast<DWORD>(std::size(value)), path.c_str())
-            : 0u;
-        const bool existed =
-            entry.key && !(length == 1u && value[0] == missing[0]);
-        previous.push_back({
-            existed,
-            existed ? std::wstring(value, length) : std::wstring{},
-        });
-    }
-
-    std::size_t written = 0;
-    for (; written < entries.size(); ++written) {
-        const Entry& entry = entries[written];
         if (!entry.key ||
             !WritePrivateProfileStringW(
                 section, entry.key, entry.value.c_str(), path.c_str())) {
+            saved = false;
             break;
         }
     }
-    const bool saved = written == entries.size();
-    if (!saved) {
-        while (written > 0) {
-            --written;
-            const PreviousValue& value = previous[written];
-            WritePrivateProfileStringW(
-                section, entries[written].key,
-                value.existed ? value.value.c_str() : nullptr,
-                path.c_str());
-        }
-    }
-
     ReleaseSRWLockExclusive(&g_writeLock);
     return saved;
 }

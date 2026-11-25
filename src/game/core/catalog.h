@@ -17,7 +17,7 @@ struct BuildDescriptor {
 struct FeatureDescriptor {
     const char* name;
     Capability capability;
-    void (*initialize)();
+    bool (*initialize)();
     void (*update)();
     void (*notifyDeviceTopologyChanged)();
     bool (*ready)(){};

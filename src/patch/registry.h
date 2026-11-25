@@ -67,13 +67,10 @@ void MarkDormant(ClaimId claim);
 // Keep valid outer hooks and never take ownership of foreign pointers.
 bool ReactivateVtableClaim(ClaimId claim);
 void MarkReverted(ClaimId claim);
-void MarkFailure(ClaimId claim, State state, std::string_view detail = {});
+void MarkFailure(ClaimId claim, State state);
 // Record the bytes installed by an external patch engine
 bool CommitExternalPatch(ClaimId claim, std::span<const std::byte> installed);
 
-// Verify installed bytes. Unknown changes fail closed
-// siteBudget limits checks per call; the default checks everything
-void VerifyIntegrity(std::size_t siteBudget = static_cast<std::size_t>(-1));
 Summary CurrentSummary();
 
 } // namespace novafix::patch::registry

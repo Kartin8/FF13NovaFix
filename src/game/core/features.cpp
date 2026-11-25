@@ -5,7 +5,7 @@
 #include "compat/compatibility.h"
 #include "game/core/catalog.h"
 #include "game/core/game_profile.h"
-#include "patch/registry.h"
+#include "patch/detour32.h"
 
 #include <windows.h>
 
@@ -20,7 +20,7 @@ INIT_ONCE g_registryOnce = INIT_ONCE_STATIC_INIT;
 INIT_ONCE g_activationOnce = INIT_ONCE_STATIC_INIT;
 struct RegisteredInitializer {
     const char* name{};
-    void (*function)(){};
+    bool (*function)(){};
     bool (*ready)(){};
 };
 std::vector<RegisteredInitializer> g_initializers;
@@ -70,26 +70,30 @@ void EnsureRegistry() {
 BOOL CALLBACK ActivateRegistry(PINIT_ONCE, PVOID, PVOID*) {
     EnsureRegistry();
     LogInfo("Game hooks:");
-    for (const RegisteredInitializer& initialize : g_initializers) {
-        const unsigned failuresBefore =
-            FailureMessageCountForCurrentThread();
-        const unsigned errorsBefore =
-            ErrorMessageCountForCurrentThread();
-        const patch::registry::Summary patchesBefore =
-            patch::registry::CurrentSummary();
-        initialize.function();
-        const patch::registry::Summary patchesAfter =
-            patch::registry::CurrentSummary();
-        const bool installedPatch =
-            patchesAfter.applied > patchesBefore.applied ||
-            patchesAfter.dormant > patchesBefore.dormant;
-        const bool noErrors =
-            ErrorMessageCountForCurrentThread() == errorsBefore;
-        const bool succeeded = noErrors && (initialize.ready
-            ? initialize.ready()
-            : installedPatch ||
-                FailureMessageCountForCurrentThread() == failuresBefore);
-        LogInfo("%s - %s", initialize.name,
+    struct ActivationRecord {
+        const char* name{};
+        bool (*ready)(){};
+        bool initialized{};
+    };
+    std::vector<ActivationRecord> records;
+    records.reserve(g_initializers.size());
+
+    {
+        patch::DetourBatchScope batch;
+        for (const RegisteredInitializer& initialize : g_initializers) {
+            records.push_back({
+                initialize.name,
+                initialize.ready,
+                initialize.function(),
+            });
+        }
+        batch.Commit();
+    }
+
+    for (const ActivationRecord& record : records) {
+        const bool succeeded = record.initialized &&
+            (!record.ready || record.ready());
+        LogInfo("%s - %s", record.name,
                 succeeded ? "ok" : "not ok");
     }
     g_activated.store(true, std::memory_order_release);

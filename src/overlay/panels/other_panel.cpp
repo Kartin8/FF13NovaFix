@@ -68,10 +68,15 @@ void DrawGameLanguage() {
         settings::InterfaceLanguage::TraditionalChinese,
         settings::InterfaceLanguage::Japanese};
     widgets::SettingRow("Interface language", "Takes effect after restart");
+    const settings::InterfaceLanguage displayedInterface =
+        value.overrideLanguageSettings
+            ? value.interfaceLanguage
+            : game::language_override::CurrentInterfaceLanguage(title)
+                  .value_or(value.interfaceLanguage);
     int interfaceLanguage = 0;
     for (int index = 0; index < static_cast<int>(std::size(interfaceValues));
          ++index) {
-        if (interfaceValues[index] == value.interfaceLanguage) {
+        if (interfaceValues[index] == displayedInterface) {
             interfaceLanguage = index;
             break;
         }
@@ -87,16 +92,14 @@ void DrawGameLanguage() {
     widgets::SettingRow(
         "Voice language",
         "Takes effect after restart");
+    const settings::VoiceLanguage displayedVoice =
+        (!value.overrideLanguageSettings ||
+         title == game::Title::LightningReturns)
+            ? game::language_override::CurrentVoiceLanguage(title)
+                  .value_or(value.voiceLanguage)
+            : value.voiceLanguage;
     int voiceLanguage =
-        value.voiceLanguage == settings::VoiceLanguage::Japanese ? 1 : 0;
-    if (title == game::Title::LightningReturns) {
-        const auto current =
-            game::language_override::CurrentVoiceLanguage(title);
-        if (current) {
-            voiceLanguage =
-                *current == settings::VoiceLanguage::Japanese ? 1 : 0;
-        }
-    }
+        displayedVoice == settings::VoiceLanguage::Japanese ? 1 : 0;
     if (ImGui::Combo(
             "##VoiceLanguage", &voiceLanguage,
             voiceLanguages,
@@ -169,21 +172,6 @@ void DrawOtherPanel() {
     DrawGameLanguage();
     DrawOverlaySettings();
     DrawSoundSettings();
-
-    const ImGuiIO& io = ImGui::GetIO();
-    if (!io.KeyCtrl || !io.KeyShift || !io.KeyAlt) return;
-
-    constexpr const char* emptyMessage = "It's lonely here :(";
-    const ImVec2 emptyStart = ImGui::GetCursorPos();
-    const ImVec2 available = ImGui::GetContentRegionAvail();
-    ImGui::PushFont(
-        nullptr, ImGui::GetStyle().FontSizeBase * (26.0f / 15.0f));
-    const ImVec2 messageSize = ImGui::CalcTextSize(emptyMessage);
-    ImGui::SetCursorPos(ImVec2(
-        emptyStart.x + std::max(0.0f, (available.x - messageSize.x) * 0.5f),
-        emptyStart.y + std::max(0.0f, (available.y - messageSize.y) * 0.5f)));
-    ImGui::TextDisabled("%s", emptyMessage);
-    ImGui::PopFont();
 }
 
 } // namespace novafix::ui

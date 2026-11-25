@@ -18,32 +18,42 @@ using MiniDumpWriteDumpFn = BOOL(WINAPI*)(
     HANDLE, DWORD, HANDLE, MINIDUMP_TYPE, PMINIDUMP_EXCEPTION_INFORMATION,
     PMINIDUMP_USER_STREAM_INFORMATION, PMINIDUMP_CALLBACK_INFORMATION);
 
-std::atomic<HMODULE> g_module{};
 std::atomic<ExceptionFilter> g_previousFilter{};
-volatile LONG g_dumpInProgress{};
+std::atomic<MiniDumpWriteDumpFn> g_miniDumpWriteDump{};
+wchar_t g_dumpDirectory[1024]{};
+volatile LONG g_dumpOwnerTid{};
 
-std::wstring DumpDirectory() {
-    const std::wstring moduleFile = path::ModuleFile(g_module.load(std::memory_order_acquire));
-    std::wstring directory = path::Directory(moduleFile);
-    if (directory.empty()) return {};
-    directory.append(L"\\NovaFixCrashDumps");
-    return directory;
+void CacheDumpSetup(HMODULE module) {
+    if (module && g_dumpDirectory[0] == L'\0') {
+        const std::wstring moduleFile = path::ModuleFile(module);
+        const std::wstring directory = path::Directory(moduleFile);
+        if (!directory.empty()) {
+            _snwprintf_s(g_dumpDirectory, std::size(g_dumpDirectory), _TRUNCATE,
+                         L"%ls\\NovaFixCrashDumps", directory.c_str());
+        }
+    }
+    if (!g_miniDumpWriteDump.load(std::memory_order_acquire)) {
+        HMODULE dbghelp = GetModuleHandleW(L"dbghelp.dll");
+        if (!dbghelp) dbghelp = LoadLibraryW(L"dbghelp.dll");
+        if (dbghelp) {
+            auto writeDump = reinterpret_cast<MiniDumpWriteDumpFn>(
+                GetProcAddress(dbghelp, "MiniDumpWriteDump"));
+            if (writeDump) {
+                g_miniDumpWriteDump.store(writeDump, std::memory_order_release);
+            }
+        }
+    }
 }
 
-std::wstring CrashFileStem(const std::wstring& directory) {
+void FormatCrashFileStem(const wchar_t* directory, wchar_t* output,
+                         std::size_t outputChars) {
     SYSTEMTIME time{};
     GetLocalTime(&time);
-
-    wchar_t name[160]{};
-    _snwprintf_s(name, std::size(name), _TRUNCATE,
-                 L"NovaFixCrash-%04u%02u%02u-%02u%02u%02u-%lu-%lu",
-                 time.wYear, time.wMonth, time.wDay, time.wHour, time.wMinute,
-                 time.wSecond, GetCurrentProcessId(), GetCurrentThreadId());
-
-    std::wstring result = directory;
-    result.push_back(L'\\');
-    result.append(name);
-    return result;
+    _snwprintf_s(output, outputChars, _TRUNCATE,
+                 L"%ls\\NovaFixCrash-%04u%02u%02u-%02u%02u%02u-%lu-%lu",
+                 directory, time.wYear, time.wMonth, time.wDay, time.wHour,
+                 time.wMinute, time.wSecond, GetCurrentProcessId(),
+                 GetCurrentThreadId());
 }
 
 const wchar_t* AccessOperation(const EXCEPTION_RECORD* record) {
@@ -63,9 +73,9 @@ const wchar_t* AccessOperation(const EXCEPTION_RECORD* record) {
     }
 }
 
-void WriteCrashReport(const std::wstring& file, EXCEPTION_POINTERS* pointers,
+void WriteCrashReport(const wchar_t* file, EXCEPTION_POINTERS* pointers,
                       bool dumpWritten, DWORD dumpError) {
-    HANDLE output = CreateFileW(file.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+    HANDLE output = CreateFileW(file, GENERIC_WRITE, FILE_SHARE_READ, nullptr,
                                 CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (output == INVALID_HANDLE_VALUE) return;
 
@@ -78,8 +88,7 @@ void WriteCrashReport(const std::wstring& file, EXCEPTION_POINTERS* pointers,
             ? record->ExceptionInformation[1]
             : 0;
 
-    wchar_t text[2048]{};
-#if defined(_M_IX86) || defined(__i386__)
+    static wchar_t text[2048]{};
     const CONTEXT* context = pointers ? pointers->ContextRecord : nullptr;
     _snwprintf_s(
         text, std::size(text), _TRUNCATE,
@@ -98,20 +107,10 @@ void WriteCrashReport(const std::wstring& file, EXCEPTION_POINTERS* pointers,
         context ? context->Ebx : 0, context ? context->Ecx : 0,
         context ? context->Edx : 0, context ? context->Esi : 0,
         context ? context->Edi : 0, dumpWritten ? 1 : 0, dumpError);
-#else
-    _snwprintf_s(
-        text, std::size(text), _TRUNCATE,
-        L"NovaFix fatal exception\r\n"
-        L"Process: %lu\r\nThread: %lu\r\n"
-        L"Code: 0x%08lX\r\nAddress: %p\r\n"
-        L"Access: %ls\r\nAccess target: 0x%llX\r\n"
-        L"Dump written: %d\r\nDump error: %lu\r\n",
-        GetCurrentProcessId(), GetCurrentThreadId(), code, address,
-        AccessOperation(record), static_cast<unsigned long long>(target),
-        dumpWritten ? 1 : 0, dumpError);
-#endif
 
+    constexpr wchar_t kUtf16Bom = 0xFEFF;
     DWORD bytesWritten{};
+    WriteFile(output, &kUtf16Bom, sizeof(kUtf16Bom), &bytesWritten, nullptr);
     WriteFile(output, text,
               static_cast<DWORD>(std::wcslen(text) * sizeof(wchar_t)),
               &bytesWritten, nullptr);
@@ -120,30 +119,41 @@ void WriteCrashReport(const std::wstring& file, EXCEPTION_POINTERS* pointers,
 }
 
 LONG WINAPI CrashFilter(EXCEPTION_POINTERS* pointers) {
-    if (InterlockedCompareExchange(&g_dumpInProgress, 1, 0) != 0) {
+    const LONG tid = static_cast<LONG>(GetCurrentThreadId());
+    const LONG ownerTid = InterlockedCompareExchange(&g_dumpOwnerTid, tid, 0);
+    if (ownerTid != 0) {
+        if (ownerTid == tid) {
+            // Re-entrant fault on the thread writing the dump: fail fast.
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        // Wait for the active dump to complete instead of terminating mid-write.
+        for (int waited = 0; waited < 1000 &&
+             InterlockedCompareExchange(&g_dumpOwnerTid, 0, 0) != 0;
+             ++waited) {
+            Sleep(10);
+        }
         return EXCEPTION_CONTINUE_SEARCH;
     }
 
     bool dumpWritten = false;
     DWORD dumpError = ERROR_SUCCESS;
-    const std::wstring directory = DumpDirectory();
-    if (!directory.empty() &&
-        (CreateDirectoryW(directory.c_str(), nullptr) ||
+    if (g_dumpDirectory[0] != L'\0' &&
+        (CreateDirectoryW(g_dumpDirectory, nullptr) ||
          GetLastError() == ERROR_ALREADY_EXISTS)) {
-        const std::wstring stem = CrashFileStem(directory);
-        const std::wstring dumpFile = stem + L".dmp";
-        const std::wstring reportFile = stem + L".txt";
+        static wchar_t stem[1200]{};
+        static wchar_t dumpFile[1216]{};
+        static wchar_t reportFile[1216]{};
+        FormatCrashFileStem(g_dumpDirectory, stem, std::size(stem));
+        _snwprintf_s(dumpFile, std::size(dumpFile), _TRUNCATE, L"%ls.dmp", stem);
+        _snwprintf_s(reportFile, std::size(reportFile), _TRUNCATE, L"%ls.txt", stem);
 
-        HMODULE dbghelp = LoadLibraryW(L"dbghelp.dll");
-        auto writeDump = dbghelp
-                             ? reinterpret_cast<MiniDumpWriteDumpFn>(
-                                   GetProcAddress(dbghelp, "MiniDumpWriteDump"))
-                             : nullptr;
+        const MiniDumpWriteDumpFn writeDump =
+            g_miniDumpWriteDump.load(std::memory_order_acquire);
         if (!writeDump) {
-            dumpError = GetLastError();
+            dumpError = ERROR_PROC_NOT_FOUND;
         } else {
             HANDLE output =
-                CreateFileW(dumpFile.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+                CreateFileW(dumpFile, GENERIC_WRITE, FILE_SHARE_READ, nullptr,
                             CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
             if (output == INVALID_HANDLE_VALUE) {
                 dumpError = GetLastError();
@@ -151,9 +161,9 @@ LONG WINAPI CrashFilter(EXCEPTION_POINTERS* pointers) {
                 MINIDUMP_EXCEPTION_INFORMATION exceptionInfo{
                     GetCurrentThreadId(), pointers, FALSE};
                 constexpr MINIDUMP_TYPE flags = static_cast<MINIDUMP_TYPE>(
-                    MiniDumpWithFullMemory | MiniDumpWithHandleData |
-                    MiniDumpWithUnloadedModules | MiniDumpWithFullMemoryInfo |
-                    MiniDumpWithThreadInfo | MiniDumpWithProcessThreadData);
+                    MiniDumpWithDataSegs | MiniDumpWithIndirectlyReferencedMemory |
+                    MiniDumpWithHandleData | MiniDumpWithUnloadedModules |
+                    MiniDumpWithThreadInfo);
                 dumpWritten = writeDump(
                                   GetCurrentProcess(), GetCurrentProcessId(), output,
                                   flags, &exceptionInfo, nullptr, nullptr) != FALSE;
@@ -165,7 +175,7 @@ LONG WINAPI CrashFilter(EXCEPTION_POINTERS* pointers) {
         WriteCrashReport(reportFile, pointers, dumpWritten, dumpError);
     }
 
-    InterlockedExchange(&g_dumpInProgress, 0);
+    InterlockedExchange(&g_dumpOwnerTid, 0);
     const ExceptionFilter previous =
         g_previousFilter.load(std::memory_order_acquire);
     if (previous && previous != &CrashFilter) return previous(pointers);
@@ -175,13 +185,12 @@ LONG WINAPI CrashFilter(EXCEPTION_POINTERS* pointers) {
 } // namespace
 
 void Install(HMODULE module) {
-    if (module) g_module.store(module, std::memory_order_release);
+    CacheDumpSetup(module);
 
     const ExceptionFilter previous = SetUnhandledExceptionFilter(&CrashFilter);
     if (previous != &CrashFilter) {
         g_previousFilter.store(previous, std::memory_order_release);
     }
-
 }
 
 } // namespace novafix::diagnostics::crash_dumps

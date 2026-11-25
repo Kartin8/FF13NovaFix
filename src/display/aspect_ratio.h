@@ -28,4 +28,7 @@ bool IsSixteenTenAspect(std::uint32_t width, std::uint32_t height);
 AspectFitScale ResolveWideMovieScale(
     std::uint32_t targetWidth, std::uint32_t targetHeight);
 
+void PublishBackBufferExtent(std::uint32_t width, std::uint32_t height);
+AspectRatio CurrentAspectRatio();
+
 } // namespace novafix::display

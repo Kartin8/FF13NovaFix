@@ -11,7 +11,5 @@ bool IsOverlayHotkeyVirtualKey(int key,
                               const settings::InputSettings& settings);
 bool IsOverlayHotkeyDirectInputKey(unsigned key,
                                   const settings::InputSettings& settings);
-const char* OverlayGamepadHotkeyName(
-    settings::OverlayGamepadHotkey hotkey);
 
 } // namespace novafix::input

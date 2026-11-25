@@ -1,24 +1,19 @@
 #include "settings/input_settings.h"
 
-#include "settings/config_path.h"
+#include "common/module_path.h"
 #include "settings/ini_value.h"
 #include "settings/named_values.h"
+#include "settings/settings_store.h"
 
 #include <algorithm>
 #include <array>
-#include <atomic>
-#include <cstdint>
 #include <string>
 
 namespace novafix::settings {
 namespace {
 
-INIT_ONCE g_loadOnce = INIT_ONCE_STATIC_INIT;
-SRWLOCK g_lock = SRWLOCK_INIT;
-InputSettings g_active{};
-InputSettings g_stored{};
+SettingsStore<InputSettings> g_store;
 std::wstring g_configPath;
-std::atomic_uint64_t g_activeGeneration{1};
 
 void Normalize(InputSettings& value) {
     value.promptMode = static_cast<PromptMode>(
@@ -44,7 +39,7 @@ void Normalize(InputSettings& value) {
     }
 }
 
-BOOL CALLBACK Load(PINIT_ONCE, PVOID, PVOID*) {
+InputSettings Load() {
     g_configPath = storage::ConfigFile();
 
     InputSettings loaded{};
@@ -82,53 +77,31 @@ BOOL CALLBACK Load(PINIT_ONCE, PVOID, PVOID*) {
             loaded.rememberOverlayState);
     }
     Normalize(loaded);
-    g_active = loaded;
-    g_stored = loaded;
-    return TRUE;
+    return loaded;
 }
 
-void EnsureLoaded() {
-    InitOnceExecuteOnce(&g_loadOnce, &Load, nullptr, nullptr);
+void ApplyAll(InputSettings& target, const InputSettings& source) {
+    target = source;
 }
 
 } // namespace
 
 InputSettings ActiveInput() {
-    EnsureLoaded();
-    thread_local std::uint64_t cachedGeneration{};
-    thread_local InputSettings cached{};
-    const std::uint64_t generation =
-        g_activeGeneration.load(std::memory_order_acquire);
-    if (cachedGeneration == generation) return cached;
-
-    AcquireSRWLockShared(&g_lock);
-    cached = g_active;
-    cachedGeneration =
-        g_activeGeneration.load(std::memory_order_relaxed);
-    ReleaseSRWLockShared(&g_lock);
-    return cached;
+    return g_store.Active(&Load);
 }
 
 InputSettings StoredInput() {
-    EnsureLoaded();
-    AcquireSRWLockShared(&g_lock);
-    const InputSettings value = g_stored;
-    ReleaseSRWLockShared(&g_lock);
-    return value;
+    return g_store.Stored(&Load);
 }
 
 void PreviewInput(const InputSettings& requested) {
-    EnsureLoaded();
     InputSettings value = requested;
     Normalize(value);
-    AcquireSRWLockExclusive(&g_lock);
-    g_active = value;
-    g_activeGeneration.fetch_add(1, std::memory_order_release);
-    ReleaseSRWLockExclusive(&g_lock);
+    g_store.Preview(&Load, value, &ApplyAll);
 }
 
 bool SaveInput(const InputSettings& requested) {
-    EnsureLoaded();
+    g_store.EnsureLoaded(&Load);
     InputSettings value = requested;
     Normalize(value);
     if (g_configPath.empty()) return false;
@@ -154,13 +127,7 @@ bool SaveInput(const InputSettings& requested) {
          ini::FormatBoolean(value.rememberOverlayState)},
     }};
     const bool saved = ini::WriteValues(g_configPath, L"Input", entries);
-    if (saved) {
-        AcquireSRWLockExclusive(&g_lock);
-        g_active = value;
-        g_stored = value;
-        g_activeGeneration.fetch_add(1, std::memory_order_release);
-        ReleaseSRWLockExclusive(&g_lock);
-    }
+    if (saved) g_store.CommitSaved(&Load, value, &ApplyAll);
     return saved;
 }
 

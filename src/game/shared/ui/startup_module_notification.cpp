@@ -3,7 +3,10 @@
 #include "compat/addons/native_notifications.h"
 #include "compat/addons/native_notification_text.h"
 #include "diagnostics/log.h"
+#include "game/core/game_profile.h"
 #include "game/core/image_view.h"
+#include "game/shared/crystal_language.h"
+#include "game/shared/language_override.h"
 #include "input/xinput_backend.h"
 #include "settings/game_settings.h"
 #include "settings/performance_settings.h"
@@ -13,8 +16,6 @@
 
 #include <array>
 #include <atomic>
-#include <filesystem>
-#include <fstream>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -23,7 +24,8 @@
 namespace novafix::game::startup_module_notification {
 namespace {
 
-constexpr ULONGLONG kDeferredInstallWindowMs = 30'000u;
+constexpr DWORD kDeferredInstallWindowMs = 30'000u;
+constexpr DWORD kDeferredRetryIntervalMs = 250u;
 
 struct PendingNotification {
     std::wstring message;
@@ -38,110 +40,27 @@ PendingNotification g_pending;
 std::atomic_bool g_pendingActive{};
 std::atomic_bool g_installPending{};
 std::atomic_bool g_installed{};
-std::atomic_uint64_t g_installDeadline{};
+std::atomic_uint32_t g_installDeadline{};
+std::atomic_uint32_t g_nextRetryTick{};
 std::atomic<const Backend*> g_backend{};
 
-std::wstring SteamLanguage(unsigned appId) {
-    wchar_t executable[32768]{};
-    const DWORD length = GetModuleFileNameW(
-        nullptr, executable, static_cast<DWORD>(std::size(executable)));
-    if (!length || length >= std::size(executable)) return L"english";
-
-    std::filesystem::path cursor =
-        std::filesystem::path(std::wstring_view(executable, length))
-            .parent_path();
-    for (unsigned depth = 0; depth != 10 && !cursor.empty(); ++depth) {
-        const std::filesystem::path manifest = cursor /
-            (L"appmanifest_" + std::to_wstring(appId) + L".acf");
-        std::ifstream stream(manifest, std::ios::binary);
-        if (stream) {
-            const std::string contents(
-                (std::istreambuf_iterator<char>(stream)),
-                std::istreambuf_iterator<char>());
-            const std::string key = "\"language\"";
-            const std::size_t keyAt = contents.find(key);
-            if (keyAt != std::string::npos) {
-                const std::size_t valueBegin = contents.find(
-                    '"', keyAt + key.size());
-                const std::size_t valueEnd = valueBegin == std::string::npos
-                    ? std::string::npos
-                    : contents.find('"', valueBegin + 1u);
-                if (valueEnd != std::string::npos) {
-                    const std::string value = contents.substr(
-                        valueBegin + 1u, valueEnd - valueBegin - 1u);
-                    return std::wstring(value.begin(), value.end());
-                }
-            }
-        }
-        cursor = cursor.parent_path();
-    }
-    return L"english";
-}
-
-struct LocalizedHeading {
-    std::wstring_view language;
-    std::wstring_view text;
-    UINT codePage;
-};
-
-constexpr std::array<LocalizedHeading, 8> kHeadings{{
-    {L"japanese", L"\x6B63\x5E38\x306B\x8AAD\x307F\x8FBC\x307E\x308C\x305F\x30A2\x30C9\x30AA\x30F3:", 932u},
-    {L"english", L"Successfully loaded add-ons:", 1252u},
-    {L"italian", L"Componenti aggiuntivi caricati correttamente:", 1252u},
-    {L"german", L"Erfolgreich geladene Add-ons:", 1252u},
-    {L"french", L"Extensions chargees avec succes :", 1252u},
-    {L"spanish", L"Complementos cargados correctamente:", 1252u},
-    {L"koreana", L"\xC131\xACF5\xC801\xC73C\xB85C \xBD88\xB7EC\xC628 \xC560\xB4DC\xC628:", 949u},
-    {L"tchinese", L"\x6210\x529F\x8F09\x5165\x7684\x9644\x52A0\x5143\x4EF6\xFF1A", 950u},
+// Ordered by settings::InterfaceLanguage (English at index 0).
+constexpr std::array<std::wstring_view, 8> kHeadings{{
+    L"Successfully loaded add-ons:",                                                    // English
+    L"\x6B63\x5E38\x306B\x8AAD\x307F\x8FBC\x307E\x308C\x305F\x30A2\x30C9\x30AA\x30F3:", // Japanese
+    L"Erfolgreich geladene Add-ons:",                                                   // German
+    L"Extensions chargees avec succes :",                                               // French
+    L"Componenti aggiuntivi caricati correttamente:",                                   // Italian
+    L"Complementos cargados correctamente:",                                            // Spanish
+    L"\xC131\xACF5\xC801\xC73C\xB85C \xBD88\xB7EC\xC628 \xC560\xB4DC\xC628:",           // Korean
+    L"\x6210\x529F\x8F09\x5165\x7684\x9644\x52A0\x5143\x4EF6\xFF1A",                    // Traditional Chinese
 }};
 
-const LocalizedHeading& HeadingFor(unsigned appId) {
-    std::wstring language = SteamLanguage(appId);
-    if (!settings::OverridesGameLanguage()) {
-        for (const auto& candidate : kHeadings) {
-            if (_wcsicmp(std::wstring(candidate.language).c_str(),
-                         language.c_str()) == 0) {
-                return candidate;
-            }
-        }
-        return kHeadings[1];
-    }
-    switch (settings::ActiveGame().interfaceLanguage) {
-    case settings::InterfaceLanguage::English:
-        language = L"english";
-        break;
-    case settings::InterfaceLanguage::Japanese:
-        language = L"japanese";
-        break;
-    case settings::InterfaceLanguage::German:
-        language = L"german";
-        break;
-    case settings::InterfaceLanguage::French:
-        language = L"french";
-        break;
-    case settings::InterfaceLanguage::Italian:
-        language = L"italian";
-        break;
-    case settings::InterfaceLanguage::Spanish:
-        language = L"spanish";
-        break;
-    case settings::InterfaceLanguage::Korean:
-        language = L"koreana";
-        break;
-    case settings::InterfaceLanguage::TraditionalChinese:
-        language = L"tchinese";
-        break;
-    default:
-        language = L"english";
-        break;
-    }
-    for (const auto& candidate : kHeadings) {
-        if (_wcsicmp(std::wstring(candidate.language).c_str(),
-                     language.c_str()) == 0) {
-            return candidate;
-        }
-    }
-    return kHeadings[1];
+settings::InterfaceLanguage ActiveInterfaceLanguage() {
+    return settings::OverridesGameLanguage()
+        ? settings::ActiveGame().interfaceLanguage
+        : language_override::CurrentInterfaceLanguage(CurrentProfile().title)
+              .value_or(settings::InterfaceLanguage::English);
 }
 
 bool Encode(std::wstring_view source, UINT codePage,
@@ -203,12 +122,15 @@ void EnsureInstalled(const Backend& backend) {
         g_installed.store(true, std::memory_order_release);
         g_installPending.store(false, std::memory_order_release);
         g_installDeadline.store(0u, std::memory_order_release);
+        g_nextRetryTick.store(0u, std::memory_order_release);
         return;
     }
 
+    const DWORD now = GetTickCount();
     g_installDeadline.store(
-        GetTickCount64() + kDeferredInstallWindowMs,
-        std::memory_order_release);
+        now + kDeferredInstallWindowMs, std::memory_order_release);
+    g_nextRetryTick.store(
+        now + kDeferredRetryIntervalMs, std::memory_order_release);
     const bool alreadyPending =
         g_installPending.exchange(true, std::memory_order_acq_rel);
     if (!alreadyPending && backend.deferredLog) {
@@ -233,24 +155,32 @@ void Queue(std::wstring message, std::wstring signature,
 void RetryDeferredInstallation() {
     if (!g_installPending.load(std::memory_order_acquire)) return;
 
-    const ULONGLONG deadline =
-        g_installDeadline.load(std::memory_order_acquire);
-    if (deadline != 0u && GetTickCount64() >= deadline) {
+    const DWORD now = GetTickCount();
+    const DWORD deadline = g_installDeadline.load(std::memory_order_acquire);
+    if (deadline != 0u && static_cast<std::int32_t>(now - deadline) >= 0) {
         g_installPending.store(false, std::memory_order_release);
         g_installDeadline.store(0u, std::memory_order_release);
+        g_nextRetryTick.store(0u, std::memory_order_release);
         Clear();
         compat::native_notifications::Configure(false, false);
-        LogWarning("Native notification hooks disabled: CEG runtime contract remained unavailable for %llu ms",
-                   static_cast<unsigned long long>(
-                       kDeferredInstallWindowMs));
+        LogWarning("Native notification hooks disabled: CEG runtime contract remained unavailable for %lu ms",
+                   static_cast<unsigned long>(kDeferredInstallWindowMs));
         return;
     }
 
     if (g_installed.load(std::memory_order_acquire)) {
         g_installPending.store(false, std::memory_order_release);
         g_installDeadline.store(0u, std::memory_order_release);
+        g_nextRetryTick.store(0u, std::memory_order_release);
         return;
     }
+
+    const DWORD nextRetry = g_nextRetryTick.load(std::memory_order_relaxed);
+    if (nextRetry != 0u && static_cast<std::int32_t>(now - nextRetry) < 0) {
+        return;
+    }
+    g_nextRetryTick.store(
+        now + kDeferredRetryIntervalMs, std::memory_order_relaxed);
 
     const Backend* const backend =
         g_backend.load(std::memory_order_acquire);
@@ -263,6 +193,7 @@ void RetryDeferredInstallation() {
     g_installed.store(true, std::memory_order_release);
     g_installPending.store(false, std::memory_order_release);
     g_installDeadline.store(0u, std::memory_order_release);
+    g_nextRetryTick.store(0u, std::memory_order_release);
 }
 
 bool Pending() {
@@ -326,21 +257,26 @@ std::wstring CompletePending() {
     return signature;
 }
 
-bool NativeMessageText(std::wstring_view source, unsigned appId,
-                       std::vector<char>& result) {
-    const LocalizedHeading& selected = HeadingFor(appId);
-    std::wstring localized(selected.text);
+std::wstring LocalizeHeadingMessage(std::wstring_view source,
+                                    int nativeLanguageId) {
+    std::wstring localized(LookupByNativeLanguageId(kHeadings, nativeLanguageId));
     const std::size_t details = source.find(L'\n');
     if (details != std::wstring_view::npos) {
         localized.append(source.substr(details));
     }
-    return Encode(localized, selected.codePage, result);
+    return localized;
 }
 
-bool NativeText(std::wstring_view source, unsigned appId,
-                std::vector<char>& result) {
+bool NativeMessageText(std::wstring_view source, std::vector<char>& result) {
+    const settings::InterfaceLanguage language = ActiveInterfaceLanguage();
+    const int nativeId = ToNativeLanguageId(language).value_or(1);
+    return Encode(LocalizeHeadingMessage(source, nativeId),
+                  CodePageForLanguage(language), result);
+}
+
+bool NativeText(std::wstring_view source, std::vector<char>& result) {
     if (source.empty()) return false;
-    return Encode(source, HeadingFor(appId).codePage, result);
+    return Encode(source, CodePageForLanguage(ActiveInterfaceLanguage()), result);
 }
 
 bool ConfirmHeld() {

@@ -49,7 +49,6 @@ struct Contract {
     std::uint32_t effectClipVtableRva{};
     std::span<const std::uint32_t> cameraClipVtableRvas;
     std::span<const std::uint32_t> motionClipVtableRvas;
-    std::uint32_t schedulerCursorOffset{};
 
     std::span<const std::uint32_t> authoredBlendVtableRvas;
     HookSite screenEnvBlendEnter;

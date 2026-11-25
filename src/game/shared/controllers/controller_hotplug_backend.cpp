@@ -4,11 +4,15 @@
 #include "diagnostics/log.h"
 #include "game/core/game_profile.h"
 #include "game/core/image_view.h"
-#include "input/hotplug_gate.h"
+#include "input/xinput_backend.h"
 #include "patch/detour32.h"
 #include "settings/performance_settings.h"
 
 #include <windows.h>
+#ifndef DIRECTINPUT_VERSION
+#define DIRECTINPUT_VERSION 0x0800
+#endif
+#include <dinput.h>
 #include <unknwn.h>
 
 #include <array>
@@ -24,6 +28,62 @@ namespace {
 
 constexpr ULONGLONG kRetryIntervalMs = 750;
 constexpr ULONGLONG kRetryWindowMs = 6000;
+
+enum class HotplugTrigger {
+    None,
+    DeviceChange,
+    Retry,
+};
+
+class HotplugGate {
+public:
+    explicit HotplugGate(std::uint64_t retryIntervalMs = 0,
+                         std::uint64_t retryWindowMs = 0)
+        : retryIntervalMs_(retryIntervalMs), retryWindowMs_(retryWindowMs) {}
+
+    void Reset() {
+        changed_.store(false, std::memory_order_release);
+        nextRetryAt_.store(0, std::memory_order_release);
+        retryUntilAt_.store(0, std::memory_order_release);
+    }
+
+    void Notify() {
+        changed_.store(true, std::memory_order_release);
+    }
+
+    void Resolve() {
+        nextRetryAt_.store(0, std::memory_order_release);
+        retryUntilAt_.store(0, std::memory_order_release);
+    }
+
+    HotplugTrigger Consume(std::uint64_t now) {
+        if (changed_.load(std::memory_order_acquire) &&
+            changed_.exchange(false, std::memory_order_acq_rel)) {
+            if (retryIntervalMs_ && retryWindowMs_) {
+                nextRetryAt_.store(now + retryIntervalMs_, std::memory_order_release);
+                retryUntilAt_.store(now + retryWindowMs_, std::memory_order_release);
+            }
+            return HotplugTrigger::DeviceChange;
+        }
+        const std::uint64_t retryUntil = retryUntilAt_.load(std::memory_order_acquire);
+        if (retryUntil) {
+            if (now > retryUntil) {
+                Resolve();
+            } else if (now >= nextRetryAt_.load(std::memory_order_acquire)) {
+                nextRetryAt_.store(now + retryIntervalMs_, std::memory_order_release);
+                return HotplugTrigger::Retry;
+            }
+        }
+        return HotplugTrigger::None;
+    }
+
+private:
+    const std::uint64_t retryIntervalMs_;
+    const std::uint64_t retryWindowMs_;
+    std::atomic_bool changed_{false};
+    std::atomic<std::uint64_t> nextRetryAt_{0};
+    std::atomic<std::uint64_t> retryUntilAt_{0};
+};
 
 constexpr std::array<std::byte, 7> kFf13ScanPrefix{
     std::byte{0x55}, std::byte{0x8B}, std::byte{0xEC},
@@ -97,10 +157,12 @@ DeviceListScanFn g_originalScan{};
 NativeRescanRequestFn g_nativeRescanRequest{};
 IUnknown** g_nativeDevices{};
 int* g_nativeDeviceCount{};
-input::HotplugGate g_gate{kRetryIntervalMs, kRetryWindowMs};
+HotplugGate g_gate{kRetryIntervalMs, kRetryWindowMs};
 std::atomic_bool g_available{false};
 std::atomic_bool g_rebuildRequested{false};
 std::atomic_bool g_nativeRequestPending{false};
+std::atomic_uint g_lastXInputMask{0u};
+std::atomic_bool g_xinputBaselineReady{false};
 
 const Contract* ContractFor(Title title) {
     for (const Contract& contract : kContracts) {
@@ -131,6 +193,35 @@ bool ValidateCountOperand(const ImageView& image,
                        sizeof(*countAddress)) == 0;
 }
 
+bool ShouldKeepExistingDirectInputDevices(int count) {
+    if (count <= 0) return false;
+    const unsigned xinputMask = input::xinput::ConnectedMask();
+    const bool hadBaseline =
+        g_xinputBaselineReady.exchange(true, std::memory_order_acq_rel);
+    const unsigned previousMask =
+        g_lastXInputMask.exchange(xinputMask, std::memory_order_acq_rel);
+    if (hadBaseline && xinputMask != previousMask) {
+        return false;
+    }
+
+    // Do not tear down a live working gamepad when an unrelated USB/HID device changes.
+    for (int index = 0; index < count; ++index) {
+        IUnknown* unknown = g_nativeDevices[index];
+        if (!unknown) return false;
+        IDirectInputDevice8A* diDevice = nullptr;
+        if (FAILED(unknown->QueryInterface(
+                IID_IDirectInputDevice8A,
+                reinterpret_cast<void**>(&diDevice))) ||
+            !diDevice) {
+            return false;
+        }
+        const HRESULT pollHr = diDevice->Poll();
+        diDevice->Release();
+        if (pollHr == DIERR_UNPLUGGED) return false;
+    }
+    return true;
+}
+
 bool RebuildDirectInputDeviceList(void* inputManager) {
     if (!g_contract || !g_contract->directInputList || !inputManager ||
         !g_nativeDevices || !g_nativeDeviceCount) {
@@ -146,6 +237,11 @@ bool RebuildDirectInputDeviceList(void* inputManager) {
         LogWarning(
             "Controller reconnect skipped native device-list rebuild: title=%s invalid-count=%d",
             g_contract->titleName, count);
+        return false;
+    }
+
+    if (ShouldKeepExistingDirectInputDevices(count)) {
+        g_gate.Resolve();
         return false;
     }
 
@@ -175,8 +271,8 @@ bool __fastcall DeviceListScanHook(void* inputManager, void*) {
         return original(inputManager);
     }
 
-    const input::HotplugTrigger trigger = g_gate.Consume(GetTickCount64());
-    if (trigger == input::HotplugTrigger::None) return false;
+    const HotplugTrigger trigger = g_gate.Consume(GetTickCount64());
+    if (trigger == HotplugTrigger::None) return false;
 
     if (g_rebuildRequested.exchange(false, std::memory_order_acq_rel) &&
         !RebuildDirectInputDeviceList(inputManager)) {
@@ -285,18 +381,31 @@ void NotifyTopologyChanged() {
 
 void Pump() {
     if (!g_available.load(std::memory_order_acquire) ||
-        !settings::ActivePerformance().smartControllerHotplug ||
-        g_contract->strategy != Strategy::NativeAsyncRequest ||
-        !g_nativeRequestPending.exchange(false, std::memory_order_acq_rel)) {
+        !settings::ActivePerformance().smartControllerHotplug) {
         return;
     }
 
-    g_nativeRescanRequest();
-}
+    if (g_contract->strategy == Strategy::NativeAsyncRequest) {
+        if (g_nativeRequestPending.exchange(false, std::memory_order_acq_rel)) {
+            g_nativeRescanRequest();
+        }
+        return;
+    }
 
-bool RequiresXInputVerification() {
-    return g_contract &&
-           g_contract->strategy == Strategy::ValidatedDirectInputList;
+    // Fallback for controllers attached during boot (before window subclassing)
+    // or virtual drivers (Steam Input / ViGEm / Bluetooth) that expose XInput
+    // after or without WM_DEVICECHANGE. Only polls once per second while unbound.
+    if (g_nativeDeviceCount && *g_nativeDeviceCount == 0) {
+        static DWORD nextPollTick = 0u;
+        const DWORD now = GetTickCount();
+        if (nextPollTick == 0u ||
+            static_cast<std::int32_t>(now - nextPollTick) >= 0) {
+            nextPollTick = now + 1000u;
+            if (input::xinput::ConnectedMask() != 0u) {
+                NotifyTopologyChanged();
+            }
+        }
+    }
 }
 
 } // namespace novafix::game::controller_hotplug::backend

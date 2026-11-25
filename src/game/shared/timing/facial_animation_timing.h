@@ -2,7 +2,7 @@
 
 namespace novafix::game::facial_animation_timing {
 
-void Initialize();
+bool Initialize();
 
 // Updates the measured render interval. The installed hook remains a no-op at
 // 30 FPS or when the setting is disabled

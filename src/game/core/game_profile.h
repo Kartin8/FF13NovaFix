@@ -1,7 +1,6 @@
 #pragma once
 
 #include "game/core/image_view.h"
-#include "game/core/release_channel.h"
 
 #include <windows.h>
 
@@ -9,6 +8,14 @@
 #include <string_view>
 
 namespace novafix::game {
+
+enum class ReleaseChannel : std::uint8_t {
+    Unknown,
+    Steam,
+    MicrosoftStore,
+};
+
+const char* ReleaseChannelName(ReleaseChannel channel);
 
 enum class Title : std::uint8_t {
     Unknown,
@@ -50,6 +57,10 @@ enum class Capability : std::uint64_t {
     MapMarkerRename = 1ull << 21,
     ChocoboRename = 1ull << 22,
     ArbitraryAspectRatio = 1ull << 23,
+    AudioFilterHangCorrection = 1ull << 24,
+    PerformanceOptimization = 1ull << 25,
+    NativeTextEditor = 1ull << 26,
+    NativeNotifications = 1ull << 27,
 };
 
 using CapabilityMask = std::uint64_t;
@@ -71,11 +82,7 @@ struct GameProfile {
 
 // The filename only identifies the game. Patching still needs a matching PE
 Title IdentifyTitle(std::wstring_view executablePath);
-const char* TitleName(Title title);
 const char* SupportName(BuildSupport support);
-GameProfile ResolveProfile(
-    Title title, const ImageFingerprint& fingerprint, bool imageValid,
-    ReleaseChannel releaseChannel = ReleaseChannel::Unknown);
 
 // Capture the executable before any patch changes .text. Each feature still
 // checks the bytes at its own patch site

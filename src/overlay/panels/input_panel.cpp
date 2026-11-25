@@ -14,7 +14,6 @@ namespace novafix::ui {
 namespace {
 
 settings::InputSettings g_settings{};
-bool g_ready = false;
 bool g_editPending = false;
 
 constexpr const char* kPromptModes[]{
@@ -34,59 +33,42 @@ constexpr settings::OverlayHotkey kOverlayHotkeys[]{
     settings::OverlayHotkey::Home,
 };
 
-constexpr settings::OverlayGamepadHotkey kOverlayGamepadHotkeys[]{
-    settings::OverlayGamepadHotkey::Disabled,
-    settings::OverlayGamepadHotkey::Both,
+constexpr settings::OverlayHotkey kAlternateOverlayHotkeys[]{
+    settings::OverlayHotkey::Disabled,
+    settings::OverlayHotkey::F8,
+    settings::OverlayHotkey::F9,
+    settings::OverlayHotkey::F10,
+    settings::OverlayHotkey::F11,
+    settings::OverlayHotkey::F12,
+    settings::OverlayHotkey::Grave,
+    settings::OverlayHotkey::Insert,
+    settings::OverlayHotkey::Home,
 };
 
 void EnsureSettings() {
-    if (g_ready) {
-        g_settings.centerOverlayOnOpen =
-            settings::StoredInput().centerOverlayOnOpen;
-        g_settings.rememberOverlayState =
-            settings::StoredInput().rememberOverlayState;
-        return;
-    }
-    g_settings = settings::StoredInput();
-    g_ready = true;
+    if (!g_editPending) g_settings = settings::StoredInput();
 }
 
 void SaveSettings() {
     g_editPending = false;
-    g_settings.centerOverlayOnOpen =
-        settings::StoredInput().centerOverlayOnOpen;
-    g_settings.rememberOverlayState =
-        settings::StoredInput().rememberOverlayState;
     if (settings::SaveInput(g_settings)) return;
     g_settings = settings::StoredInput();
     settings::PreviewInput(g_settings);
 }
 
-bool DrawOverlayHotkey(const char* id, settings::OverlayHotkey& value) {
+bool DrawOverlayHotkey(const char* id, settings::OverlayHotkey& value,
+                       bool allowDisabled) {
     bool changed = false;
+    const settings::OverlayHotkey* begin =
+        allowDisabled ? kAlternateOverlayHotkeys : kOverlayHotkeys;
+    const std::size_t count = allowDisabled
+        ? std::size(kAlternateOverlayHotkeys)
+        : std::size(kOverlayHotkeys);
     if (ImGui::BeginCombo(id, input::OverlayHotkeyName(value))) {
-        for (const settings::OverlayHotkey candidate : kOverlayHotkeys) {
+        for (std::size_t i = 0; i < count; ++i) {
+            const settings::OverlayHotkey candidate = begin[i];
             const bool selected = candidate == value;
             if (ImGui::Selectable(input::OverlayHotkeyName(candidate), selected)) {
-                value = candidate;
-                changed = true;
-            }
-            if (selected) ImGui::SetItemDefaultFocus();
-        }
-        ImGui::EndCombo();
-    }
-    return changed;
-}
-
-bool DrawOverlayGamepadHotkey(const char* id,
-                              settings::OverlayGamepadHotkey& value) {
-    bool changed = false;
-    if (ImGui::BeginCombo(id, input::OverlayGamepadHotkeyName(value))) {
-        for (const settings::OverlayGamepadHotkey candidate :
-             kOverlayGamepadHotkeys) {
-            const bool selected = candidate == value;
-            if (ImGui::Selectable(
-                    input::OverlayGamepadHotkeyName(candidate), selected)) {
                 value = candidate;
                 changed = true;
             }
@@ -123,13 +105,25 @@ void DrawInputPanel() {
     const bool vibrationAvailable = game::Supports(game::Capability::ControllerVibration);
     if (widgets::BeginSettingsTable("##InputSettings")) {
         widgets::SettingRow("Menu hotkey");
-        if (DrawOverlayHotkey("##OverlayHotkey", g_settings.overlayHotkey)) {
+        if (DrawOverlayHotkey("##OverlayHotkey", g_settings.overlayHotkey, false)) {
             SaveSettings();
         }
 
-        widgets::SettingRow("Controller shortcut");
-        if (DrawOverlayGamepadHotkey(
-                "##OverlayGamepadHotkey", g_settings.overlayGamepadHotkey)) {
+        widgets::SettingRow("Alternate menu hotkey");
+        if (DrawOverlayHotkey(
+                "##AlternateOverlayHotkey", g_settings.alternateOverlayHotkey, true)) {
+            SaveSettings();
+        }
+
+        widgets::SettingRow(
+            "Controller shortcut",
+            "Press L3 + R3 or View + Menu on a controller to toggle the menu");
+        bool gamepadShortcut =
+            g_settings.overlayGamepadHotkey != settings::OverlayGamepadHotkey::Disabled;
+        if (ImGui::Checkbox("##OverlayGamepadHotkey", &gamepadShortcut)) {
+            g_settings.overlayGamepadHotkey = gamepadShortcut
+                ? settings::OverlayGamepadHotkey::Both
+                : settings::OverlayGamepadHotkey::Disabled;
             SaveSettings();
         }
 

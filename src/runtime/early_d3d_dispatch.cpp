@@ -22,21 +22,8 @@ thread_local bool g_forwardingToOuterLayer = false;
 
 FARPROC WINAPI GetProcAddressHook(HMODULE module, LPCSTR name);
 
-HMODULE ModuleForAddress(const void* address) {
-    HMODULE module{};
-    GetModuleHandleExW(
-        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
-            GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-        reinterpret_cast<LPCWSTR>(address), &module);
-    return module;
-}
-
-HMODULE OwnModule() {
-    return ModuleForAddress(reinterpret_cast<const void*>(&OwnModule));
-}
-
 bool IsD3DFactoryExport(HMODULE module, LPCSTR name) {
-    if (!module || module != OwnModule() ||
+    if (!module || module != path::OwnModule() ||
         reinterpret_cast<std::uintptr_t>(name) <= 0xFFFFu) {
         return false;
     }
@@ -52,8 +39,8 @@ bool IsExternalResolver(void* candidate) {
         !patch::memory::IsExecutable(candidate, 1u)) {
         return false;
     }
-    const HMODULE owner = ModuleForAddress(candidate);
-    HMODULE own = OwnModule();
+    const HMODULE owner = path::ModuleForAddress(candidate);
+    const HMODULE own = path::OwnModule();
     return owner && owner != own;
 }
 
@@ -78,7 +65,7 @@ FARPROC WINAPI GetProcAddressHook(HMODULE module, LPCSTR name) {
     FARPROC result = reinterpret_cast<GetProcAddressFn>(outer)(module, name);
     g_forwardingToOuterLayer = false;
 
-    const std::wstring owner = path::ModuleFile(ModuleForAddress(outer));
+    const std::wstring owner = path::ModuleFile(path::ModuleForAddress(outer));
     Log("D3D factory call forwarded to add-on: export=%s owner=%ls result=%p",
         name, owner.empty() ? L"<unknown>" : owner.c_str(), result);
     return result;
@@ -87,12 +74,10 @@ FARPROC WINAPI GetProcAddressHook(HMODULE module, LPCSTR name) {
 } // namespace
 
 void Install() {
-    void* original{};
-    if (PatchExecutableImport(
-            "kernel32.dll", "GetProcAddress",
-            reinterpret_cast<void*>(&GetProcAddressHook), &original)) {
-        g_originalGetProcAddress = reinterpret_cast<GetProcAddressFn>(original);
-    }
+    PatchExecutableImport(
+        "kernel32.dll", "GetProcAddress",
+        reinterpret_cast<void*>(&GetProcAddressHook),
+        reinterpret_cast<void**>(&g_originalGetProcAddress));
 }
 
 } // namespace novafix::runtime::early_d3d_dispatch

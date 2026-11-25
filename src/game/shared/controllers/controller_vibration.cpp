@@ -4,7 +4,6 @@
 #include "diagnostics/log.h"
 #include "game/core/game_profile.h"
 #include "game/core/image_view.h"
-#include "input/vibration_envelope.h"
 #include "input/xinput_backend.h"
 #include "patch/detour32.h"
 #include "patch/relative_branch.h"
@@ -101,8 +100,53 @@ std::atomic_bool g_rescanRequested{true};
 std::atomic_bool g_motorActive{false};
 std::atomic_uint g_pendingMotorLow{0};
 std::atomic_uint g_pendingMotorHigh{0};
+struct MotorEnvelopeOutput {
+    std::uint16_t low{};
+    std::uint16_t high{};
+    bool active{};
+};
+
+class VibrationEnvelope {
+public:
+    static constexpr std::uint64_t kReleaseTailMs = 140;
+
+    MotorEnvelopeOutput Observe(std::uint16_t low, std::uint16_t high,
+                                std::uint64_t nowMs) {
+        if (low != 0 || high != 0) {
+            if (nowMs >= untilMs_) {
+                low_ = low;
+                high_ = high;
+            } else {
+                low_ = std::max(low_, low);
+                high_ = std::max(high_, high);
+            }
+            untilMs_ = nowMs + kReleaseTailMs;
+        }
+        return Tick(nowMs);
+    }
+
+    MotorEnvelopeOutput Tick(std::uint64_t nowMs) {
+        if (untilMs_ == 0 || nowMs >= untilMs_) {
+            Reset();
+            return {};
+        }
+        return {low_, high_, true};
+    }
+
+    void Reset() {
+        low_ = 0;
+        high_ = 0;
+        untilMs_ = 0;
+    }
+
+private:
+    std::uint16_t low_{};
+    std::uint16_t high_{};
+    std::uint64_t untilMs_{};
+};
+
 SRWLOCK g_nativeEnvelopeLock = SRWLOCK_INIT;
-input::VibrationEnvelope g_nativeEnvelope;
+VibrationEnvelope g_nativeEnvelope;
 std::atomic_bool g_nativeEnvelopeActive{false};
 HANDLE g_outputEvent{};
 std::atomic_uint g_desiredOutput{};
@@ -154,15 +198,12 @@ std::uint16_t HighMotor(std::uint32_t output) {
 }
 
 void RequestOutput(std::uint16_t lowFrequency,
-                   std::uint16_t highFrequency, bool force = false) {
+                   std::uint16_t highFrequency) {
     const std::uint32_t desired = PackOutput(lowFrequency, highFrequency);
     const std::uint32_t previous = g_desiredOutput.exchange(
         desired, std::memory_order_acq_rel);
-    if (!force && previous == desired) return;
+    if (previous == desired) return;
 
-    if (force) {
-        g_forceOutputRefresh.store(true, std::memory_order_release);
-    }
     g_outputRevision.fetch_add(1u, std::memory_order_release);
     if (g_outputEvent) SetEvent(g_outputEvent);
 }
@@ -279,19 +320,19 @@ void ClearNativePulse() {
     ReleaseSRWLockExclusive(&g_nativeEnvelopeLock);
 }
 
-input::MotorEnvelopeOutput ObserveNativePulse(std::uint16_t low,
-                                              std::uint16_t high,
-                                              std::uint64_t now) {
+MotorEnvelopeOutput ObserveNativePulse(std::uint16_t low,
+                                       std::uint16_t high,
+                                       std::uint64_t now) {
     AcquireSRWLockExclusive(&g_nativeEnvelopeLock);
-    const input::MotorEnvelopeOutput output = g_nativeEnvelope.Observe(low, high, now);
+    const MotorEnvelopeOutput output = g_nativeEnvelope.Observe(low, high, now);
     ReleaseSRWLockExclusive(&g_nativeEnvelopeLock);
     g_nativeEnvelopeActive.store(output.active, std::memory_order_release);
     return output;
 }
 
-input::MotorEnvelopeOutput TickNativePulse(std::uint64_t now) {
+MotorEnvelopeOutput TickNativePulse(std::uint64_t now) {
     AcquireSRWLockExclusive(&g_nativeEnvelopeLock);
-    const input::MotorEnvelopeOutput output = g_nativeEnvelope.Tick(now);
+    const MotorEnvelopeOutput output = g_nativeEnvelope.Tick(now);
     ReleaseSRWLockExclusive(&g_nativeEnvelopeLock);
     g_nativeEnvelopeActive.store(output.active, std::memory_order_release);
     return output;
@@ -412,8 +453,9 @@ BOOL CALLBACK Initialize(PINIT_ONCE, PVOID, PVOID*) {
 
 } // namespace
 
-void Initialize() {
+bool Initialize() {
     InitOnceExecuteOnce(&g_initializeOnce, &Initialize, nullptr, nullptr);
+    return g_available.load(std::memory_order_acquire);
 }
 
 void Pump() {
@@ -451,7 +493,7 @@ void Pump() {
     } else {
         const std::uint16_t low = pendingLow;
         const std::uint16_t high = pendingHigh;
-        input::MotorEnvelopeOutput native{};
+        MotorEnvelopeOutput native{};
         if (low != 0 || high != 0) {
             native = ObserveNativePulse(low, high, now);
         } else if (envelopeActive) {
@@ -469,9 +511,13 @@ void Pump() {
 
 void NotifyDeviceTopologyChanged() {
     g_rescanRequested.store(true, std::memory_order_release);
-    const std::uint32_t desired =
-        g_desiredOutput.load(std::memory_order_acquire);
-    RequestOutput(LowMotor(desired), HighMotor(desired), true);
+    if (!g_available.load(std::memory_order_acquire) ||
+        !settings::ActiveInput().controllerVibration) {
+        return;
+    }
+    g_forceOutputRefresh.store(true, std::memory_order_release);
+    g_outputRevision.fetch_add(1u, std::memory_order_release);
+    if (g_outputEvent) SetEvent(g_outputEvent);
 }
 
 } // namespace novafix::game::controller_vibration

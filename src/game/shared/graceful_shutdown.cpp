@@ -4,6 +4,7 @@
 #include "game/core/game_profile.h"
 #include "game/core/image_view.h"
 #include "patch/detour32.h"
+#include "patch/memory_access.h"
 
 #include <windows.h>
 
@@ -83,27 +84,12 @@ BOOL CALLBACK InitializeFf13_2Shutdown(PINIT_ONCE, PVOID, PVOID*) {
     return TRUE;
 }
 
-bool IsReadable(const void* address, std::size_t size) {
-    if (!address || size == 0) return false;
-
-    MEMORY_BASIC_INFORMATION memory{};
-    if (!VirtualQuery(address, &memory, sizeof(memory)) || memory.State != MEM_COMMIT) {
-        return false;
-    }
-    constexpr DWORD kUnreadable = PAGE_NOACCESS | PAGE_GUARD;
-    if ((memory.Protect & kUnreadable) != 0) return false;
-
-    const auto begin = reinterpret_cast<std::uintptr_t>(address);
-    const auto regionBegin = reinterpret_cast<std::uintptr_t>(memory.BaseAddress);
-    const auto regionEnd = regionBegin + memory.RegionSize;
-    return begin >= regionBegin && begin <= regionEnd && size <= regionEnd - begin;
-}
-
 } // namespace
 
-void Pump() {
+bool Initialize() {
     InitOnceExecuteOnce(&g_ff13_2InitializeOnce, &InitializeFf13_2Shutdown,
                         nullptr, nullptr);
+    return g_ff13_2MessageDetour.IsInstalled();
 }
 
 RequestResult RequestApplicationShutdown() {
@@ -113,9 +99,9 @@ RequestResult RequestApplicationShutdown() {
     }
 
     if (profile.title == Title::FinalFantasyXIII2) {
-        Pump();
+        Initialize();
         void* application = g_ff13_2Application.load(std::memory_order_acquire);
-        if (!application || !IsReadable(application, sizeof(void*))) {
+        if (!application || !patch::memory::IsReadable(application, sizeof(void*))) {
             return RequestResult::NotReady;
         }
         const auto image = ImageView::FromModule(GetModuleHandleW(nullptr));
@@ -142,23 +128,23 @@ RequestResult RequestApplicationShutdown() {
     const auto appSlotRange = image->At(kFf13GameMainSlotRva, sizeof(void*));
     if (!appSlotRange) return RequestResult::ContractMismatch;
     const auto* appSlot = reinterpret_cast<void* const*>(appSlotRange->data());
-    if (!IsReadable(appSlot, sizeof(*appSlot))) {
+    if (!patch::memory::IsReadable(appSlot, sizeof(*appSlot))) {
         return RequestResult::ContractMismatch;
     }
 
     void* app = *appSlot;
-    if (!IsReadable(app, sizeof(void*))) return RequestResult::NotReady;
+    if (!patch::memory::IsReadable(app, sizeof(void*))) return RequestResult::NotReady;
 
     void** vtable = *reinterpret_cast<void***>(app);
     const std::size_t vtableBytes = (kFf13RequestExitVtableIndex + 1) * sizeof(void*);
-    if (!image->Contains(vtable, vtableBytes) || !IsReadable(vtable, vtableBytes)) {
+    if (!image->Contains(vtable, vtableBytes) || !patch::memory::IsReadable(vtable, vtableBytes)) {
         return RequestResult::ContractMismatch;
     }
 
     void* requestExit = vtable[kFf13RequestExitVtableIndex];
     if (!image->Contains(
             requestExit, kFf13RequestExitPrefix.size()) ||
-        !IsReadable(requestExit, kFf13RequestExitPrefix.size())) {
+        !patch::memory::IsReadable(requestExit, kFf13RequestExitPrefix.size())) {
         return RequestResult::ContractMismatch;
     }
     const auto code = std::span(

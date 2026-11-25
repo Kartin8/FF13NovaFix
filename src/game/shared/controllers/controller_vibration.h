@@ -2,7 +2,7 @@
 
 namespace novafix::game::controller_vibration {
 
-void Initialize();
+bool Initialize();
 void Pump();
 void NotifyDeviceTopologyChanged();
 

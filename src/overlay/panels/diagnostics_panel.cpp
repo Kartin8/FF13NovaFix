@@ -3,7 +3,7 @@
 #include "diagnostics/log.h"
 #include "overlay/panels/settings_widgets.h"
 #include "performance/frame_metrics.h"
-#include "settings/config_path.h"
+#include "common/module_path.h"
 #include "settings/performance_settings.h"
 
 #include "imgui.h"

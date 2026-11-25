@@ -30,7 +30,7 @@ void DirectInputStateTracker::CommitSample(const Sample& sample) {
 }
 
 DirectInputStateObservation DirectInputStateTracker::ObserveKeyboard(
-    IDirectInputDevice8A*, DWORD size, const void* data, unsigned) {
+    DWORD size, const void* data) {
     const Sample sample = BeginSample(size, data);
     DirectInputStateObservation observation{};
     observation.comparable = sample.comparable;
@@ -56,7 +56,7 @@ DirectInputStateObservation DirectInputStateTracker::ObserveKeyboard(
 }
 
 DirectInputStateObservation DirectInputStateTracker::ObserveMouse(
-    IDirectInputDevice8A*, DWORD size, const void* data, unsigned) {
+    DWORD size, const void* data) {
     const Sample sample = BeginSample(size, data);
     DirectInputStateObservation observation{};
     observation.comparable = sample.comparable;
@@ -84,8 +84,7 @@ DirectInputStateObservation DirectInputStateTracker::ObserveMouse(
 }
 
 DirectInputStateObservation DirectInputStateTracker::ObserveController(
-    IDirectInputDevice8A*, DWORD size, const void* data,
-    unsigned, bool classifyChange) {
+    DWORD size, const void* data, bool classifyChange) {
     const Sample sample = BeginSample(size, data);
     DirectInputStateObservation observation{};
     observation.comparable = sample.comparable;
@@ -136,14 +135,17 @@ DirectInputStateObservation DirectInputStateTracker::ObserveController(
 
 void DirectInputStateTracker::NeutralizeController(
     DWORD size, void* data) const {
+    if (!data || size < sizeof(DIJOYSTATE)) return;
     DirectInputNeutralAxes neutral = neutralAxes_;
-    bool calibrated = hasNeutralAxes_;
-    if (!calibrated) {
+    if (!hasNeutralAxes_) {
         // Crystal Tools uses 0..255 axes; unfocused devices may have no sample to calibrate from
         neutral.fill(128);
-        calibrated = true;
     }
-    NeutralizeControllerState(data, size, neutral, calibrated);
+    auto* state = static_cast<DIJOYSTATE*>(data);
+    ZeroMemory(data, size);
+    std::memcpy(state, neutral.data(), sizeof(neutral));
+    std::fill(std::begin(state->rgdwPOV), std::end(state->rgdwPOV),
+              0xFFFFFFFFu);
 }
 
 void DirectInputStateTracker::NeutralizeControllerMovement(

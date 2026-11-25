@@ -1,13 +1,13 @@
 #include "settings/performance_settings.h"
 
-#include "settings/config_path.h"
+#include "common/module_path.h"
 #include "settings/ini_value.h"
 #include "settings/named_values.h"
+#include "settings/settings_store.h"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <cstdint>
 #include <iterator>
 #include <string>
 #include <vector>
@@ -15,12 +15,8 @@
 namespace novafix::settings {
 namespace {
 
-INIT_ONCE g_loadOnce = INIT_ONCE_STATIC_INIT;
-SRWLOCK g_lock = SRWLOCK_INIT;
-PerformanceSettings g_active{};
-PerformanceSettings g_stored{};
+SettingsStore<PerformanceSettings> g_store;
 std::wstring g_configPath;
-std::atomic_uint64_t g_activeGeneration{1};
 std::atomic_bool g_presentationControlsEnabled{true};
 
 void ApplyLiveFields(PerformanceSettings& target,
@@ -52,7 +48,7 @@ void Normalize(PerformanceSettings& value) {
             0u, 2u));
 }
 
-BOOL CALLBACK Load(PINIT_ONCE, PVOID, PVOID*) {
+PerformanceSettings Load() {
     g_configPath = storage::ConfigFile();
     const bool presentationControls =
         g_presentationControlsEnabled.load(std::memory_order_acquire);
@@ -112,13 +108,7 @@ BOOL CALLBACK Load(PINIT_ONCE, PVOID, PVOID*) {
                 static_cast<unsigned>(loaded.d3d9Backend)));
     }
     Normalize(loaded);
-    g_active = loaded;
-    g_stored = loaded;
-    return TRUE;
-}
-
-void EnsureLoaded() {
-    InitOnceExecuteOnce(&g_loadOnce, &Load, nullptr, nullptr);
+    return loaded;
 }
 
 void AddSetting(std::vector<ini::Entry>& entries, const wchar_t* key,
@@ -138,41 +128,21 @@ void SetPerformancePresentationControlsEnabled(bool enabled) {
 }
 
 PerformanceSettings ActivePerformance() {
-    EnsureLoaded();
-    thread_local std::uint64_t cachedGeneration{};
-    thread_local PerformanceSettings cached{};
-    const std::uint64_t generation =
-        g_activeGeneration.load(std::memory_order_acquire);
-    if (cachedGeneration == generation) return cached;
-
-    AcquireSRWLockShared(&g_lock);
-    cached = g_active;
-    cachedGeneration =
-        g_activeGeneration.load(std::memory_order_relaxed);
-    ReleaseSRWLockShared(&g_lock);
-    return cached;
+    return g_store.Active(&Load);
 }
 
 PerformanceSettings StoredPerformance() {
-    EnsureLoaded();
-    AcquireSRWLockShared(&g_lock);
-    const PerformanceSettings value = g_stored;
-    ReleaseSRWLockShared(&g_lock);
-    return value;
+    return g_store.Stored(&Load);
 }
 
 void PreviewPerformance(const PerformanceSettings& requested) {
-    EnsureLoaded();
     PerformanceSettings value = requested;
     Normalize(value);
-    AcquireSRWLockExclusive(&g_lock);
-    ApplyLiveFields(g_active, value);
-    g_activeGeneration.fetch_add(1, std::memory_order_release);
-    ReleaseSRWLockExclusive(&g_lock);
+    g_store.Preview(&Load, value, &ApplyLiveFields);
 }
 
 bool SavePerformance(const PerformanceSettings& requested) {
-    EnsureLoaded();
+    g_store.EnsureLoaded(&Load);
     PerformanceSettings value = requested;
     Normalize(value);
     if (g_configPath.empty()) return false;
@@ -198,8 +168,10 @@ bool SavePerformance(const PerformanceSettings& requested) {
     AddSetting(entries, L"SmartControllerHotplug", value.smartControllerHotplug);
     AddSetting(entries, L"SchedulingStability", value.schedulingStability);
     AddSetting(entries, L"HighFpsCorrectness", value.highFpsCorrectness);
-    AddSetting(entries, L"XIII2OptimizeStateSubmission",
-               value.xiii2OptimizeStateSubmission);
+    if (presentationControls) {
+        AddSetting(entries, L"XIII2OptimizeStateSubmission",
+                   value.xiii2OptimizeStateSubmission);
+    }
     AddSetting(entries, L"LoadedModulesNotificationMode",
                static_cast<unsigned>(value.loadedModulesNotificationMode),
                names::kLoadedModulesNotificationMode);
@@ -207,35 +179,29 @@ bool SavePerformance(const PerformanceSettings& requested) {
                static_cast<unsigned>(value.d3d9Backend), names::kD3D9Backend);
     const bool saved =
         ini::WriteValues(g_configPath, L"Performance", entries);
-    if (saved) {
-        AcquireSRWLockExclusive(&g_lock);
-        g_stored = value;
-        ApplyLiveFields(g_active, value);
-        g_activeGeneration.fetch_add(1, std::memory_order_release);
-        ReleaseSRWLockExclusive(&g_lock);
-    }
+    if (saved) g_store.CommitSaved(&Load, value, &ApplyLiveFields);
     return saved;
 }
 
 bool IsLoadedModulesNotificationSignatureCurrent(
     std::wstring_view signature) {
-    EnsureLoaded();
-    if (g_configPath.empty() || signature.empty()) return false;
+    const std::wstring& configPath = storage::ConfigFile();
+    if (configPath.empty() || signature.empty()) return false;
     wchar_t stored[64]{};
     const DWORD length = GetPrivateProfileStringW(
         L"Notifications", L"LoadedModulesSignature", L"", stored,
-        static_cast<DWORD>(std::size(stored)), g_configPath.c_str());
+        static_cast<DWORD>(std::size(stored)), configPath.c_str());
     return length == signature.size() &&
            std::wstring_view(stored, length) == signature;
 }
 
 bool SaveLoadedModulesNotificationSignature(std::wstring_view signature) {
-    EnsureLoaded();
-    if (g_configPath.empty() || signature.empty()) return false;
+    const std::wstring& configPath = storage::ConfigFile();
+    if (configPath.empty() || signature.empty()) return false;
     const std::array<ini::Entry, 1> entries{{
         {L"LoadedModulesSignature", std::wstring(signature)},
     }};
-    return ini::WriteValues(g_configPath, L"Notifications", entries);
+    return ini::WriteValues(configPath, L"Notifications", entries);
 }
 
 } // namespace novafix::settings

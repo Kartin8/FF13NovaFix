@@ -6,6 +6,8 @@ namespace novafix {
 
 bool PatchExecutableImport(const char* dllName, const char* functionName,
                            void* replacement, void** original);
+bool RestoreExecutableImport(const char* dllName, const char* functionName,
+                             void* hook, void* original);
 bool PatchExecutableImportOrdinal(const char* dllName, WORD ordinal,
                                   void* replacement, void** original);
 bool PatchModuleImport(HMODULE module, const char* ownerName, const char* dllName,

@@ -4,18 +4,70 @@
 
 #include <d3d9.h>
 
+#include <algorithm>
+#include <array>
 #include <atomic>
+#include <cmath>
+#include <cstddef>
 #include <cstdint>
 
 namespace novafix::performance {
 namespace {
+
+class FrameStatistics {
+public:
+    void Add(float frameMs, unsigned targetRate) {
+        if (!std::isfinite(frameMs) || frameMs <= 0.0f || frameMs > 10000.0f) return;
+
+        frameTimes_[next_] = frameMs;
+        const float targetMs = targetRate ? 1000.0f / static_cast<float>(targetRate) : 0.0f;
+        missed_[next_] = targetMs > 0.0f && frameMs > targetMs * 1.5f;
+        next_ = (next_ + 1) % FrameStatisticsSnapshot::kCapacity;
+        count_ = std::min(count_ + 1, FrameStatisticsSnapshot::kCapacity);
+    }
+
+    FrameStatisticsSnapshot Snapshot() const {
+        FrameStatisticsSnapshot result{};
+        result.sampleCount = count_;
+        if (!count_) return result;
+
+        const std::size_t oldest = count_ == FrameStatisticsSnapshot::kCapacity ? next_ : 0;
+        std::array<float, FrameStatisticsSnapshot::kCapacity> sorted{};
+        float frameTotal = 0.0f;
+        for (std::size_t i = 0; i < count_; ++i) {
+            const std::size_t source = (oldest + i) % FrameStatisticsSnapshot::kCapacity;
+            const float frame = frameTimes_[source];
+            result.frameTimes[i] = frame;
+            sorted[i] = frame;
+            frameTotal += frame;
+            result.worstFrameMs = std::max(result.worstFrameMs, frame);
+            if (missed_[source]) ++result.missedFrames;
+        }
+        result.currentFrameMs = result.frameTimes[count_ - 1];
+        result.averageFrameMs = frameTotal / static_cast<float>(count_);
+
+        std::sort(sorted.begin(), sorted.begin() + static_cast<std::ptrdiff_t>(count_));
+        const std::size_t slowCount = std::max<std::size_t>(
+            1, static_cast<std::size_t>(std::ceil(static_cast<double>(count_) * 0.01)));
+        float slowTotal = 0.0f;
+        for (std::size_t i = count_ - slowCount; i < count_; ++i) slowTotal += sorted[i];
+        const float slowAverage = slowTotal / static_cast<float>(slowCount);
+        if (slowAverage > 0.0f) result.onePercentLowFps = 1000.0f / slowAverage;
+        return result;
+    }
+
+private:
+    std::array<float, FrameStatisticsSnapshot::kCapacity> frameTimes_{};
+    std::array<bool, FrameStatisticsSnapshot::kCapacity> missed_{};
+    std::size_t next_{};
+    std::size_t count_{};
+};
 
 INIT_ONCE g_initializeOnce = INIT_ONCE_STATIC_INIT;
 LARGE_INTEGER g_frequency{};
 SRWLOCK g_lock = SRWLOCK_INIT;
 FrameStatistics g_statistics;
 std::int64_t g_lastBegin{};
-float g_pendingFrameMs{};
 unsigned g_pendingTarget{};
 std::atomic_bool g_lastPresentSucceeded{false};
 bool g_previousActive{};
@@ -67,17 +119,16 @@ void BeginFrame(IDirect3DDevice9* device, HWND window) {
         g_lastPresentSucceeded.load(std::memory_order_acquire);
 
     AcquireSRWLockExclusive(&g_lock);
-    if (!active || !g_previousActive || !g_lastBegin) {
-        g_pendingFrameMs = 0.0f;
-    } else {
-        g_pendingFrameMs = Milliseconds(now.QuadPart - g_lastBegin);
-        if (g_pendingFrameMs > 1000.0f) g_pendingFrameMs = 0.0f;
-        if (lastPresentSucceeded && g_pendingFrameMs > 0.0f) {
-            g_statistics.Add(g_pendingFrameMs, g_pendingTarget);
+    float frameMs = 0.0f;
+    if (active && g_previousActive && g_lastBegin) {
+        frameMs = Milliseconds(now.QuadPart - g_lastBegin);
+        if (frameMs > 1000.0f) frameMs = 0.0f;
+        if (lastPresentSucceeded && frameMs > 0.0f) {
+            g_statistics.Add(frameMs, g_pendingTarget);
         }
     }
     g_pendingTarget = target;
-    g_currentFrameMs.store(g_pendingFrameMs, std::memory_order_relaxed);
+    g_currentFrameMs.store(frameMs, std::memory_order_relaxed);
     g_targetRate.store(target, std::memory_order_relaxed);
     g_lastBegin = now.QuadPart;
     g_previousActive = active;

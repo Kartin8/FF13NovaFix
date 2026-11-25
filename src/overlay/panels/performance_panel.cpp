@@ -38,25 +38,7 @@ settings::PerformanceSettings g_settings{};
 bool g_ready = false;
 bool g_customRate = false;
 bool g_editPending = false;
-
-bool IsLightningReturns() {
-    return game::CurrentProfile().title == game::Title::LightningReturns;
-}
-
-void PreserveOtherSettings(
-    settings::PerformanceSettings& value) {
-    const settings::PerformanceSettings stored = settings::StoredPerformance();
-    value.smartControllerHotplug = stored.smartControllerHotplug;
-    value.showFpsCounter = stored.showFpsCounter;
-    value.startupSound = stored.startupSound;
-    value.menuSounds = stored.menuSounds;
-    value.loadedModulesNotificationMode = stored.loadedModulesNotificationMode;
-    if (!IsLightningReturns()) return;
-    value.frameRateLimit = stored.frameRateLimit;
-    value.vsyncMode = stored.vsyncMode;
-    value.refreshRate = stored.refreshRate;
-    value.tripleBuffering = stored.tripleBuffering;
-}
+int g_editFrameRate = 60;
 
 int FrameRateIndex(unsigned rate) {
     for (int i = 0; i < static_cast<int>(std::size(kFrameRates)); ++i) {
@@ -65,28 +47,37 @@ int FrameRateIndex(unsigned rate) {
     return -1;
 }
 
+void SyncRateInput() {
+    g_editFrameRate = static_cast<int>(
+        g_settings.frameRateLimit == 0 ? 60 : g_settings.frameRateLimit);
+}
+
 void EnsureSettings() {
-    if (g_ready) return;
+    if (g_editPending) return;
     g_settings = settings::StoredPerformance();
-    g_customRate = FrameRateIndex(g_settings.frameRateLimit) < 0;
-    g_ready = true;
+    SyncRateInput();
+    if (!g_ready) {
+        g_customRate = FrameRateIndex(g_settings.frameRateLimit) < 0;
+        g_ready = true;
+    }
 }
 
 void PreviewSettings() {
-    settings::PerformanceSettings preview = g_settings;
-    PreserveOtherSettings(preview);
-    settings::PreviewPerformance(preview);
+    settings::PreviewPerformance(g_settings);
 }
 
 void SaveSettings() {
+    if (g_editPending) {
+        g_settings.frameRateLimit =
+            static_cast<unsigned>(std::clamp(g_editFrameRate, 15, 1000));
+    }
     g_editPending = false;
-    settings::PerformanceSettings value = g_settings;
-    PreserveOtherSettings(value);
-    if (settings::SavePerformance(value)) {
-        g_settings = value;
+    if (settings::SavePerformance(g_settings)) {
+        SyncRateInput();
         return;
     }
     g_settings = settings::StoredPerformance();
+    SyncRateInput();
     PreviewSettings();
     g_customRate = FrameRateIndex(g_settings.frameRateLimit) < 0;
 }
@@ -113,13 +104,12 @@ void DrawFrameRate() {
 }
 
 void DrawCustomFrameRate() {
-    int rate = static_cast<int>(g_settings.frameRateLimit == 0
-        ? 60 : g_settings.frameRateLimit);
-    if (ImGui::InputInt("##CustomFrameRate", &rate, 1, 10)) {
-        g_settings.frameRateLimit = static_cast<unsigned>(
-            std::clamp(rate, 15, 1000));
+    if (ImGui::InputInt("##CustomFrameRate", &g_editFrameRate, 1, 10)) {
         g_editPending = true;
-        PreviewSettings();
+        if (g_editFrameRate >= 15 && g_editFrameRate <= 1000) {
+            g_settings.frameRateLimit = static_cast<unsigned>(g_editFrameRate);
+            PreviewSettings();
+        }
     }
     if (ImGui::IsItemDeactivatedAfterEdit()) FinishPerformanceEdit();
 }
@@ -132,7 +122,9 @@ void FinishPerformanceEdit() {
 
 void DrawPerformancePanel() {
     EnsureSettings();
-    const bool lr = IsLightningReturns();
+    const game::Title title = game::CurrentProfile().title;
+    const bool lr = title == game::Title::LightningReturns;
+    const bool xiii2 = title == game::Title::FinalFantasyXIII2;
     if (widgets::BeginSettingsTable("##PerformanceSettings")) {
         if (!lr) {
             widgets::SettingRow("Frame rate");
@@ -141,9 +133,7 @@ void DrawPerformancePanel() {
                 widgets::SettingRow("Custom limit");
                 DrawCustomFrameRate();
             }
-        }
 
-        if (!lr) {
             widgets::SettingRow("VSync");
             int vsync = static_cast<int>(g_settings.vsyncMode);
             if (ImGui::Combo("##VSync", &vsync, kVSyncLabels, static_cast<int>(std::size(kVSyncLabels)))) {
@@ -153,18 +143,13 @@ void DrawPerformancePanel() {
         }
 
         const bool hasHighFpsCorrectness =
-            game::Supports(game::Capability::HighFpsFacialTiming) ||
-            game::CurrentProfile().title == game::Title::FinalFantasyXIII2;
+            game::Supports(game::Capability::HighFpsFacialTiming) || xiii2;
         if (hasHighFpsCorrectness && !lr &&
             (g_settings.frameRateLimit == 0 ||
              g_settings.frameRateLimit > 30)) {
-            const bool xiii2 = game::CurrentProfile().title ==
-                               game::Title::FinalFantasyXIII2;
             widgets::SettingRow(
-                lr ? "Facial animation timing" : "High-FPS timing fixes",
-                lr
-                    ? "Keeps facial morphs and smoothing correct above 60 FPS"
-                    : xiii2
+                "High-FPS timing fixes",
+                xiii2
                     ? "Keeps 29.97 Hz simulation timing independent of presentation rate"
                     : "Corrects facial transition timing above 30 FPS");
             if (ImGui::Checkbox(
@@ -195,7 +180,7 @@ void DrawPerformancePanel() {
             SaveSettings();
         }
 
-        if (game::CurrentProfile().title != game::Title::LightningReturns) {
+        if (!lr) {
             widgets::SettingRow("Triple buffering",
                                 "On uses two back buffers. Takes effect after restart");
             int triple = static_cast<int>(g_settings.tripleBuffering);
@@ -207,8 +192,7 @@ void DrawPerformancePanel() {
             }
         }
 
-        if (game::CurrentProfile().title ==
-            game::Title::FinalFantasyXIII2) {
+        if (xiii2) {
             settings::GraphicsSettings graphics = settings::Stored();
             widgets::SettingRow(
                 "Optimize shadow pipeline",
@@ -218,6 +202,9 @@ void DrawPerformancePanel() {
                     &graphics.xiii2OptimizeShadowPipeline)) {
                 settings::Save(graphics);
             }
+        }
+
+        if (title == game::Title::FinalFantasyXIII || xiii2) {
             widgets::SettingRow(
                 "Optimize state submission",
                 "Drops exact duplicate Direct3D 9 state calls from the original renderer. Takes effect after restart");

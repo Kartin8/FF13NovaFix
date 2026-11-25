@@ -122,8 +122,7 @@ ApplyStatus Transaction::Apply() {
     for (const Write& write : writes_) {
         if (std::memcmp(region_.data() + write.offset, write.expected.data(), write.expected.size()) != 0) {
             Log("Patch expected bytes mismatch: feature=%s offset=0x%zX", featureName_.c_str(), write.offset);
-            registry::MarkFailure(claim_, registry::State::ContractMismatch,
-                                  "expected bytes do not match");
+            registry::MarkFailure(claim_, registry::State::ContractMismatch);
             ReleaseSRWLockExclusive(&g_patchLock);
             return ApplyStatus::ExpectedBytesMismatch;
         }
@@ -132,12 +131,9 @@ ApplyStatus Transaction::Apply() {
     for (std::size_t index = 0; index < writes_.size(); ++index) {
         bool bytesWritten = false;
         if (!WriteBytes(writes_[index], true, &bytesWritten)) {
-            const bool rolledBack = RollBackPrefix(index + (bytesWritten ? 1u : 0u));
+            RollBackPrefix(index + (bytesWritten ? 1u : 0u));
             Log("Patch write failed: feature=%s offset=0x%zX", featureName_.c_str(), writes_[index].offset);
-            registry::MarkFailure(claim_, registry::State::WriteFailed,
-                                  rolledBack
-                                      ? "memory protection, write, or cache flush failed"
-                                      : "write failed and rollback was incomplete");
+            registry::MarkFailure(claim_, registry::State::WriteFailed);
             ReleaseSRWLockExclusive(&g_patchLock);
             return ApplyStatus::ProtectionFailed;
         }
@@ -159,16 +155,14 @@ bool Transaction::Revert() {
                                 write.replacement.size())) {
             Log("Patch revert failed: memory unavailable feature=%s offset=0x%zX",
                 featureName_.c_str(), write.offset);
-            registry::MarkFailure(claim_, registry::State::IntegrityLost,
-                                  "memory unavailable during revert");
+            registry::MarkFailure(claim_, registry::State::IntegrityLost);
             ReleaseSRWLockExclusive(&g_patchLock);
             return false;
         }
         if (std::memcmp(region_.data() + write.offset, write.replacement.data(), write.replacement.size()) != 0) {
             Log("Patch revert blocked by external modification: feature=%s offset=0x%zX",
                 featureName_.c_str(), write.offset);
-            registry::MarkFailure(claim_, registry::State::IntegrityLost,
-                                  "external modification detected during revert");
+            registry::MarkFailure(claim_, registry::State::IntegrityLost);
             ReleaseSRWLockExclusive(&g_patchLock);
             return false;
         }
@@ -178,8 +172,7 @@ bool Transaction::Revert() {
         applied_ = false;
         registry::MarkReverted(claim_);
     } else {
-        registry::MarkFailure(claim_, registry::State::WriteFailed,
-                              "revert write failed");
+        registry::MarkFailure(claim_, registry::State::WriteFailed);
     }
     ReleaseSRWLockExclusive(&g_patchLock);
     return restored;

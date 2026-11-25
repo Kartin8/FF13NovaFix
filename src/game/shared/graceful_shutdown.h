@@ -9,7 +9,7 @@ enum class RequestResult {
     ContractMismatch,
 };
 
-void Pump();
+bool Initialize();
 RequestResult RequestApplicationShutdown();
 const char* RequestResultName(RequestResult result);
 

@@ -76,16 +76,4 @@ bool IsOverlayHotkeyDirectInputKey(unsigned key,
            key == OverlayHotkeyDirectInputKey(settings.alternateOverlayHotkey);
 }
 
-const char* OverlayGamepadHotkeyName(
-    settings::OverlayGamepadHotkey hotkey) {
-    using Hotkey = settings::OverlayGamepadHotkey;
-    switch (hotkey) {
-    case Hotkey::Disabled: return "Disabled";
-    case Hotkey::StickClicks: return "L3 + R3";
-    case Hotkey::ViewMenu: return "View + Menu";
-    case Hotkey::Both: return "L3 + R3 or View + Menu";
-    }
-    return "Disabled";
-}
-
 } // namespace novafix::input

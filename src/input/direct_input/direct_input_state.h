@@ -1,7 +1,6 @@
 #pragma once
 
 #include "input/axis_activity.h"
-#include "input/direct_input/direct_input_neutral.h"
 
 #include <windows.h>
 
@@ -11,8 +10,13 @@
 #include <dinput.h>
 
 #include <array>
+#include <cstddef>
+#include <cstdint>
 
 namespace novafix::input {
+
+constexpr std::size_t kDirectInputAxisCount = 8;
+using DirectInputNeutralAxes = std::array<std::int32_t, kDirectInputAxisCount>;
 
 struct DirectInputStateObservation {
     bool active{};
@@ -22,16 +26,14 @@ struct DirectInputStateObservation {
 
 class DirectInputStateTracker {
 public:
-    DirectInputStateObservation ObserveKeyboard(
-        IDirectInputDevice8A* device, DWORD size, const void* data,
-        unsigned deviceKind);
-    DirectInputStateObservation ObserveMouse(
-        IDirectInputDevice8A* device, DWORD size, const void* data,
-        unsigned deviceKind);
+    DirectInputStateObservation ObserveKeyboard(DWORD size, const void* data);
+    DirectInputStateObservation ObserveMouse(DWORD size, const void* data);
     DirectInputStateObservation ObserveController(
-        IDirectInputDevice8A* device, DWORD size, const void* data,
-        unsigned deviceKind, bool classifyChange);
+        DWORD size, const void* data, bool classifyChange);
 
+    void ConfigureControllerRange(std::int32_t minimum, std::int32_t maximum) {
+        axes_.ConfigureRange(minimum, maximum);
+    }
     void NeutralizeController(DWORD size, void* data) const;
     void NeutralizeControllerMovement(DWORD size, void* data) const;
     void Reset();

@@ -70,66 +70,65 @@ bool IsWritableProtection(DWORD protection) {
     }
 }
 
-template <typename Predicate>
-bool HasProtection(const void* address, std::size_t size,
-                   Predicate predicate) {
+template <typename Predicate, typename Visitor>
+std::size_t WalkCommittedRegions(const void* address, std::size_t size,
+                                 Predicate predicate, Visitor visitor) {
     std::uintptr_t current{};
     std::uintptr_t end{};
-    if (!ValidRange(address, size, &current, &end)) return false;
+    if (!ValidRange(address, size, &current, &end)) return 0u;
 
-    while (current < end) {
-        MEMORY_BASIC_INFORMATION information{};
-        if (VirtualQuery(reinterpret_cast<const void*>(current), &information,
-                         sizeof(information)) != sizeof(information) ||
-            information.State != MEM_COMMIT || !predicate(information.Protect)) {
-            return false;
-        }
-        const auto regionBegin =
-            reinterpret_cast<std::uintptr_t>(information.BaseAddress);
-        if (regionBegin >
-            (std::numeric_limits<std::uintptr_t>::max)() - information.RegionSize) {
-            return false;
-        }
-        const std::uintptr_t regionEnd = regionBegin +
-            static_cast<std::uintptr_t>(information.RegionSize);
-        if (current < regionBegin || current >= regionEnd) return false;
-        current = (std::min)(end, regionEnd);
-    }
-    return true;
-}
-
-bool CollectRegions(std::byte* address, std::size_t size,
-                    std::vector<Region>* regions) {
-    std::uintptr_t current{};
-    std::uintptr_t end{};
-    if (!regions || !ValidRange(address, size, &current, &end)) return false;
-
+    const std::uintptr_t begin = current;
     while (current < end) {
         MEMORY_BASIC_INFORMATION information{};
         if (VirtualQuery(reinterpret_cast<const void*>(current), &information,
                          sizeof(information)) != sizeof(information) ||
             information.State != MEM_COMMIT ||
-            (information.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0) {
-            return false;
+            !predicate(information.Protect)) {
+            break;
         }
         const auto regionBegin =
             reinterpret_cast<std::uintptr_t>(information.BaseAddress);
         if (regionBegin >
-            (std::numeric_limits<std::uintptr_t>::max)() - information.RegionSize) {
-            return false;
+            (std::numeric_limits<std::uintptr_t>::max)() -
+                information.RegionSize) {
+            break;
         }
         const std::uintptr_t regionEnd = regionBegin +
             static_cast<std::uintptr_t>(information.RegionSize);
-        if (current < regionBegin || current >= regionEnd) return false;
-        const auto segmentEnd = (std::min)(end, regionEnd);
-        regions->push_back({
-            reinterpret_cast<std::byte*>(current),
-            static_cast<std::size_t>(segmentEnd - current),
-            information.Protect,
-        });
+        if (current < regionBegin || current >= regionEnd) break;
+        const std::uintptr_t segmentEnd = (std::min)(end, regionEnd);
+        visitor(current, static_cast<std::size_t>(segmentEnd - current),
+                information.Protect);
         current = segmentEnd;
     }
-    return !regions->empty();
+    return static_cast<std::size_t>(current - begin);
+}
+
+template <typename Predicate>
+bool HasProtection(const void* address, std::size_t size,
+                   Predicate predicate) {
+    return size != 0u &&
+           WalkCommittedRegions(
+               address, size, predicate,
+               [](std::uintptr_t, std::size_t, DWORD) {}) == size;
+}
+
+bool CollectRegions(std::byte* address, std::size_t size,
+                    std::vector<Region>* regions) {
+    if (!regions || size == 0u) return false;
+    const auto accessible = [](DWORD protection) {
+        return (protection & (PAGE_GUARD | PAGE_NOACCESS)) == 0u;
+    };
+    const std::size_t walked = WalkCommittedRegions(
+        address, size, accessible,
+        [&](std::uintptr_t base, std::size_t length, DWORD protection) {
+            regions->push_back({
+                reinterpret_cast<std::byte*>(base),
+                length,
+                protection,
+            });
+        });
+    return walked == size && !regions->empty();
 }
 
 bool RestoreProtections(std::span<const Region> regions) {
@@ -160,35 +159,19 @@ bool IsExecutable(const void* address, std::size_t size) {
 
 std::size_t ReadablePrefixSize(const void* address,
                                std::size_t maximumSize) {
-    std::uintptr_t current{};
-    std::uintptr_t end{};
-    if (!ValidRange(address, maximumSize, &current, &end)) return 0u;
-
-    const std::uintptr_t begin = current;
-    while (current < end) {
-        MEMORY_BASIC_INFORMATION information{};
-        if (VirtualQuery(reinterpret_cast<const void*>(current), &information,
-                         sizeof(information)) != sizeof(information) ||
-            information.State != MEM_COMMIT ||
-            !IsReadableProtection(information.Protect)) {
-            break;
-        }
-        const auto regionBegin =
-            reinterpret_cast<std::uintptr_t>(information.BaseAddress);
-        if (regionBegin >
-            (std::numeric_limits<std::uintptr_t>::max)() -
-                information.RegionSize) {
-            break;
-        }
-        const std::uintptr_t regionEnd = regionBegin +
-            static_cast<std::uintptr_t>(information.RegionSize);
-        if (current < regionBegin || current >= regionEnd) break;
-        current = (std::min)(end, regionEnd);
-    }
-    return static_cast<std::size_t>(current - begin);
+    return WalkCommittedRegions(
+        address, maximumSize, &IsReadableProtection,
+        [](std::uintptr_t, std::size_t, DWORD) {});
 }
 
 WriteResult Write(std::byte* address, std::span<const std::byte> bytes) {
+    static SRWLOCK g_writeLock = SRWLOCK_INIT;
+    AcquireSRWLockExclusive(&g_writeLock);
+    struct LockGuard {
+        SRWLOCK* lock;
+        ~LockGuard() { ReleaseSRWLockExclusive(lock); }
+    } guard{&g_writeLock};
+
     WriteResult result{};
     std::vector<Region> regions;
     if (bytes.empty() || !CollectRegions(address, bytes.size(), &regions)) {
@@ -208,7 +191,14 @@ WriteResult Write(std::byte* address, std::span<const std::byte> bytes) {
         region.protection = oldProtection;
     }
 
-    std::memcpy(address, bytes.data(), bytes.size());
+    const auto addrValue = reinterpret_cast<std::uintptr_t>(address);
+    if (bytes.size() == sizeof(LONG) && (addrValue % sizeof(LONG)) == 0u) {
+        LONG value{};
+        std::memcpy(&value, bytes.data(), sizeof(value));
+        InterlockedExchange(reinterpret_cast<volatile LONG*>(address), value);
+    } else {
+        std::memcpy(address, bytes.data(), bytes.size());
+    }
     result.bytesWritten = true;
     result.instructionCacheFlushed =
         FlushInstructionCache(GetCurrentProcess(), address, bytes.size()) != FALSE;

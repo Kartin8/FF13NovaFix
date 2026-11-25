@@ -33,10 +33,10 @@ bool CompleteProduct(void* product, std::wstring& signature);
 bool MarkProductClosed(void* product);
 std::wstring CompletePending();
 
-bool NativeMessageText(std::wstring_view source, unsigned appId,
-                       std::vector<char>& result);
-bool NativeText(std::wstring_view source, unsigned appId,
-                std::vector<char>& result);
+std::wstring LocalizeHeadingMessage(std::wstring_view source,
+                                    int nativeLanguageId);
+bool NativeMessageText(std::wstring_view source, std::vector<char>& result);
+bool NativeText(std::wstring_view source, std::vector<char>& result);
 bool ConfirmHeld();
 void Persist(std::wstring signature, const char* title);
 

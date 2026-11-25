@@ -1,7 +1,7 @@
 #include "overlay/panels/graphics_panel.h"
 
 #include "d3d9/device/device_hooks.h"
-#include "display/aspect_runtime.h"
+#include "display/aspect_ratio.h"
 #include "display/monitor_layout.h"
 #include "game/core/game_profile.h"
 #include "game/titles/ff13_2/ui/minimap_layout.h"
@@ -26,19 +26,20 @@ bool g_settingsReady = false;
 bool g_customResolution = false;
 bool g_customRenderResolution = false;
 bool g_editPending = false;
+int g_editWidth = 1280;
+int g_editHeight = 720;
+int g_editBackBufferWidth = 1280;
+int g_editBackBufferHeight = 720;
 std::vector<display::MonitorDescriptor> g_monitors;
 std::vector<std::string> g_monitorLabels;
 std::vector<const char*> g_monitorItems;
 unsigned g_monitorGeneration{};
-int g_lastMonitorFrame = -2;
+bool g_monitorsLoaded = false;
 
 void RefreshMonitors() {
-    const int frame = ImGui::GetFrameCount();
     const unsigned generation = display::MonitorLayoutGeneration();
-    const bool refresh = frame != g_lastMonitorFrame + 1 ||
-                         generation != g_monitorGeneration;
-    g_lastMonitorFrame = frame;
-    if (!refresh) return;
+    if (g_monitorsLoaded && generation == g_monitorGeneration) return;
+    g_monitorsLoaded = true;
     g_monitorGeneration = generation;
     g_monitors = display::EnumerateMonitors();
     g_monitorItems.clear();
@@ -86,14 +87,25 @@ int ResolutionIndex(unsigned width, unsigned height) {
     return -1;
 }
 
+void SyncDimensionInputs() {
+    g_editWidth = static_cast<int>(g_settings.width);
+    g_editHeight = static_cast<int>(g_settings.height);
+    g_editBackBufferWidth = static_cast<int>(g_settings.backBufferWidth);
+    g_editBackBufferHeight = static_cast<int>(g_settings.backBufferHeight);
+}
+
 void EnsureSettings() {
-    if (g_settingsReady) return;
+    if (g_editPending) return;
     g_settings = settings::Stored();
-    g_customResolution = ResolutionIndex(g_settings.width, g_settings.height) < 0;
-    g_customRenderResolution = g_settings.customBackBuffer &&
-        ResolutionIndex(g_settings.backBufferWidth,
-                        g_settings.backBufferHeight) < 0;
-    g_settingsReady = true;
+    SyncDimensionInputs();
+    if (!g_settingsReady) {
+        g_customResolution =
+            ResolutionIndex(g_settings.width, g_settings.height) < 0;
+        g_customRenderResolution = g_settings.customBackBuffer &&
+            ResolutionIndex(g_settings.backBufferWidth,
+                            g_settings.backBufferHeight) < 0;
+        g_settingsReady = true;
+    }
 }
 
 void PreviewLiveSettings() {
@@ -103,15 +115,21 @@ void PreviewLiveSettings() {
 }
 
 bool SaveSettings() {
+    if (g_editPending) {
+        g_settings.width = static_cast<unsigned>(std::clamp(g_editWidth, 640, 16384));
+        g_settings.height = static_cast<unsigned>(std::clamp(g_editHeight, 480, 16384));
+        g_settings.backBufferWidth =
+            static_cast<unsigned>(std::clamp(g_editBackBufferWidth, 640, 16384));
+        g_settings.backBufferHeight =
+            static_cast<unsigned>(std::clamp(g_editBackBufferHeight, 480, 16384));
+    }
     g_editPending = false;
-    settings::GraphicsSettings value = g_settings;
-    value.xiii2OptimizeShadowPipeline =
-        settings::Stored().xiii2OptimizeShadowPipeline;
-    if (settings::Save(value)) {
-        g_settings = value;
+    if (settings::Save(g_settings)) {
+        SyncDimensionInputs();
         return true;
     }
     g_settings = settings::Stored();
+    SyncDimensionInputs();
     g_customResolution = ResolutionIndex(g_settings.width, g_settings.height) < 0;
     g_customRenderResolution = g_settings.customBackBuffer &&
         ResolutionIndex(g_settings.backBufferWidth,
@@ -193,34 +211,27 @@ void DrawRenderResolutionCombo() {
 }
 
 void DrawCustomResolution() {
-    int width = static_cast<int>(g_settings.width);
-    int height = static_cast<int>(g_settings.height);
     const float available = ImGui::GetContentRegionAvail().x;
     ImGui::SetNextItemWidth((available - ImGui::GetStyle().ItemSpacing.x) * 0.5f);
-    if (ImGui::InputInt("##CustomWidth", &width, 0, 0)) {
-        g_settings.width = static_cast<unsigned>(std::max(width, 640));
+    if (ImGui::InputInt("##CustomWidth", &g_editWidth, 0, 0)) {
         g_editPending = true;
     }
     if (ImGui::IsItemDeactivatedAfterEdit()) FinishGraphicsEdit();
     ImGui::SameLine();
     ImGui::SetNextItemWidth(-1.0f);
-    if (ImGui::InputInt("##CustomHeight", &height, 0, 0)) {
-        g_settings.height = static_cast<unsigned>(std::max(height, 480));
+    if (ImGui::InputInt("##CustomHeight", &g_editHeight, 0, 0)) {
         g_editPending = true;
     }
     if (ImGui::IsItemDeactivatedAfterEdit()) FinishGraphicsEdit();
 }
 
 void DrawBackBufferSize() {
-    int width = static_cast<int>(g_settings.backBufferWidth);
-    int height = static_cast<int>(g_settings.backBufferHeight);
     const float available = ImGui::GetContentRegionAvail().x;
     const float separatorWidth = ImGui::CalcTextSize("x").x;
     const float spacing = ImGui::GetStyle().ItemSpacing.x;
     ImGui::SetNextItemWidth(
         std::max(1.0f, (available - separatorWidth - 2.0f * spacing) * 0.5f));
-    if (ImGui::InputInt("##BackBufferWidth", &width, 0, 0)) {
-        g_settings.backBufferWidth = static_cast<unsigned>(std::max(width, 640));
+    if (ImGui::InputInt("##BackBufferWidth", &g_editBackBufferWidth, 0, 0)) {
         g_editPending = true;
     }
     if (ImGui::IsItemDeactivatedAfterEdit()) FinishGraphicsEdit();
@@ -228,8 +239,7 @@ void DrawBackBufferSize() {
     ImGui::TextUnformatted("x");
     ImGui::SameLine();
     ImGui::SetNextItemWidth(-1.0f);
-    if (ImGui::InputInt("##BackBufferHeight", &height, 0, 0)) {
-        g_settings.backBufferHeight = static_cast<unsigned>(std::max(height, 480));
+    if (ImGui::InputInt("##BackBufferHeight", &g_editBackBufferHeight, 0, 0)) {
         g_editPending = true;
     }
     if (ImGui::IsItemDeactivatedAfterEdit()) FinishGraphicsEdit();
@@ -279,127 +289,128 @@ void DrawGraphicsSettings() {
     }
 
     if (presentationAvailable) {
-      ImGui::Spacing();
-      if (widgets::BeginSettingsTable("##GraphicsSettings")) {
-        ImGui::BeginDisabled(!g_settings.overrideLauncherGraphics);
-        widgets::SettingRow("Display mode", "Takes effect after restart");
-        int displayMode = static_cast<int>(g_settings.displayMode);
-        if (ImGui::Combo("##DisplayMode", &displayMode, kDisplayModes,
-                         static_cast<int>(std::size(kDisplayModes)))) {
-            g_settings.displayMode =
-                static_cast<settings::DisplayMode>(displayMode);
-            SaveSettings();
-        }
-
-        RefreshMonitors();
-        if (g_monitors.size() > 1) {
-            widgets::SettingRow(
-                "Monitor",
-                "Automatic uses the monitor containing the game window. Takes effect after restart");
-            int monitorIndex = static_cast<int>(std::min<size_t>(g_settings.monitorIndex,
-                                                                  g_monitors.size()));
-            if (ImGui::Combo("##Monitor", &monitorIndex, g_monitorItems.data(),
-                             static_cast<int>(g_monitorItems.size()))) {
-                g_settings.monitorIndex = static_cast<unsigned>(monitorIndex);
+        ImGui::Spacing();
+        if (widgets::BeginSettingsTable("##GraphicsSettings")) {
+            ImGui::BeginDisabled(!g_settings.overrideLauncherGraphics);
+            widgets::SettingRow("Display mode", "Takes effect after restart");
+            int displayMode = static_cast<int>(g_settings.displayMode);
+            if (ImGui::Combo("##DisplayMode", &displayMode, kDisplayModes,
+                             static_cast<int>(std::size(kDisplayModes)))) {
+                g_settings.displayMode =
+                    static_cast<settings::DisplayMode>(displayMode);
                 SaveSettings();
             }
-        }
 
-        const bool desktopResolution =
-            g_settings.displayMode == settings::DisplayMode::BorderlessFullscreen;
-        widgets::SettingRow("Window size", "Takes effect after restart");
-        DrawResolutionCombo(desktopResolution);
-
-        if (g_customResolution && !desktopResolution) {
-            widgets::SettingRow("Custom window size");
-            DrawCustomResolution();
-        }
-
-        if (desktopResolution) {
-            widgets::SettingRow("Render resolution",
-                                "Higher values increase GPU load and may expose UI alignment issues. Takes effect after restart");
-            DrawRenderResolutionCombo();
-            if (g_settings.customBackBuffer &&
-                (g_customRenderResolution || ResolutionIndex(
-                    g_settings.backBufferWidth,
-                    g_settings.backBufferHeight) < 0)) {
-                widgets::SettingRow("Custom render size");
-                DrawBackBufferSize();
-            }
-        }
-
-        constexpr unsigned shadows[]{512, 1024, 2048, 4096, 8192};
-        constexpr const char* shadowLabels[]{"Low (512)", "Medium (1024)", "High (2048)",
-                                             "Very high (4096)", "Extreme (8192)"};
-        widgets::SettingRow("Shadow quality",
-                            "8192 x 8192 shadows are very GPU-heavy, especially in XIII-2. Takes effect after restart");
-        int shadowIndex = settings::ShadowLauncherIndex(
-            g_settings.shadowResolution);
-        if (ImGui::Combo("##ShadowQuality", &shadowIndex, shadowLabels,
-                         static_cast<int>(std::size(shadowLabels)))) {
-            g_settings.shadowResolution = shadows[shadowIndex];
-            SaveSettings();
-        }
-
-        constexpr unsigned samples[]{2, 4, 8, 16};
-        constexpr const char* msaaLabels[]{"2x", "4x", "8x", "16x"};
-        widgets::SettingRow("Anti-aliasing",
-                            "4x or 8x is recommended. 16x MSAA is much heavier on the GPU. Takes effect after restart");
-        int msaaIndex = settings::MsaaLauncherIndex(g_settings.msaaSamples);
-        if (ImGui::Combo("##AntiAliasing", &msaaIndex, msaaLabels,
-                         static_cast<int>(std::size(msaaLabels)))) {
-            g_settings.msaaSamples = samples[msaaIndex];
-            SaveSettings();
-        }
-        ImGui::EndDisabled();
-        if (game::Supports(game::Capability::TextureFiltering)) {
-            constexpr unsigned filteringValues[]{0, 2, 4, 8, 16};
-            constexpr const char* filteringLabels[]{
-                "Default", "2x", "4x", "8x", "16x"};
-            int filteringIndex = 0;
-            for (int index = 0; index < static_cast<int>(std::size(filteringValues)); ++index) {
-                if (filteringValues[index] ==
-                    g_settings.anisotropicFiltering) {
-                    filteringIndex = index;
-                    break;
-                }
-            }
-            const bool xiii2 = game::CurrentProfile().title ==
-                               game::Title::FinalFantasyXIII2;
-            widgets::SettingRow(
-                "Texture filtering",
-                "Sharper texture filtering with less shimmering");
-            if (ImGui::Combo("##TextureFiltering", &filteringIndex, filteringLabels,
-                             static_cast<int>(std::size(filteringLabels)))) {
-                g_settings.anisotropicFiltering =
-                    filteringValues[filteringIndex];
-                if (SaveSettings()) {
-                    d3d9::device_hooks::PreviewTextureFiltering(
-                        g_settings.anisotropicFiltering,
-                        g_settings.xiii2MipLodBias);
-                }
-            }
-            if (xiii2 && g_settings.anisotropicFiltering > 1) {
+            RefreshMonitors();
+            if (g_monitors.size() > 1) {
                 widgets::SettingRow(
-                    "Mip LOD bias",
-                    "Lower values sharpen textures; higher values reduce shimmering");
-                if (ImGui::SliderFloat(
-                        "##XIII2MipLodBias", &g_settings.xiii2MipLodBias,
-                        -1.0f, 1.0f, "%+.2f",
-                        ImGuiSliderFlags_AlwaysClamp)) {
-                    g_settings.xiii2MipLodBias =
-                        std::round(g_settings.xiii2MipLodBias * 100.0f) /
-                        100.0f;
-                    g_editPending = true;
-                    settings::PreviewGraphics(g_settings);
-                    d3d9::device_hooks::PreviewXiii2MipLodBias(
-                        g_settings.xiii2MipLodBias);
+                    "Monitor",
+                    "Automatic uses the monitor containing the game window. Takes effect after restart");
+                int monitorIndex = static_cast<int>(std::min<size_t>(g_settings.monitorIndex,
+                                                                      g_monitors.size()));
+                if (ImGui::Combo("##Monitor", &monitorIndex, g_monitorItems.data(),
+                                 static_cast<int>(g_monitorItems.size()))) {
+                    g_settings.monitorIndex = static_cast<unsigned>(monitorIndex);
+                    SaveSettings();
                 }
-                if (ImGui::IsItemDeactivatedAfterEdit()) FinishGraphicsEdit();
             }
+
+            const bool desktopResolution =
+                g_settings.displayMode == settings::DisplayMode::BorderlessFullscreen;
+            widgets::SettingRow("Window size", "Takes effect after restart");
+            DrawResolutionCombo(desktopResolution);
+
+            if (g_customResolution && !desktopResolution) {
+                widgets::SettingRow("Custom window size");
+                DrawCustomResolution();
+            }
+
+            if (desktopResolution) {
+                widgets::SettingRow("Render resolution",
+                                    "Higher values increase GPU load and may expose UI alignment issues. Takes effect after restart");
+                DrawRenderResolutionCombo();
+                if (g_settings.customBackBuffer &&
+                    (g_customRenderResolution || ResolutionIndex(
+                        g_settings.backBufferWidth,
+                        g_settings.backBufferHeight) < 0)) {
+                    widgets::SettingRow("Custom render size");
+                    DrawBackBufferSize();
+                }
+            }
+
+            constexpr unsigned shadows[]{512, 1024, 2048, 4096, 8192};
+            constexpr const char* shadowLabels[]{"Low (512)", "Medium (1024)", "High (2048)",
+                                                 "Very high (4096)", "Extreme (8192)"};
+            widgets::SettingRow("Shadow quality",
+                                "8192 x 8192 shadows are very GPU-heavy, especially in XIII-2. Takes effect after restart");
+            int shadowIndex = settings::ShadowLauncherIndex(
+                g_settings.shadowResolution);
+            if (ImGui::Combo("##ShadowQuality", &shadowIndex, shadowLabels,
+                             static_cast<int>(std::size(shadowLabels)))) {
+                g_settings.shadowResolution = shadows[shadowIndex];
+                SaveSettings();
+            }
+
+            constexpr unsigned samples[]{2, 4, 8, 16};
+            constexpr const char* msaaLabels[]{"2x", "4x", "8x", "16x"};
+            widgets::SettingRow("Anti-aliasing",
+                                "4x or 8x is recommended. 16x MSAA is much heavier on the GPU. Takes effect after restart");
+            int msaaIndex = settings::MsaaLauncherIndex(g_settings.msaaSamples);
+            if (ImGui::Combo("##AntiAliasing", &msaaIndex, msaaLabels,
+                             static_cast<int>(std::size(msaaLabels)))) {
+                g_settings.msaaSamples = samples[msaaIndex];
+                SaveSettings();
+            }
+            ImGui::EndDisabled();
+            if (game::Supports(game::Capability::TextureFiltering)) {
+                constexpr unsigned filteringValues[]{0, 2, 4, 8, 16};
+                constexpr const char* filteringLabels[]{
+                    "Default", "2x", "4x", "8x", "16x"};
+                int filteringIndex = 0;
+                for (int index = 0; index < static_cast<int>(std::size(filteringValues)); ++index) {
+                    if (filteringValues[index] ==
+                        g_settings.anisotropicFiltering) {
+                        filteringIndex = index;
+                        break;
+                    }
+                }
+                const bool xiii2 = game::CurrentProfile().title ==
+                                   game::Title::FinalFantasyXIII2;
+                widgets::SettingRow(
+                    "Texture filtering",
+                    "Sharper texture filtering with less shimmering");
+                if (ImGui::Combo("##TextureFiltering", &filteringIndex, filteringLabels,
+                                 static_cast<int>(std::size(filteringLabels)))) {
+                    g_settings.anisotropicFiltering =
+                        filteringValues[filteringIndex];
+                    if (SaveSettings()) {
+                        d3d9::device_hooks::PreviewTextureFiltering(
+                            g_settings.anisotropicFiltering,
+                            g_settings.xiii2MipLodBias);
+                    }
+                }
+                if (xiii2 && g_settings.anisotropicFiltering > 1) {
+                    widgets::SettingRow(
+                        "Mip LOD bias",
+                        "Lower values sharpen textures; higher values reduce shimmering");
+                    if (ImGui::SliderFloat(
+                            "##XIII2MipLodBias", &g_settings.xiii2MipLodBias,
+                            -1.0f, 1.0f, "%+.2f",
+                            ImGuiSliderFlags_AlwaysClamp)) {
+                        g_settings.xiii2MipLodBias =
+                            std::round(g_settings.xiii2MipLodBias * 100.0f) /
+                            100.0f;
+                        g_editPending = true;
+                        settings::PreviewGraphics(g_settings);
+                        d3d9::device_hooks::PreviewTextureFiltering(
+                            g_settings.anisotropicFiltering,
+                            g_settings.xiii2MipLodBias);
+                    }
+                    if (ImGui::IsItemDeactivatedAfterEdit()) FinishGraphicsEdit();
+                }
+            }
+            widgets::EndSettingsTable();
         }
-        widgets::EndSettingsTable();
-      }
     }
 
     ImGui::Spacing();
@@ -466,12 +477,19 @@ void DrawGraphicsSettings() {
                     std::lround(g_settings.minimapScale * 100.0f));
                 widgets::SettingRow("Minimap scale");
                 ImGui::SetNextItemWidth(MinimapSliderWidth());
-                const bool scaleChanged = ImGui::SliderInt(
-                    "##MinimapScale", &scalePercent, 0, 150, "%d%%");
-                const bool scaleFinished = ImGui::IsItemDeactivatedAfterEdit();
-                if (scaleChanged) {
+                if (ImGui::SliderInt(
+                        "##MinimapScale", &scalePercent, 0, 150, "%d%%")) {
                     g_settings.minimapScale = scalePercent / 100.0f;
+                    g_editPending = true;
+                    settings::PreviewGraphics(g_settings);
                 }
+                if (ImGui::IsItemDeactivatedAfterEdit()) FinishGraphicsEdit();
+                if (MinimapResetButton("##ResetMinimapScale",
+                                       "Reset scale to 100%")) {
+                    g_settings.minimapScale = 1.0f;
+                    SaveSettings();
+                }
+
                 float minX = -400.0f;
                 float maxX = 400.0f;
                 float minY = -300.0f;
@@ -496,16 +514,6 @@ void DrawGraphicsSettings() {
                         minY = limits.minY;
                         maxY = limits.maxY;
                     }
-                }
-                if (scaleChanged) {
-                    g_editPending = true;
-                    settings::PreviewGraphics(g_settings);
-                }
-                if (scaleFinished) FinishGraphicsEdit();
-                if (MinimapResetButton("##ResetMinimapScale",
-                                       "Reset scale to 100%")) {
-                    g_settings.minimapScale = 1.0f;
-                    SaveSettings();
                 }
 
                 widgets::SettingRow("Minimap horizontal offset");

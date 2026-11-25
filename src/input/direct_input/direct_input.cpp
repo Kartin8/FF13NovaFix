@@ -9,7 +9,7 @@
 #include "input/win32_input.h"
 #include "overlay/overlay.h"
 #include "patch/iat_hook.h"
-#include "patch/vtable_hook.h"
+#include "patch/pointer_hook.h"
 #include "settings/input_settings.h"
 
 #include <windows.h>
@@ -50,6 +50,7 @@ struct DeviceRecord {
     DeviceKind kind{DeviceKind::Unknown};
     DirectInputStateTracker state;
     bool discardBufferedOnFocus{};
+    bool rangeQueried{};
 };
 
 struct StateObservation {
@@ -115,21 +116,44 @@ StateObservation ObserveState(IDirectInputDevice8A* object, DWORD size,
     StateObservation observation{};
     if (!object || !data) return observation;
 
+    bool needRangeQuery = false;
+    AcquireSRWLockShared(&g_lock);
+    for (const auto& record : g_devices) {
+        if (record.object != object) continue;
+        needRangeQuery = record.kind == DeviceKind::Controller && !record.rangeQueried;
+        break;
+    }
+    ReleaseSRWLockShared(&g_lock);
+
+    DIPROPRANGE range{};
+    bool haveRange = false;
+    if (needRangeQuery) {
+        range.diph.dwSize = sizeof(range);
+        range.diph.dwHeaderSize = sizeof(range.diph);
+        range.diph.dwObj = DIJOFS_X;
+        range.diph.dwHow = DIPH_BYOFFSET;
+        haveRange = SUCCEEDED(object->GetProperty(DIPROP_RANGE, &range.diph)) &&
+                    range.lMax > range.lMin;
+    }
+
     DirectInputStateObservation state{};
     AcquireSRWLockExclusive(&g_lock);
     for (auto& record : g_devices) {
         if (record.object != object) continue;
         observation.kind = record.kind;
         if (observation.kind == DeviceKind::Keyboard) {
-            state = record.state.ObserveKeyboard(
-                object, size, data, static_cast<unsigned>(observation.kind));
+            state = record.state.ObserveKeyboard(size, data);
         } else if (observation.kind == DeviceKind::Mouse) {
-            state = record.state.ObserveMouse(
-                object, size, data, static_cast<unsigned>(observation.kind));
+            state = record.state.ObserveMouse(size, data);
         } else if (observation.kind == DeviceKind::Controller) {
+            if (!record.rangeQueried) {
+                record.rangeQueried = true;
+                if (haveRange) {
+                    record.state.ConfigureControllerRange(range.lMin, range.lMax);
+                }
+            }
             state = record.state.ObserveController(
-                object, size, data, static_cast<unsigned>(observation.kind),
-                classifyControllerState);
+                size, data, classifyControllerState);
             observation.controllerComparable = state.comparable;
             observation.controllerStateChanged = state.changed;
         }
@@ -247,14 +271,14 @@ struct BufferedDeviceState {
 };
 
 BufferedDeviceState ConsumeBufferedDeviceState(
-    IDirectInputDevice8A* object) {
+    IDirectInputDevice8A* object, bool peek) {
     BufferedDeviceState result{};
     AcquireSRWLockExclusive(&g_lock);
     for (auto& record : g_devices) {
         if (record.object != object) continue;
         result.kind = record.kind;
         result.discard = record.discardBufferedOnFocus;
-        record.discardBufferedOnFocus = false;
+        if (!peek) record.discardBufferedOnFocus = false;
         break;
     }
     ReleaseSRWLockExclusive(&g_lock);
@@ -349,16 +373,17 @@ HRESULT STDMETHODCALLTYPE GetDeviceStateHook(IDirectInputDevice8A* self, DWORD s
     }
     if (FAILED(result) || !data) return result;
 
-    if (compat::native_notifications::BlocksGameplayMovement()) {
-        SuppressMovementState(self, knownKind, size, data);
-    }
-
+    // Observe the unmodified hardware state BEFORE suppressing movement so
+    // activity detection and previous-sample tracking stay accurate.
     StateObservation observation{};
     {
         hook_profiler::Scope observeTiming(
             hook_profiler::Point::DirectInputObserveState);
         observation = ObserveState(
             self, size, data, diagnostic.active);
+    }
+    if (compat::native_notifications::BlocksGameplayMovement()) {
+        SuppressMovementState(self, knownKind, size, data);
     }
     if (observation.kind == DeviceKind::Controller &&
         observation.controllerComparable) {
@@ -403,7 +428,7 @@ HRESULT STDMETHODCALLTYPE GetDeviceDataHook(IDirectInputDevice8A* self, DWORD ob
     if (FAILED(result) || !count) return result;
 
     const BufferedDeviceState deviceState =
-        ConsumeBufferedDeviceState(self);
+        ConsumeBufferedDeviceState(self, (flags & DIGDD_PEEK) != 0u);
     const DeviceKind kind = deviceState.kind;
     const settings::InputSettings inputSettings = kind == DeviceKind::Keyboard
         ? settings::ActiveInput() : settings::InputSettings{};
@@ -490,6 +515,7 @@ void RegisterDevice(IDirectInputDevice8A* device, DeviceKind kind) {
             record.kind = kind;
             record.state.Reset();
             record.discardBufferedOnFocus = !g_reportedFocus.load(std::memory_order_relaxed);
+            record.rangeQueried = false;
             deviceRegistered = true;
             break;
         }
@@ -502,6 +528,7 @@ void RegisterDevice(IDirectInputDevice8A* device, DeviceKind kind) {
         record.kind = kind;
         record.discardBufferedOnFocus =
             !g_reportedFocus.load(std::memory_order_relaxed);
+        record.rangeQueried = false;
     }
 
     DeviceVtableRecord* vtableRecord = nullptr;
@@ -518,30 +545,27 @@ void RegisterDevice(IDirectInputDevice8A* device, DeviceKind kind) {
 
     if (vtableRecord->vtable) {
         for (const patch::registry::ClaimId claim : vtableRecord->claims) {
-            patch::registry::MarkApplied(claim);
+            if (claim) (void)patch::registry::ReactivateVtableClaim(claim);
         }
     }
 
     if (!vtableRecord->vtable) {
         vtableRecord->vtable = table;
-        void* originalRelease = nullptr;
-        void* originalState = nullptr;
-        void* originalData = nullptr;
-        const bool releaseOk = ReplaceVtableSlot(
+        (void)ReplaceVtableSlot(
             "direct-input-device:release", table, 2,
-            reinterpret_cast<void*>(&DeviceReleaseHook), &originalRelease,
+            reinterpret_cast<void*>(&DeviceReleaseHook),
+            reinterpret_cast<void**>(&vtableRecord->release),
             Claim(*vtableRecord, DeviceClaim::Release));
-        const bool stateOk = ReplaceVtableSlot(
+        (void)ReplaceVtableSlot(
             "direct-input-device:get-state", table, 9,
-            reinterpret_cast<void*>(&GetDeviceStateHook), &originalState,
+            reinterpret_cast<void*>(&GetDeviceStateHook),
+            reinterpret_cast<void**>(&vtableRecord->getState),
             Claim(*vtableRecord, DeviceClaim::GetState));
-        const bool dataOk = ReplaceVtableSlot(
+        (void)ReplaceVtableSlot(
             "direct-input-device:get-data", table, 10,
-            reinterpret_cast<void*>(&GetDeviceDataHook), &originalData,
+            reinterpret_cast<void*>(&GetDeviceDataHook),
+            reinterpret_cast<void**>(&vtableRecord->getData),
             Claim(*vtableRecord, DeviceClaim::GetData));
-        if (releaseOk) vtableRecord->release = reinterpret_cast<DeviceReleaseFn>(originalRelease);
-        if (stateOk) vtableRecord->getState = reinterpret_cast<GetDeviceStateFn>(originalState);
-        if (dataOk) vtableRecord->getData = reinterpret_cast<GetDeviceDataFn>(originalData);
     }
     ReleaseSRWLockExclusive(&g_lock);
 }
@@ -598,12 +622,12 @@ HRESULT WINAPI DirectInput8CreateHook(HINSTANCE instance, DWORD version, REFIID 
         record = &g_rootVtables.back();
     }
     if (!record->vtable) {
-        void* original = nullptr;
-        if (ReplaceVtableSlot(
+        record->vtable = table;
+        if (!ReplaceVtableSlot(
                 "direct-input8:create-device", table, 3,
-                reinterpret_cast<void*>(&CreateDeviceHook), &original)) {
-            record->vtable = table;
-            record->createDevice = reinterpret_cast<CreateDeviceFn>(original);
+                reinterpret_cast<void*>(&CreateDeviceHook),
+                reinterpret_cast<void**>(&record->createDevice))) {
+            record->vtable = nullptr;
         }
     }
     ReleaseSRWLockExclusive(&g_lock);

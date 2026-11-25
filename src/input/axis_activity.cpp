@@ -17,11 +17,30 @@ std::int64_t Distance(std::int32_t first, std::int32_t second) {
 
 } // namespace
 
+void AxisActivityTracker::ConfigureRange(std::int32_t minimum,
+                                         std::int32_t maximum) {
+    if (maximum <= minimum) return;
+    const std::int64_t span =
+        static_cast<std::int64_t>(maximum) - static_cast<std::int64_t>(minimum);
+    configuredHalfRange_ = (std::max)(std::int64_t{1}, span / 2);
+    activationDeadzone_ = (std::max)(std::int64_t{8}, configuredHalfRange_ / 4);
+    releaseDeadzone_ = (std::max)(std::int64_t{4}, configuredHalfRange_ / 8);
+    movementStep_ = releaseDeadzone_;
+}
+
 void AxisActivityTracker::Calibrate(std::span<const std::int32_t> axes) {
-    // XIII requests a 0..255 axis range instead of the usual 0..65535
-    const bool compactRange = std::all_of(axes.begin(), axes.end(), [](std::int32_t value) {
+    if (configuredHalfRange_ > 0) return;
+
+    // Fallback when DIPROP_RANGE is unavailable: only treat 0..255 as compact
+    // when resting axes are centered around ~128 (signed -32768..32767 sticks
+    // rest at 0 and must NOT be misclassified as 0..255).
+    const bool allWithinByte = std::all_of(axes.begin(), axes.end(), [](std::int32_t value) {
         return value >= kSmallAxisMinimum && value <= kSmallAxisMaximum;
     });
+    const bool hasCompactCenter = std::any_of(axes.begin(), axes.end(), [](std::int32_t value) {
+        return value >= 64 && value <= 192;
+    });
+    const bool compactRange = allWithinByte && hasCompactCenter;
     std::int64_t halfRange = compactRange ? kSmallAxisHalfRange : kLargeAxisHalfRange;
     if (!compactRange) {
         for (const std::int32_t value : axes) {
@@ -74,9 +93,11 @@ void AxisActivityTracker::Reset() {
     lastReported_.fill(0);
     engaged_.fill(false);
     axisCount_ = 0;
-    activationDeadzone_ = 0;
-    releaseDeadzone_ = 0;
-    movementStep_ = 0;
+    if (configuredHalfRange_ == 0) {
+        activationDeadzone_ = 0;
+        releaseDeadzone_ = 0;
+        movementStep_ = 0;
+    }
     ready_ = false;
 }
 

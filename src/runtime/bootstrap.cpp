@@ -10,25 +10,31 @@
 #include "compat/addons/native_notifications.h"
 #include "diagnostics/crash_dumps.h"
 #include "display/dpi_awareness.h"
+#include "game/titles/ff13/rendering/gpu_sync_opt.h"
 #include "game/titles/ff13/rendering/nautilus_crash_fix.h"
+#include "game/titles/ff13/rendering/simd_math_opt.h"
+#include "game/titles/ff13/timing/fast_mutex.h"
 #include "game/titles/ff13/ui/addon_notification.h"
 #include "game/core/game_profile.h"
 #include "game/titles/ff13_2/ui/addon_notification.h"
 #include "game/shared/language_override.h"
-#include "game/titles/lightning_returns/snapshot/mode_controller.h"
+#include "game/titles/lightning_returns/rendering/simd_math_opt.h"
+#include "game/titles/lightning_returns/timing/fast_mutex.h"
 #include "game/titles/lightning_returns/ui/addon_notification.h"
 #include "game/steam/steam_cloud_safety.h"
+#include "game/titles/ff13_2/rendering/gpu_sync_opt.h"
 #include "game/titles/ff13_2/rendering/shadows/direct_atlas.h"
 #include "game/titles/ff13_2/rendering/shadows/fixed_depth.h"
 #include "game/titles/ff13_2/rendering/shadows/optimization.h"
+#include "game/titles/ff13_2/timing/fast_mutex.h"
 #include "input/direct_input/direct_input.h"
 #include "input/win32_input.h"
 #include "launcher/command_line.h"
-#include "patch/integrity_monitor.h"
+#include "patch/detour32.h"
 #include "runtime/restart.h"
 #include "runtime/early_d3d_dispatch.h"
+#include "common/module_path.h"
 #include "settings/graphics_settings.h"
-#include "settings/config_path.h"
 #include "settings/default_config.h"
 #include "settings/input_settings.h"
 #include "settings/performance_settings.h"
@@ -45,12 +51,11 @@ namespace {
 
 INIT_ONCE g_initializeOnce = INIT_ONCE_STATIC_INIT;
 std::atomic_bool g_helper{false};
-std::atomic_bool g_configReady{true};
 std::atomic<game::Title> g_attachedTitle{game::Title::Unknown};
 std::atomic<HMODULE> g_attachedModule{};
 
 game::Title AttachedTitle() {
-    wchar_t executable[32768]{};
+    wchar_t executable[1024]{};
     const DWORD length = GetModuleFileNameW(nullptr, executable,
                                             static_cast<DWORD>(std::size(executable)));
     if (!length || length >= std::size(executable)) return game::Title::Unknown;
@@ -104,9 +109,7 @@ BOOL CALLBACK Initialize(PINIT_ONCE, PVOID parameter, PVOID*) {
     const game::GameProfile& profile = game::CurrentProfile();
     const bool configReady = profile.title == game::Title::Unknown ||
         settings::EnsureDefaultConfig(profile.title);
-    g_configReady.store(configReady, std::memory_order_release);
     SetLogLevelFromIni(settings::storage::ConfigFile().c_str());
-    StartLogWriter();
     LogInfo("Loaded version %s", kVersion);
     if (!configReady) {
         LogWarning("Could not create or open NovaFix.ini");
@@ -133,15 +136,9 @@ BOOL CALLBACK Initialize(PINIT_ONCE, PVOID parameter, PVOID*) {
         LogWarning("Modified executable detected: each fix will validate its own patch site");
     }
     Log("Configuration storage: %ls", settings::storage::ConfigFile().c_str());
-    if (profile.title == game::Title::FinalFantasyXIII ||
-        profile.title == game::Title::FinalFantasyXIII2 ||
-        profile.title == game::Title::LightningReturns) {
-        game::language_override::Report();
-    }
     g_attachedTitle.store(profile.title, std::memory_order_release);
-    settings::SetLauncherIntegrationEnabled(
-        profile.title == game::Title::FinalFantasyXIII);
     if (profile.title == game::Title::Unknown) return TRUE;
+    game::language_override::Report();
 
     if (!compat::IsWine()) {
         diagnostics::crash_dumps::Install(
@@ -156,16 +153,15 @@ BOOL CALLBACK Initialize(PINIT_ONCE, PVOID parameter, PVOID*) {
     }
 
     const bool nativeNotificationsSupported =
-        profile.support == game::BuildSupport::ExactBuild &&
-        (profile.title == game::Title::FinalFantasyXIII ||
-         profile.title == game::Title::FinalFantasyXIII2 ||
-         profile.title == game::Title::LightningReturns);
+        profile.support == game::BuildSupport::ExactBuild;
     compat::native_notifications::Configure(
         nativeNotificationsSupported, nativeNotificationsSupported);
     if (profile.title == game::Title::FinalFantasyXIII) {
         game::ff13_addon_notification::Initialize();
     } else if (profile.title == game::Title::FinalFantasyXIII2) {
         game::xiii2_addon_notification::Initialize();
+    } else if (profile.title == game::Title::LightningReturns) {
+        game::lr_addon_notification::Install();
     }
     compat::plugin_controls::ConfigureHost(
         PluginGame(profile.title), profile.titleName, kVersion,
@@ -181,27 +177,42 @@ BOOL CALLBACK Initialize(PINIT_ONCE, PVOID parameter, PVOID*) {
     compat::addon_loader::Initialize();
 
     // Queue startup notices before D3D hooks.
-    if (profile.title == game::Title::LightningReturns ||
-        profile.title == game::Title::FinalFantasyXIII ||
-        profile.title == game::Title::FinalFantasyXIII2) {
-        PrepareLoadedModulesNotification(profile.title);
-    }
+    PrepareLoadedModulesNotification(profile.title);
 
     display::InitializeDpiAwareness();
     input::InstallWin32Hooks();
     input::InstallDirectInputHooks();
     if (profile.title == game::Title::FinalFantasyXIII) {
         game::ff13_nautilus_crash_fix::Install();
+        if (compat::compatibility::AllowsNovaFixChanges()) {
+            patch::DetourBatchScope batch;
+            game::ff13_fast_mutex::Initialize();
+            game::ff13_simd_math_opt::Initialize();
+            game::ff13_gpu_sync_opt::Initialize();
+            batch.Commit();
+        }
     } else if (profile.title == game::Title::FinalFantasyXIII2) {
         game::steam_cloud::InstallEarly();
         // Install before the startup atlas allocation.
         if (compat::compatibility::AllowsNovaFixChanges()) {
-            game::xiii2_shadow_fixed_depth::Pump();
-            game::xiii2_shadow_direct_atlas::Pump();
+            {
+                patch::DetourBatchScope batch;
+                game::xiii2_fast_mutex::Initialize();
+                game::xiii2_gpu_sync_opt::Initialize();
+                game::xiii2_shadow_fixed_depth::Initialize();
+                game::xiii2_shadow_direct_atlas::Initialize();
+                batch.Commit();
+            }
             game::xiii2_shadow_optimization::Pump();
         }
+    } else if (profile.title == game::Title::LightningReturns) {
+        if (compat::compatibility::AllowsNovaFixChanges()) {
+            patch::DetourBatchScope batch;
+            game::lr_fast_mutex::Initialize();
+            game::lr_simd_math_opt::Initialize();
+            batch.Commit();
+        }
     }
-    patch::integrity_monitor::Start();
     return TRUE;
 }
 
@@ -209,7 +220,6 @@ BOOL CALLBACK Initialize(PINIT_ONCE, PVOID parameter, PVOID*) {
 
 void Attach(HMODULE module) {
     g_attachedModule.store(module, std::memory_order_release);
-    settings::storage::Configure(module);
     SetLogModuleHandle(module);
     const game::Title title = AttachedTitle();
     restart::SetModuleHandle(module);

@@ -1,13 +1,12 @@
 #include "settings/game_settings.h"
 
-#include "settings/config_path.h"
+#include "common/module_path.h"
 #include "settings/ini_value.h"
 #include "settings/named_values.h"
 
 #include <windows.h>
 
 #include <algorithm>
-#include <atomic>
 #include <vector>
 
 namespace novafix::settings {
@@ -56,6 +55,14 @@ void EnsureLoaded() {
     InitOnceExecuteOnce(&g_loadOnce, &Load, nullptr, nullptr);
 }
 
+bool WriteSingleField(const wchar_t* key, std::wstring formatted) {
+    EnsureLoaded();
+    const ini::Entry entry{key, std::move(formatted)};
+    return !g_configPath.empty() &&
+           ini::WriteValues(g_configPath, L"Game",
+                            std::span<const ini::Entry>(&entry, 1u));
+}
+
 } // namespace
 
 GameSettings ActiveGame() {
@@ -95,13 +102,8 @@ bool SaveGame(const GameSettings& requested) {
 }
 
 bool SaveLanguageOverride(bool enabled) {
-    EnsureLoaded();
-    const ini::Entry entry{
-        L"OverrideLanguageSettings", ini::FormatBoolean(enabled)};
-    if (g_configPath.empty() ||
-        !ini::WriteValues(
-            g_configPath, L"Game",
-            std::span<const ini::Entry>(&entry, 1u))) {
+    if (!WriteSingleField(L"OverrideLanguageSettings",
+                          ini::FormatBoolean(enabled))) {
         return false;
     }
     AcquireSRWLockExclusive(&g_lock);
@@ -111,18 +113,13 @@ bool SaveLanguageOverride(bool enabled) {
 }
 
 bool SaveInterfaceLanguage(InterfaceLanguage requested) {
-    EnsureLoaded();
     GameSettings value = StoredGame();
     value.interfaceLanguage = requested;
     Normalize(value);
-    const ini::Entry entry{
-        L"InterfaceLanguage",
-        ini::FormatChoice(static_cast<unsigned>(value.interfaceLanguage),
-                          names::kInterfaceLanguage)};
-    if (g_configPath.empty() ||
-        !ini::WriteValues(
-            g_configPath, L"Game",
-            std::span<const ini::Entry>(&entry, 1u))) {
+    if (!WriteSingleField(
+            L"InterfaceLanguage",
+            ini::FormatChoice(static_cast<unsigned>(value.interfaceLanguage),
+                              names::kInterfaceLanguage))) {
         return false;
     }
     AcquireSRWLockExclusive(&g_lock);
@@ -132,18 +129,13 @@ bool SaveInterfaceLanguage(InterfaceLanguage requested) {
 }
 
 bool SaveVoiceLanguage(VoiceLanguage requested) {
-    EnsureLoaded();
     GameSettings value = StoredGame();
     value.voiceLanguage = requested;
     Normalize(value);
-    const ini::Entry entry{
-        L"VoiceLanguage",
-        ini::FormatChoice(static_cast<unsigned>(value.voiceLanguage),
-                          names::kVoiceLanguage)};
-    if (g_configPath.empty() ||
-        !ini::WriteValues(
-            g_configPath, L"Game",
-            std::span<const ini::Entry>(&entry, 1u))) {
+    if (!WriteSingleField(
+            L"VoiceLanguage",
+            ini::FormatChoice(static_cast<unsigned>(value.voiceLanguage),
+                              names::kVoiceLanguage))) {
         return false;
     }
     AcquireSRWLockExclusive(&g_lock);

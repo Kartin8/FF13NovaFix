@@ -1,50 +1,13 @@
 #include "game/core/image_view.h"
 
+#include "patch/memory_access.h"
+
 #include <algorithm>
 #include <cstring>
 #include <limits>
 
 namespace novafix::game {
 namespace {
-
-bool IsReadableRange(const void* address, std::size_t size) {
-    if (!address || size == 0) return false;
-    std::uintptr_t current = reinterpret_cast<std::uintptr_t>(address);
-    if (current > (std::numeric_limits<std::uintptr_t>::max)() - size) {
-        return false;
-    }
-    const std::uintptr_t end = current + size;
-    while (current < end) {
-        MEMORY_BASIC_INFORMATION information{};
-        if (VirtualQuery(reinterpret_cast<const void*>(current), &information,
-                         sizeof(information)) != sizeof(information) ||
-            information.State != MEM_COMMIT ||
-            (information.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0) {
-            return false;
-        }
-        switch (information.Protect & 0xFFu) {
-        case PAGE_READONLY:
-        case PAGE_READWRITE:
-        case PAGE_WRITECOPY:
-        case PAGE_EXECUTE_READ:
-        case PAGE_EXECUTE_READWRITE:
-        case PAGE_EXECUTE_WRITECOPY:
-            break;
-        default:
-            return false;
-        }
-        const auto regionBegin =
-            reinterpret_cast<std::uintptr_t>(information.BaseAddress);
-        if (regionBegin > (std::numeric_limits<std::uintptr_t>::max)() -
-                              information.RegionSize) {
-            return false;
-        }
-        const std::uintptr_t regionEnd = regionBegin + information.RegionSize;
-        if (current < regionBegin || current >= regionEnd) return false;
-        current = (std::min)(end, regionEnd);
-    }
-    return true;
-}
 
 std::string_view SectionName(const IMAGE_SECTION_HEADER& section) {
     const auto* name = reinterpret_cast<const char*>(section.Name);
@@ -63,7 +26,7 @@ ImageView::ImageView(const std::byte* base, const IMAGE_FILE_HEADER* fileHeader,
 
 std::optional<ImageView> ImageView::FromModule(HMODULE module) {
     const auto* base = reinterpret_cast<const std::byte*>(module);
-    if (!IsReadableRange(base, sizeof(IMAGE_DOS_HEADER))) {
+    if (!patch::memory::IsReadable(base, sizeof(IMAGE_DOS_HEADER))) {
         return std::nullopt;
     }
 
@@ -80,28 +43,22 @@ std::optional<ImageView> ImageView::FromModule(HMODULE module) {
         return std::nullopt;
     }
     const std::byte* nt = reinterpret_cast<const std::byte*>(baseAddress + ntOffset);
-    if (!IsReadableRange(nt, kNtMinimumSize)) return std::nullopt;
+    if (!patch::memory::IsReadable(nt, kNtMinimumSize)) return std::nullopt;
     if (*reinterpret_cast<const DWORD*>(nt) != IMAGE_NT_SIGNATURE) return std::nullopt;
     const auto* fileHeader = reinterpret_cast<const IMAGE_FILE_HEADER*>(nt + sizeof(DWORD));
     const std::byte* optional = reinterpret_cast<const std::byte*>(fileHeader + 1);
-    if (fileHeader->NumberOfSections == 0 || fileHeader->SizeOfOptionalHeader < sizeof(WORD)) {
+    if (fileHeader->NumberOfSections == 0 ||
+        fileHeader->SizeOfOptionalHeader < sizeof(IMAGE_OPTIONAL_HEADER32)) {
         return std::nullopt;
     }
-    if (!IsReadableRange(optional, fileHeader->SizeOfOptionalHeader)) {
+    if (!patch::memory::IsReadable(optional, fileHeader->SizeOfOptionalHeader)) {
         return std::nullopt;
     }
 
     const WORD magic = *reinterpret_cast<const WORD*>(optional);
-    std::uint32_t imageSize{};
-    if (magic == IMAGE_NT_OPTIONAL_HDR32_MAGIC &&
-        fileHeader->SizeOfOptionalHeader >= sizeof(IMAGE_OPTIONAL_HEADER32)) {
-        imageSize = reinterpret_cast<const IMAGE_OPTIONAL_HEADER32*>(optional)->SizeOfImage;
-    } else if (magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC &&
-               fileHeader->SizeOfOptionalHeader >= sizeof(IMAGE_OPTIONAL_HEADER64)) {
-        imageSize = reinterpret_cast<const IMAGE_OPTIONAL_HEADER64*>(optional)->SizeOfImage;
-    } else {
-        return std::nullopt;
-    }
+    if (magic != IMAGE_NT_OPTIONAL_HDR32_MAGIC) return std::nullopt;
+    const std::uint32_t imageSize =
+        reinterpret_cast<const IMAGE_OPTIONAL_HEADER32*>(optional)->SizeOfImage;
     if (!imageSize) return std::nullopt;
 
     if (baseAddress > (std::numeric_limits<std::uintptr_t>::max)() - imageSize) {
@@ -113,12 +70,12 @@ std::optional<ImageView> ImageView::FromModule(HMODULE module) {
         return std::nullopt;
     }
     const auto sectionsAddress = optionalAddress + fileHeader->SizeOfOptionalHeader;
-    constexpr std::size_t kSectionSize = sizeof(IMAGE_SECTION_HEADER);
     const std::size_t sectionTableSize =
-        static_cast<std::size_t>(fileHeader->NumberOfSections) * kSectionSize;
+        static_cast<std::size_t>(fileHeader->NumberOfSections) *
+        sizeof(IMAGE_SECTION_HEADER);
     const auto imageEnd = baseAddress + imageSize;
     if (sectionsAddress > imageEnd || sectionTableSize > imageEnd - sectionsAddress ||
-        !IsReadableRange(
+        !patch::memory::IsReadable(
             reinterpret_cast<const void*>(sectionsAddress), sectionTableSize)) {
         return std::nullopt;
     }
@@ -137,7 +94,7 @@ std::optional<std::span<const std::byte>> ImageView::At(
         return std::nullopt;
     }
     const auto* address = base_ + rva;
-    if (!IsReadableRange(address, size)) return std::nullopt;
+    if (!patch::memory::IsReadable(address, size)) return std::nullopt;
     return std::span<const std::byte>(address, size);
 }
 
@@ -152,12 +109,6 @@ std::optional<std::uint32_t> ImageView::Address32(
 }
 
 std::optional<SectionView> ImageView::Section(std::string_view name) const {
-    const std::size_t sectionTableSize =
-        static_cast<std::size_t>(fileHeader_->NumberOfSections) *
-        sizeof(IMAGE_SECTION_HEADER);
-    if (!IsReadableRange(sections_, sectionTableSize)) {
-        return std::nullopt;
-    }
     for (unsigned index = 0; index < fileHeader_->NumberOfSections; ++index) {
         const IMAGE_SECTION_HEADER& section = sections_[index];
         if (SectionName(section) != name) continue;
@@ -184,12 +135,7 @@ bool ImageView::Contains(const void* address, std::size_t size) const {
     const auto end = begin + imageSize_;
     const auto value = reinterpret_cast<std::uintptr_t>(address);
     return value >= begin && value <= end && size <= end - value &&
-           IsReadableRange(address, size);
-}
-
-std::optional<std::uint32_t> ImageView::Rva(const void* address) const {
-    if (!Contains(address, 1)) return std::nullopt;
-    return static_cast<std::uint32_t>(reinterpret_cast<const std::byte*>(address) - base_);
+           patch::memory::IsReadable(address, size);
 }
 
 } // namespace novafix::game

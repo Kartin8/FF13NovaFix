@@ -4,8 +4,7 @@
 
 #include <windows.h>
 
-#include <algorithm>
-#include <cctype>
+#include <cstring>
 #include <string>
 
 namespace novafix::compat {
@@ -13,13 +12,6 @@ namespace {
 
 using WineGetVersion = const char* (__cdecl*)();
 using WineGetHostVersion = void (__cdecl*)(const char**, const char**);
-
-bool EqualsIgnoreCase(std::string left, const char* right) {
-    std::transform(left.begin(), left.end(), left.begin(), [](unsigned char character) {
-        return static_cast<char>(std::tolower(character));
-    });
-    return left == right;
-}
 
 Environment DetectEnvironment() {
     Environment result{};
@@ -43,8 +35,8 @@ Environment DetectEnvironment() {
         if (release) result.hostRelease = release;
     }
 
-    if (EqualsIgnoreCase(result.hostName, "linux")) result.host = Host::WineLinux;
-    if (EqualsIgnoreCase(result.hostName, "darwin")) result.host = Host::WineMacOS;
+    if (_stricmp(result.hostName.c_str(), "linux") == 0) result.host = Host::WineLinux;
+    if (_stricmp(result.hostName.c_str(), "darwin") == 0) result.host = Host::WineMacOS;
     return result;
 }
 

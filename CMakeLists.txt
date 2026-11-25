@@ -29,33 +29,24 @@ configure_file(src/proxy_exports.def.in
 set(NOVAFIX_SOURCES
     src/d3d9/shaders/alpha_shadow_variants.cpp
     src/diagnostics/hook_profiler.cpp
-    src/diagnostics/gpu_profiler.cpp
     src/diagnostics/log.cpp
     src/common/module_path.cpp
     src/compat/addons/addon_loader.cpp
-    src/compat/addons/addon_profile_storage.cpp
     src/compat/addons/addon_storage.cpp
     src/compat/addons/native_notifications.cpp
     src/compat/addons/native_notification_text.cpp
-    src/compat/addons/plugin_abi_contract.cpp
     src/compat/addons/plugin_controls.cpp
     src/compat/addons/plugin_descriptor.cpp
     src/compat/addons/plugin_descriptor_controls.cpp
-    src/compat/addons/plugin_descriptor_reader.cpp
-    src/compat/addons/plugin_services.cpp
     src/compat/compatibility.cpp
-    src/compat/modules/foreign_fix.cpp
     src/compat/modules/loaded_modules.cpp
     src/compat/platform.cpp
     src/d3d9/backend.cpp
     src/d3d9/reshade_chain.cpp
-    src/d3d9/device/device_hook_policy.cpp
-    src/d3d9/device/device_hook_installer.cpp
     src/d3d9/device/device_hooks.cpp
     src/d3d9/device/device_registry.cpp
     src/d3d9/device/device_shader_hooks.cpp
     src/d3d9/device/device_state_hooks.cpp
-    src/d3d9/device/device_ui_hooks.cpp
     src/d3d9/device/factory_hooks.cpp
     src/d3d9/device/mip_lod_bias_controller.cpp
     src/d3d9/shaders/minimap_shader_variant.cpp
@@ -68,52 +59,31 @@ set(NOVAFIX_SOURCES
     src/diagnostics/crash_dumps.cpp
     src/display/display_profile.cpp
     src/display/aspect_ratio.cpp
-    src/display/aspect_runtime.cpp
     src/display/dpi_awareness.cpp
     src/display/monitor_layout.cpp
-    src/display/presentation_policy.cpp
     src/display/scissor_transform.cpp
-    src/display/texture_policy.cpp
-    src/display/ui_render_policy.cpp
-    src/display/window_geometry.cpp
-    src/game/core/catalog.cpp
-    src/game/core/executable_fingerprint.cpp
     src/game/core/features.cpp
     src/game/core/game_profile.cpp
     src/game/core/image_view.cpp
-    src/game/core/release_channel.cpp
     src/game/shared/controllers/controller_hotplug.cpp
     src/game/shared/controllers/controller_hotplug_backend.cpp
     src/game/shared/controllers/controller_vibration.cpp
     src/game/shared/timing/cutscene_terminal_frame_runtime.cpp
-    src/game/shared/timing/frame_pacing.cpp
     src/game/shared/graceful_shutdown.cpp
     src/game/shared/language_override.cpp
     src/game/shared/timing/facial_animation_timing.cpp
-    src/game/shared/timing/facial_animation_policy.cpp
-    src/game/shared/ui/scissor_fix.cpp
     src/game/shared/ui/startup_module_notification.cpp
     src/game/steam/steam_achievement_queue.cpp
     src/game/steam/steam_keyboard.cpp
-    src/game/steam/steam_pending_journals.cpp
     src/game/steam/steam_cloud_safety.cpp
-    src/game/steam/steam_remote_storage_catalog.cpp
     src/game/steam/steam_remote_storage_proxy.cpp
-    src/game/steam/steam_remote_storage_worker.cpp
-    src/game/steam/steam_save_checkpoints.cpp
     src/game/steam/steam_save_files.cpp
-    src/game/steam/steam_save_identity.cpp
-    src/game/steam/steam_save_mirror.cpp
-    src/game/steam/steam_save_sync_state.cpp
-    src/game/steam/steam_shutdown_guard.cpp
     src/game/titles/ff13/title_adapter.cpp
     src/game/titles/ff13/camera/aspect_ratio.cpp
     src/game/titles/ff13/rendering/composition_aspect.cpp
     src/game/titles/ff13/rendering/movie_aspect.cpp
     src/game/titles/ff13/ui/backdrop/backdrop_capture.cpp
-    src/game/titles/ff13/ui/battle_header_layout.cpp
     src/game/titles/ff13/ui/battle_hud_layout.cpp
-    src/game/titles/ff13/ui/gestalt_layout.cpp
     src/game/titles/ff13/ui/gui_aspect.cpp
     src/game/titles/ff13/ui/map_alert_vfx.cpp
     src/game/titles/ff13/ui/menu/menu_aspect.cpp
@@ -121,11 +91,17 @@ set(NOVAFIX_SOURCES
     src/game/titles/ff13/ui/menu/menu_layout.cpp
     src/game/titles/ff13/ui/menu/menu_list_clip.cpp
     src/game/titles/ff13/animation/motion_blend_correction.cpp
+    src/game/titles/ff13/audio/filter_hang_fix.cpp
     src/game/titles/ff13/timing/cutscene_terminal_frame.cpp
+    src/game/titles/ff13/timing/fast_mutex.cpp
     src/game/titles/ff13/timing/frame_pacing_runtime.cpp
+    src/game/titles/ff13/timing/step_counter_correction.cpp
+    src/game/titles/ff13/rendering/gpu_sync_opt.cpp
     src/game/titles/ff13/rendering/nautilus_crash_fix.cpp
+    src/game/titles/ff13/rendering/simd_math_opt.cpp
     src/game/titles/ff13/ui/prompts/prompt_layout_registry.cpp
     src/game/titles/ff13/ui/prompts/prompt_mode_manager.cpp
+    src/game/titles/ff13/ui/scissor_fix.cpp
     src/game/titles/ff13/titan_route_correction.cpp
     src/game/titles/ff13/ui/addon_notification.cpp
     src/game/titles/ff13_2/title_adapter.cpp
@@ -137,26 +113,20 @@ set(NOVAFIX_SOURCES
     src/game/titles/ff13_2/ui/battle_hud_layout.cpp
     src/game/titles/ff13_2/ui/title_vfx_aspect.cpp
     src/game/titles/ff13_2/rendering/movie_aspect.cpp
-    src/game/titles/ff13_2/rendering/internal_resolution.cpp
     src/game/titles/ff13_2/ui/map_alert_vfx.cpp
     src/game/titles/ff13_2/camera/scene_a_bahamut.cpp
+    src/game/titles/ff13_2/rendering/gpu_sync_opt.cpp
     src/game/titles/ff13_2/rendering/hud_sampling.cpp
-    src/game/titles/ff13_2/rendering/shadows/alias_transaction.cpp
-    src/game/titles/ff13_2/rendering/shadows/atlas_policy.cpp
+    src/game/titles/ff13_2/rendering/simd_math_opt.cpp
+    src/game/titles/ff13_2/rendering/stream_binding_opt.cpp
     src/game/titles/ff13_2/rendering/shadows/direct_atlas.cpp
     src/game/titles/ff13_2/rendering/shadows/fixed_depth.cpp
-    src/game/titles/ff13_2/rendering/shadows/foreign_resource_access.cpp
-    src/game/titles/ff13_2/rendering/shadows/frame_runtime.cpp
-    src/game/titles/ff13_2/rendering/shadows/native_hooks.cpp
     src/game/titles/ff13_2/rendering/shadows/optimization.cpp
-    src/game/titles/ff13_2/rendering/shadows/resource_snapshot.cpp
     src/game/titles/ff13_2/resources/budget.cpp
     src/game/titles/ff13_2/resources/unwrap.cpp
-    src/game/titles/ff13_2/resources/unwrap_policy.cpp
-    src/game/titles/ff13_2/timing/delta_guard.cpp
-    src/game/titles/ff13_2/timing/frame_timing_policy.cpp
     src/game/titles/ff13_2/timing/frame_pacing_runtime.cpp
     src/game/titles/ff13_2/timing/cutscene_terminal_frame.cpp
+    src/game/titles/ff13_2/timing/fast_mutex.cpp
     src/game/titles/ff13_2/ui/prompt_layout_registry.cpp
     src/game/titles/ff13_2/ui/prompt_mode_manager.cpp
     src/game/titles/ff13_2/ui/qte/qte_prompt_lifecycle.cpp
@@ -166,6 +136,8 @@ set(NOVAFIX_SOURCES
     src/game/titles/ff13_2/ui/crystarium_list.cpp
     src/game/titles/ff13_2/ui/menu_chrome.cpp
     src/game/titles/lightning_returns/title_adapter.cpp
+    src/game/titles/lightning_returns/rendering/simd_math_opt.cpp
+    src/game/titles/lightning_returns/timing/fast_mutex.cpp
     src/game/titles/lightning_returns/naming/chocobo_name.cpp
     src/game/titles/lightning_returns/naming/map_marker_name.cpp
     src/game/titles/lightning_returns/naming/schemata_name.cpp
@@ -186,7 +158,6 @@ set(NOVAFIX_SOURCES
     src/game/titles/lightning_returns/ui/text_editor/message_window_adapter.cpp
     src/settings/graphics_settings.cpp
     src/settings/game_settings.cpp
-    src/settings/config_path.cpp
     src/settings/default_config.cpp
     src/settings/input_settings.cpp
     src/settings/ini_value.cpp
@@ -195,17 +166,12 @@ set(NOVAFIX_SOURCES
     src/input/axis_activity.cpp
     src/input/direct_input/direct_input.cpp
     src/input/direct_input/direct_input_diagnostics.cpp
-    src/input/direct_input/direct_input_neutral.cpp
     src/input/direct_input/direct_input_state.cpp
-    src/input/hotplug_gate.cpp
     src/overlay/input/overlay_hotkey.cpp
     src/overlay/input/overlay_gamepad.cpp
-    src/input/prompt_policy.cpp
-    src/input/vibration_envelope.cpp
     src/input/xinput_backend.cpp
     src/input/win32_input.cpp
     src/launcher/command_line.cpp
-    src/launcher/command_line_rewriter.cpp
     src/notifications/sounds.cpp
     src/overlay/overlay.cpp
     src/overlay/overlay_style.cpp
@@ -213,7 +179,6 @@ set(NOVAFIX_SOURCES
     src/overlay/ui_state.cpp
     src/patch/detour32.cpp
     src/patch/iat_hook.cpp
-    src/patch/integrity_monitor.cpp
     src/patch/memory_access.cpp
     src/patch/pointer_hook.cpp
     src/patch/relative_branch.cpp
@@ -222,18 +187,14 @@ set(NOVAFIX_SOURCES
     src/patch/transaction.cpp
     src/performance/frame_limiter.cpp
     src/performance/frame_metrics.cpp
-    src/performance/frame_schedule.cpp
-    src/performance/frame_statistics.cpp
     src/performance/scheduling_stability.cpp
     src/runtime/restart.cpp
     src/runtime/early_d3d_dispatch.cpp
     src/runtime/bootstrap.cpp
     src/overlay/panels/graphics_panel.cpp
-    src/overlay/panels/compatibility_panel.cpp
     src/overlay/panels/diagnostics_panel.cpp
     src/overlay/panels/input_panel.cpp
     src/overlay/panels/other_panel.cpp
-    src/overlay/panels/patch_status_panel.cpp
     src/overlay/panels/performance_panel.cpp
     src/overlay/panels/plugin_panel.cpp
     src/overlay/panels/settings_widgets.cpp
@@ -306,7 +267,7 @@ else()
 endif()
 
 target_link_libraries(d3d9 PRIVATE
-    bcrypt dwmapi dxguid ole32 shell32 user32 version windowscodecs winmm minhook)
+    comctl32 dwmapi dxguid ole32 shell32 user32 version windowscodecs winmm minhook)
 if(MSVC)
     target_link_options(d3d9 PRIVATE
         $<$<CONFIG:Release>:/OPT:REF>

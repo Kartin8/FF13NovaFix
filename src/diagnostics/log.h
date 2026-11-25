@@ -1,5 +1,7 @@
 #pragma once
 
+#include <atomic>
+
 namespace novafix {
 
 enum class LogLevel : unsigned char {
@@ -10,14 +12,17 @@ enum class LogLevel : unsigned char {
     Debug = 4,
 };
 
+extern std::atomic_bool g_debugLogActive;
+
+inline bool IsDebugLogEnabled() noexcept {
+    return g_debugLogActive.load(std::memory_order_relaxed);
+}
+
 void SetLogModuleHandle(void* module);
 void SetLogLevelFromIni(const wchar_t* configPath);
-void StartLogWriter();
 LogLevel StoredLogLevel();
 bool SaveLogLevelToIni(const wchar_t* configPath, LogLevel level);
 bool IsLogEnabled(LogLevel level);
-unsigned FailureMessageCountForCurrentThread();
-unsigned ErrorMessageCountForCurrentThread();
 void LogMessage(LogLevel level, const char* format, ...);
 
 } // namespace novafix

@@ -4,7 +4,6 @@
 #include "diagnostics/log.h"
 #include "game/shared/timing/frame_pacing.h"
 #include "game/core/game_profile.h"
-#include "game/shared/timing/facial_animation_policy.h"
 #include "game/core/image_view.h"
 #include "patch/detour32.h"
 #include "performance/frame_metrics.h"
@@ -12,6 +11,7 @@
 
 #include <windows.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cmath>
@@ -23,6 +23,61 @@
 
 namespace novafix::game::facial_animation_timing {
 namespace {
+
+constexpr std::int32_t kEngineTicksPerSecond = 300000;
+constexpr std::int32_t kReference30HzTicks = kEngineTicksPerSecond / 30;
+constexpr std::int32_t kXiii2Reference30HzTicks = 10010;
+constexpr std::int32_t kReference60HzTicks = kEngineTicksPerSecond / 60;
+constexpr float kHighFpsThresholdMs = 32.0f;
+constexpr std::int32_t kMinimumTicks = 750; // 400 FPS
+
+bool ShouldEnableCorrection(float frameMilliseconds, unsigned targetRate) {
+    if (std::isfinite(frameMilliseconds) && frameMilliseconds > 0.0f) {
+        return frameMilliseconds < kHighFpsThresholdMs;
+    }
+    return targetRate > 30u;
+}
+
+std::uint8_t ScaleLinearTransitionByte(std::uint8_t value,
+                                       std::int32_t gameTicks,
+                                       std::int32_t referenceTicks) {
+    if (value == 0 || gameTicks <= 0 || referenceTicks <= 0 ||
+        gameTicks >= referenceTicks) {
+        return value;
+    }
+    // FacialController derives this byte from 1 / transitionFrames.
+    const double scaled = static_cast<double>(value) *
+                          static_cast<double>(gameTicks) /
+                          static_cast<double>(referenceTicks);
+    return static_cast<std::uint8_t>(std::clamp(
+        static_cast<int>(std::lround(scaled)), 1, 255));
+}
+
+float TimeCorrectedAlpha(float referenceAlpha, std::int32_t gameTicks,
+                         std::int32_t referenceTicks) {
+    if (!std::isfinite(referenceAlpha) || referenceAlpha <= 0.0f) return 0.0f;
+    if (referenceAlpha >= 1.0f) return 1.0f;
+    if (gameTicks <= 0 || referenceTicks <= 0 ||
+        gameTicks >= referenceTicks) {
+        return referenceAlpha;
+    }
+    const double referenceFrames = static_cast<double>(gameTicks) /
+                                   static_cast<double>(referenceTicks);
+    return static_cast<float>(
+        1.0 - std::pow(1.0 - referenceAlpha, referenceFrames));
+}
+
+std::int32_t ResolveFacialTicks(std::int32_t gameTicks,
+                                std::uint32_t wallTicks,
+                                bool useWallDelta,
+                                std::int32_t referenceTicks) {
+    if (!useWallDelta || referenceTicks <= kMinimumTicks ||
+        wallTicks < static_cast<std::uint32_t>(kMinimumTicks) ||
+        wallTicks >= static_cast<std::uint32_t>(referenceTicks)) {
+        return gameTicks;
+    }
+    return static_cast<std::int32_t>(wallTicks);
+}
 
 constexpr std::uint32_t kFf13FacialUpdateRva = 0x7A4F60u;
 constexpr std::array<std::byte, 9> kFf13FacialUpdatePrefix{
@@ -59,12 +114,10 @@ INIT_ONCE g_initializeOnce = INIT_ONCE_STATIC_INIT;
 patch::Detour32 g_detour;
 FacialUpdateFn g_originalUpdate = nullptr;
 std::atomic_bool g_available{false};
-std::atomic_int32_t g_expectedTicks{0};
-std::int32_t g_referenceTicks =
-    facial_animation_policy::kFacialReference60HzTicks;
+std::atomic_bool g_enabled{false};
+std::int32_t g_referenceTicks = kReference60HzTicks;
 bool g_useXiii2WallDelta{};
-std::size_t g_transitionRateOffset = 14u;
-
+std::size_t g_transitionRateOffset = 0x0Eu;
 
 enum class FacialLayout {
     Ff13,
@@ -72,6 +125,7 @@ enum class FacialLayout {
     LightningReturns,
 };
 
+// Crystal Tools FacialController smoothing fields (verified against XIII/XIII-2/LR).
 struct SmoothingLayout {
     std::size_t smoothedA{};
     std::size_t outputA{};
@@ -81,13 +135,17 @@ struct SmoothingLayout {
     std::size_t targetB{};
 };
 
+constexpr std::size_t kXiiiTransitionRatesOffset = 0x0Eu;
+constexpr std::size_t kLrTransitionRatesOffset = 0x0Au;
+constexpr std::size_t kLrFlagsOffset = 0x140u;
+
 constexpr SmoothingLayout kXiiiSmoothing{
-    304u, 284u, 308u,
-    312u, 288u, 316u,
+    0x130u, 0x11Cu, 0x134u,
+    0x138u, 0x120u, 0x13Cu,
 };
 constexpr SmoothingLayout kLrSmoothing{
-    348u, 288u, 352u,
-    356u, 292u, 360u,
+    0x15Cu, 0x120u, 0x160u,
+    0x164u, 0x124u, 0x168u,
 };
 
 FacialLayout g_layout = FacialLayout::Ff13;
@@ -105,18 +163,17 @@ struct FacialContract {
 std::optional<FacialContract> ContractFor(Title title) {
     switch (title) {
     case Title::FinalFantasyXIII:
-        return FacialContract{kFf13FacialUpdateRva,
-                              facial_animation_policy::kReference30HzTicks,
-                              false, FacialLayout::Ff13, 14u, "XIII"};
+        return FacialContract{kFf13FacialUpdateRva, kReference30HzTicks,
+                              false, FacialLayout::Ff13,
+                              kXiiiTransitionRatesOffset, "XIII"};
     case Title::FinalFantasyXIII2:
-        return FacialContract{kXiii2FacialUpdateRva,
-                              facial_animation_policy::kXiii2Reference30HzTicks,
-                              true, FacialLayout::Xiii2, 14u, "XIII-2"};
+        return FacialContract{kXiii2FacialUpdateRva, kXiii2Reference30HzTicks,
+                              true, FacialLayout::Xiii2,
+                              kXiiiTransitionRatesOffset, "XIII-2"};
     case Title::LightningReturns:
-        return FacialContract{kLrFacialUpdateRva,
-                              facial_animation_policy::kFacialReference60HzTicks,
+        return FacialContract{kLrFacialUpdateRva, kReference60HzTicks,
                               false, FacialLayout::LightningReturns,
-                              10u, "LR"};
+                              kLrTransitionRatesOffset, "LR"};
     case Title::Unknown:
         return std::nullopt;
     }
@@ -242,7 +299,7 @@ ControllerHistory& HistoryFor(void* controller) {
     return history;
 }
 
-bool NormalizeTransitionRates(
+void NormalizeTransitionRates(
     void* controller, const std::array<std::uint8_t, 3>& before,
     std::int32_t gameTicks, std::int32_t referenceTicks) {
     ControllerHistory& history = HistoryFor(controller);
@@ -251,30 +308,25 @@ bool NormalizeTransitionRates(
     // If the function returned before refreshing its morph parameters, keep
     // the values that NovaFix already normalized instead of scaling twice
     if (history.valid && before == history.lastOutput && after == before) {
-        return false;
+        return;
     }
 
-    const std::array<std::uint8_t, 3> unscaled = after;
     for (std::uint8_t& value : after) {
-        value = facial_animation_policy::ScaleLinearTransitionByte(
-            value, gameTicks, referenceTicks);
+        value = ScaleLinearTransitionByte(value, gameTicks, referenceTicks);
     }
     std::memcpy(static_cast<std::byte*>(controller) + g_transitionRateOffset,
                 after.data(), after.size());
     history.lastOutput = after;
     history.valid = true;
-    return after != unscaled;
 }
 
-bool NormalizeSmoothing(void* controller, const SmoothingLayout& layout,
+void NormalizeSmoothing(void* controller, const SmoothingLayout& layout,
                         float beforeA, float beforeB,
                         std::int32_t gameTicks,
                         std::int32_t referenceTicks) {
     const float afterA = ReadFloat(controller, layout.smoothedA);
     const float afterB = ReadFloat(controller, layout.smoothedB);
-    const float alpha = facial_animation_policy::TimeCorrectedAlpha(
-        0.2f, gameTicks, referenceTicks);
-    bool changed = false;
+    const float alpha = TimeCorrectedAlpha(0.2f, gameTicks, referenceTicks);
 
     if (std::isfinite(beforeA) && std::isfinite(afterA) && afterA != beforeA) {
         const float target = ReadFloat(controller, layout.targetA);
@@ -282,7 +334,6 @@ bool NormalizeSmoothing(void* controller, const SmoothingLayout& layout,
             const float corrected = beforeA + (target - beforeA) * alpha;
             WriteFloat(controller, layout.smoothedA, corrected);
             WriteFloat(controller, layout.outputA, corrected);
-            changed = true;
         }
     }
     if (std::isfinite(beforeB) && std::isfinite(afterB) && afterB != beforeB) {
@@ -291,10 +342,8 @@ bool NormalizeSmoothing(void* controller, const SmoothingLayout& layout,
             const float corrected = beforeB + (target - beforeB) * alpha;
             WriteFloat(controller, layout.smoothedB, corrected);
             WriteFloat(controller, layout.outputB, corrected);
-            changed = true;
         }
     }
-    return changed;
 }
 
 void __fastcall FacialUpdateHook(void* controller, void*, const std::int32_t* timing) {
@@ -316,12 +365,12 @@ void __fastcall FacialUpdateHook(void* controller, void*, const std::int32_t* ti
         frame_pacing::IsHighRefreshPresentationActive();
     const std::uint32_t wallTicks = useWallDelta
         ? frame_pacing::AppliedPresentationDeltaTicks() : 0u;
-    const std::int32_t gameTicks =
-        facial_animation_policy::ResolveFacialTicks(
+    const std::int32_t gameTicks = ResolveFacialTicks(
         rawTicks, wallTicks, useWallDelta, g_referenceTicks);
-    const std::int32_t expectedTicks = g_expectedTicks.load(std::memory_order_relaxed);
-    const bool normalize = facial_animation_policy::ShouldNormalize(
-        gameTicks, expectedTicks, g_referenceTicks);
+    const bool normalize = g_enabled.load(std::memory_order_relaxed) &&
+                           gameTicks >= kMinimumTicks &&
+                           g_referenceTicks > kMinimumTicks &&
+                           gameTicks < g_referenceTicks;
     if (!normalize) {
         original(controller, timing);
         return;
@@ -337,7 +386,8 @@ void __fastcall FacialUpdateHook(void* controller, void*, const std::int32_t* ti
         // LR uses this bit to request an intentional one-frame snap to the
         // target morph. Turning that back into a blend breaks face changes
         std::uint32_t flags{};
-        std::memcpy(&flags, static_cast<const std::byte*>(controller) + 320u,
+        std::memcpy(&flags,
+                    static_cast<const std::byte*>(controller) + kLrFlagsOffset,
                     sizeof(flags));
         if ((flags & 0x10u) != 0u) return;
     }
@@ -393,29 +443,30 @@ BOOL CALLBACK Initialize(PINIT_ONCE, PVOID, PVOID*) {
 
 } // namespace
 
-void Initialize() {
+bool Initialize() {
     InitOnceExecuteOnce(&g_initializeOnce, &Initialize, nullptr, nullptr);
+    return g_available.load(std::memory_order_acquire);
 }
 
 void Pump() {
     if (!g_available.load(std::memory_order_acquire)) return;
 
     const settings::PerformanceSettings settings = settings::ActivePerformance();
-    std::int32_t expectedTicks = 0;
+    bool enabled = false;
     if (settings.highFpsCorrectness &&
         CurrentProfile().title == Title::LightningReturns) {
         // LR facial correction is independent of NovaFix's presentation and
-        // limiter settings. Drive it only from the measured render interval
-        expectedTicks = facial_animation_policy::ExpectedTicks(
+        // limiter settings. Drive it only from the measured render interval.
+        enabled = ShouldEnableCorrection(
             performance::CurrentFrameMilliseconds(), 0u);
     } else if (settings.highFpsCorrectness &&
                (settings.frameRateLimit == 0 || settings.frameRateLimit > 30)) {
-        expectedTicks = facial_animation_policy::ExpectedTicks(
+        enabled = ShouldEnableCorrection(
             performance::CurrentFrameMilliseconds(),
             performance::CurrentTargetRate());
     }
-    if (g_expectedTicks.load(std::memory_order_relaxed) != expectedTicks) {
-        g_expectedTicks.store(expectedTicks, std::memory_order_release);
+    if (g_enabled.load(std::memory_order_relaxed) != enabled) {
+        g_enabled.store(enabled, std::memory_order_release);
     }
 }
 

@@ -51,15 +51,20 @@ unsigned MonitorLayoutGeneration() {
 }
 
 MonitorDescriptor ResolveMonitor(HWND window, unsigned configuredIndex) {
-    const std::vector<MonitorDescriptor> monitors = EnumerateMonitors();
-    if (configuredIndex > 0 && configuredIndex <= monitors.size()) {
-        return monitors[configuredIndex - 1];
+    if (configuredIndex > 0u) {
+        const std::vector<MonitorDescriptor> monitors = EnumerateMonitors();
+        if (configuredIndex <= monitors.size()) {
+            return monitors[configuredIndex - 1u];
+        }
     }
     const HMONITOR nearest = window
         ? MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST)
         : MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
     MonitorDescriptor result = FromHandle(nearest);
-    if (!result.handle && !monitors.empty()) result = monitors.front();
+    if (!result.handle) {
+        const std::vector<MonitorDescriptor> monitors = EnumerateMonitors();
+        if (!monitors.empty()) result = monitors.front();
+    }
     return result;
 }
 

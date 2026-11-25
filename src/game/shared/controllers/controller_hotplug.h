@@ -2,7 +2,7 @@
 
 namespace novafix::game::controller_hotplug {
 
-void Initialize();
+bool Initialize();
 bool Available();
 void Pump();
 void NotifyDeviceTopologyChanged();

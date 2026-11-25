@@ -3,11 +3,11 @@
 #include "diagnostics/log.h"
 #include "display/dpi_awareness.h"
 #include "display/monitor_layout.h"
-#include "display/window_geometry.h"
 #include "settings/graphics_settings.h"
 
 #include <d3d9.h>
 
+#include <algorithm>
 #include <atomic>
 
 namespace novafix::display {
@@ -20,6 +20,25 @@ std::atomic<settings::DisplayMode> g_effectiveDisplayMode{
 std::atomic_bool g_initialWindowActivated{};
 std::atomic_bool g_bootstrapActivationDeferredLogged{};
 
+RECT CenteredBounds(const RECT& available, unsigned width, unsigned height) {
+    const LONG availableWidth = available.right - available.left;
+    const LONG availableHeight = available.bottom - available.top;
+    const LONG actualWidth = std::min<LONG>(static_cast<LONG>(width), availableWidth);
+    const LONG actualHeight = std::min<LONG>(static_cast<LONG>(height), availableHeight);
+    const LONG left = available.left + (availableWidth - actualWidth) / 2;
+    const LONG top = available.top + (availableHeight - actualHeight) / 2;
+    return {left, top, left + actualWidth, top + actualHeight};
+}
+
+LONG_PTR NormalizeTopLevelStyle(LONG_PTR current, bool decorated) {
+    constexpr LONG_PTR managed = WS_POPUP | WS_CAPTION | WS_THICKFRAME |
+                                 WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
+    const LONG_PTR required = decorated
+        ? WS_CAPTION | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX
+        : WS_POPUP;
+    return (current & ~managed) | required;
+}
+
 bool ApplyStyle(HWND window, bool decorated) {
     const LONG_PTR current = GetWindowLongPtrW(window, GWL_STYLE);
     const LONG_PTR desired = NormalizeTopLevelStyle(current, decorated);
@@ -31,7 +50,8 @@ bool ApplyStyle(HWND window, bool decorated) {
 
 bool ApplyBounds(HWND window, const RECT& desired, bool frameChanged) {
     RECT current{};
-    if (GetWindowRect(window, &current) && SameBounds(current, desired) && !frameChanged) {
+    if (GetWindowRect(window, &current) && EqualRect(&current, &desired) &&
+        !frameChanged) {
         return false;
     }
     UINT flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSENDCHANGING;
@@ -41,7 +61,7 @@ bool ApplyBounds(HWND window, const RECT& desired, bool frameChanged) {
                         flags) != FALSE;
 }
 
-bool SetDecoratedWindow(HWND window, UINT width, UINT height, bool preservePosition) {
+bool SetDecoratedWindow(HWND window, UINT width, UINT height) {
     if (!window || !IsWindow(window)) return false;
     const bool styleChanged = ApplyStyle(window, true);
     const DWORD style = static_cast<DWORD>(GetWindowLongPtrW(window, GWL_STYLE));
@@ -53,10 +73,10 @@ bool SetDecoratedWindow(HWND window, UINT width, UINT height, bool preservePosit
     }
     RECT current{};
     GetWindowRect(window, &current);
-    const LONG left = preservePosition ? current.left : frame.left;
-    const LONG top = preservePosition ? current.top : frame.top;
-    const RECT desired{left, top, left + frame.right - frame.left,
-                       top + frame.bottom - frame.top};
+    const RECT desired{
+        current.left, current.top,
+        current.left + frame.right - frame.left,
+        current.top + frame.bottom - frame.top};
     return ApplyBounds(window, desired, styleChanged) || styleChanged;
 }
 
@@ -69,27 +89,18 @@ bool SetBorderlessWindow(HWND window, const RECT& bounds) {
 bool RepairWindow(HWND window, const settings::GraphicsSettings& profile) {
     const settings::DisplayMode displayMode =
         g_effectiveDisplayMode.load(std::memory_order_acquire);
-    switch (displayMode) {
-    case settings::DisplayMode::Windowed:
+    if (displayMode == settings::DisplayMode::Windowed) {
         // The game owns windowed placement after CreateDevice; reapplying bounds fights it
         return false;
-    case settings::DisplayMode::Borderless:
-    case settings::DisplayMode::BorderlessFullscreen:
-        break;
     }
 
     const MonitorDescriptor monitor = ResolveMonitor(window, profile.monitorIndex);
     if (!monitor.handle) return false;
-    switch (displayMode) {
-    case settings::DisplayMode::Borderless:
+    if (displayMode == settings::DisplayMode::Borderless) {
         return SetBorderlessWindow(
             window, CenteredBounds(monitor.workArea, profile.width, profile.height));
-    case settings::DisplayMode::BorderlessFullscreen:
-        return SetBorderlessWindow(window, monitor.bounds);
-    case settings::DisplayMode::Windowed:
-        return false;
     }
-    return false;
+    return SetBorderlessWindow(window, monitor.bounds);
 }
 
 } // namespace
@@ -119,7 +130,7 @@ void ApplyProfile(HWND focusWindow, D3DPRESENT_PARAMETERS* parameters) {
     switch (displayMode) {
     case settings::DisplayMode::Windowed:
         parameters->Windowed = TRUE;
-        SetDecoratedWindow(window, profile.width, profile.height, true);
+        SetDecoratedWindow(window, profile.width, profile.height);
         break;
     case settings::DisplayMode::Borderless:
         parameters->Windowed = TRUE;
@@ -180,8 +191,10 @@ void ActivateInitialWindow(HWND window) {
         const LONG monitorHeight = monitor.bounds.bottom - monitor.bounds.top;
         const RECT& area = width >= monitorWidth && height >= monitorHeight
             ? monitor.bounds : monitor.workArea;
-        left = area.left + ((area.right - area.left) - width) / 2;
-        top = area.top + ((area.bottom - area.top) - height) / 2;
+        const RECT centered = CenteredBounds(
+            area, static_cast<unsigned>(width), static_cast<unsigned>(height));
+        left = centered.left;
+        top = centered.top;
     }
 
     UINT flags = SWP_NOSIZE | SWP_NOOWNERZORDER | SWP_NOSENDCHANGING |
@@ -190,8 +203,11 @@ void ActivateInitialWindow(HWND window) {
     SetWindowPos(window, HWND_TOP, left, top, 0, 0, flags);
     ShowWindow(window, SW_SHOWNORMAL);
     SetForegroundWindow(window);
-    SetActiveWindow(window);
-    SetFocus(window);
+    // SetActiveWindow and SetFocus are thread-affine; skip when called from the render thread.
+    if (GetWindowThreadProcessId(window, nullptr) == GetCurrentThreadId()) {
+        SetActiveWindow(window);
+        SetFocus(window);
+    }
 }
 
 void NotifyWindowEnvironmentChanged() {

@@ -34,7 +34,6 @@ public:
         std::uint32_t rva, std::size_t size = 1u) const;
     std::optional<SectionView> Section(std::string_view name) const;
     bool Contains(const void* address, std::size_t size) const;
-    std::optional<std::uint32_t> Rva(const void* address) const;
 
 private:
     ImageView(const std::byte* base, const IMAGE_FILE_HEADER* fileHeader,

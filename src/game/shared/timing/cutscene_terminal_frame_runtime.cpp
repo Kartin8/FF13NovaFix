@@ -6,7 +6,6 @@
 #include "diagnostics/log.h"
 #include "game/core/image_view.h"
 #include "patch/detour32.h"
-#include "patch/memory_access.h"
 #include "performance/frame_metrics.h"
 
 #include <windows.h>
@@ -22,12 +21,61 @@
 namespace novafix::game::cutscene_terminal_frame::runtime {
 namespace {
 
-constexpr std::size_t kSchedulerPrimaryListOffset = 0x3Cu;
-constexpr std::size_t kSchedulerSecondaryListOffset = 0x48u;
 constexpr std::size_t kMaximumSchedulerListNodes = 256u;
-constexpr std::size_t kMaximumTrackedBlends = 64u;
+constexpr std::size_t kMaximumTrackedBlends = 128u;
 constexpr std::uint32_t kMinimumShotSchedulerClipCount = 4u;
 constexpr ULONGLONG kMaximumTerminalFrameHoldMilliseconds = 45u;
+
+struct CutsceneListNode {
+    const CutsceneListNode* prev; // +0x00
+    const CutsceneListNode* next; // +0x04
+};
+static_assert(offsetof(CutsceneListNode, next) == 0x04u);
+
+struct CutsceneClipData {
+    BYTE pad_00[0x04];
+    std::int32_t start;           // +0x04
+    BYTE pad_08[0x08];
+    std::int32_t cameraEnd;       // +0x10
+    BYTE pad_14[0x04];
+    std::int32_t motionEnd;       // +0x18
+};
+static_assert(offsetof(CutsceneClipData, start) == 0x04u);
+static_assert(offsetof(CutsceneClipData, cameraEnd) == 0x10u);
+static_assert(offsetof(CutsceneClipData, motionEnd) == 0x18u);
+
+struct CutsceneClip {
+    void* vtable;                 // +0x00
+    BYTE pad_04[0x04];
+    CutsceneListNode listNode;    // +0x08
+    BYTE pad_10[0x04];
+    const CutsceneClipData* data; // +0x14
+    BYTE pad_18[0x04];
+    std::int32_t state;           // +0x1C
+    BYTE pad_20[0x08];
+    std::int32_t current;         // +0x28
+    std::int32_t step;            // +0x2C
+};
+static_assert(offsetof(CutsceneClip, listNode) == 0x08u);
+static_assert(offsetof(CutsceneClip, data) == 0x14u);
+static_assert(offsetof(CutsceneClip, state) == 0x1Cu);
+static_assert(offsetof(CutsceneClip, current) == 0x28u);
+static_assert(offsetof(CutsceneClip, step) == 0x2Cu);
+
+struct CutsceneScheduler {
+    BYTE pad_00[0x3C];
+    const CutsceneListNode* primaryList;   // +0x3C
+    BYTE pad_40[0x08];
+    const CutsceneListNode* secondaryList; // +0x48
+};
+static_assert(offsetof(CutsceneScheduler, primaryList) == 0x3Cu);
+static_assert(offsetof(CutsceneScheduler, secondaryList) == 0x48u);
+
+const CutsceneClip* ClipFromListNode(const CutsceneListNode* node) {
+    return reinterpret_cast<const CutsceneClip*>(
+        reinterpret_cast<const std::byte*>(node) -
+        offsetof(CutsceneClip, listNode));
+}
 
 using ClipCallbackFn = std::uintptr_t(__thiscall*)(void*, void*);
 using SchedulerCleanupFn = std::uintptr_t(__thiscall*)(void*);
@@ -53,39 +101,34 @@ ClipCallbackFn g_originalWhiteFadeEnter{};
 ClipCallbackFn g_originalWhiteAllClipFadeEnter{};
 ClipCallbackFn g_originalFadeScreenEnter{};
 ClipCallbackFn g_originalCaptureEnter{};
-std::uintptr_t g_crossFadeVtable{};
 std::uintptr_t g_imageBase{};
 Contract g_contract;
 const std::int32_t* g_liveReferenceStep{};
-std::array<void*, kMaximumTrackedBlends> g_crossFades{};
-std::array<void*, kMaximumTrackedBlends> g_authoredVisualBlends{};
-SRWLOCK g_crossFadeLock = SRWLOCK_INIT;
-SRWLOCK g_authoredVisualBlendLock = SRWLOCK_INIT;
-std::atomic_uintptr_t g_holdScheduler{};
-std::atomic_uint64_t g_holdDeadlineMilliseconds{};
-std::atomic_bool g_holdCameraEnded{};
+std::array<void*, kMaximumTrackedBlends> g_activeBlends{};
+SRWLOCK g_blendLock = SRWLOCK_INIT;
+std::atomic_uint32_t g_activeBlendCount{};
+SRWLOCK g_holdLock = SRWLOCK_INIT;
+std::atomic_bool g_holdActive{};
+std::uintptr_t g_holdScheduler{};
+ULONGLONG g_holdDeadlineMilliseconds{};
+bool g_holdCameraEnded{};
 std::atomic_uintptr_t g_cinematicScheduler{};
 thread_local void* g_currentCleanupScheduler{};
 thread_local void* g_currentEnterScheduler{};
 
-template <typename T>
-bool ReadField(const void* object, std::size_t offset, T& value) {
-    if (!object) return false;
-    const auto* address = static_cast<const std::byte*>(object) + offset;
-    if (!patch::memory::IsReadable(address, sizeof(T))) return false;
-    std::memcpy(static_cast<void*>(&value), address, sizeof(T));
-    return true;
-}
-
-template <typename T>
-T ReadTrustedField(const void* object, std::size_t offset) {
-    T value{};
-    if (object) {
-        std::memcpy(
-            &value, static_cast<const std::byte*>(object) + offset,
-            sizeof(value));
+// Walks an intrusive scheduler list, invoking visitor(const CutsceneClip*).
+// Stops early if visitor returns false; returns false on cycle or overflow.
+template <typename Visitor>
+bool ForEachClip(const CutsceneListNode* head, Visitor&& visitor) {
+    const CutsceneListNode* node = head;
+    for (std::size_t index = 0u; node; ++index) {
+        if (index >= kMaximumSchedulerListNodes) return false;
+        const CutsceneListNode* const next = node->next;
+        if (!visitor(ClipFromListNode(node))) return true;
+        if (next == node) return false;
+        node = next;
     }
-    return value;
+    return true;
 }
 
 struct SchedulerListSummary {
@@ -99,132 +142,88 @@ struct SchedulerSummary {
     bool readable{};
 };
 
-SchedulerListSummary SummarizeSchedulerList(
-    const void* scheduler, std::size_t listOffset) {
+SchedulerListSummary SummarizeSchedulerList(const CutsceneListNode* head) {
     SchedulerListSummary summary;
-    void* node{};
-    if (!ReadField(scheduler, listOffset, node)) {
-        summary.complete = false;
-        return summary;
-    }
-    for (std::size_t index = 0u; node; ++index) {
-        if (index >= kMaximumSchedulerListNodes) {
-            summary.complete = false;
-            break;
-        }
-        void* next{};
-        if (!ReadField(node, 4u, next)) {
-            summary.complete = false;
-            break;
-        }
+    summary.complete = ForEachClip(head, [&](const CutsceneClip*) {
         ++summary.count;
-        if (next == node) {
-            summary.complete = false;
-            break;
-        }
-        node = next;
-    }
+        return true;
+    });
     return summary;
 }
 
-SchedulerSummary SummarizeScheduler(const void* scheduler) {
+SchedulerSummary SummarizeScheduler(const void* schedulerPtr) {
     SchedulerSummary summary;
-    std::uint32_t cursor{};
-    if (!ReadField(scheduler, g_contract.schedulerCursorOffset, cursor)) {
-        return summary;
-    }
-    summary.primary = SummarizeSchedulerList(
-        scheduler, kSchedulerPrimaryListOffset);
-    summary.secondary = SummarizeSchedulerList(
-        scheduler, kSchedulerSecondaryListOffset);
+    if (!schedulerPtr) return summary;
+    const auto* scheduler = static_cast<const CutsceneScheduler*>(schedulerPtr);
+    summary.primary = SummarizeSchedulerList(scheduler->primaryList);
+    summary.secondary = SummarizeSchedulerList(scheduler->secondaryList);
     summary.readable = summary.primary.complete && summary.secondary.complete;
     return summary;
 }
 
-bool SchedulerListContainsVtable(const void* scheduler,
-                                 std::size_t listOffset,
+bool SchedulerListContainsVtable(const CutsceneListNode* head,
                                  std::uintptr_t targetVtable) {
-    void* node{};
-    if (!targetVtable || !ReadField(scheduler, listOffset, node)) return false;
-    for (std::size_t index = 0u; node && index < kMaximumSchedulerListNodes;
-         ++index) {
-        void* next{};
-        void* vtable{};
-        const auto* clip = static_cast<const std::byte*>(node) - 8u;
-        if (!ReadField(node, 4u, next) || !ReadField(clip, 0u, vtable)) {
+    if (!targetVtable) return false;
+    bool found = false;
+    ForEachClip(head, [&](const CutsceneClip* clip) {
+        if (reinterpret_cast<std::uintptr_t>(clip->vtable) == targetVtable) {
+            found = true;
             return false;
         }
-        if (reinterpret_cast<std::uintptr_t>(vtable) == targetVtable) {
-            return true;
-        }
-        if (next == node) return false;
-        node = next;
-    }
-    return false;
+        return true;
+    });
+    return found;
 }
 
-bool SchedulerContainsCameraClip(const void* scheduler) {
+bool SchedulerContainsCameraClip(const void* schedulerPtr) {
+    if (!schedulerPtr) return false;
+    const auto* scheduler = static_cast<const CutsceneScheduler*>(schedulerPtr);
     for (const std::uint32_t rva : g_contract.cameraClipVtableRvas) {
         if (!rva) continue;
         const std::uintptr_t cameraVtable = g_imageBase + rva;
-        if (SchedulerListContainsVtable(
-                scheduler, kSchedulerPrimaryListOffset, cameraVtable) ||
-            SchedulerListContainsVtable(
-                scheduler, kSchedulerSecondaryListOffset, cameraVtable)) {
+        if (SchedulerListContainsVtable(scheduler->primaryList, cameraVtable) ||
+            SchedulerListContainsVtable(scheduler->secondaryList, cameraVtable)) {
             return true;
         }
     }
     return false;
 }
 
-template <std::size_t Size>
-void SetTracked(std::array<void*, Size>& entries, SRWLOCK& lock,
-                void* clip, bool active) {
-    AcquireSRWLockExclusive(&lock);
+void SetTrackedBlend(void* clip, bool active) {
+    if (!clip) return;
+    if (!active && g_activeBlendCount.load(std::memory_order_acquire) == 0u) {
+        return;
+    }
+    AcquireSRWLockExclusive(&g_blendLock);
+    std::uint32_t count = g_activeBlendCount.load(std::memory_order_relaxed);
     if (active) {
         bool present = false;
-        for (void* value : entries) {
-            if (value == clip) present = true;
-        }
-        if (!present) {
-            for (void*& value : entries) {
-                if (!value) {
-                    value = clip;
-                    break;
-                }
+        void** freeSlot = nullptr;
+        for (void*& value : g_activeBlends) {
+            if (value == clip) {
+                present = true;
+                break;
             }
+            if (!value && !freeSlot) freeSlot = &value;
+        }
+        if (!present && freeSlot) {
+            *freeSlot = clip;
+            ++count;
         }
     } else {
-        for (void*& value : entries) {
-            if (value == clip) value = nullptr;
+        for (void*& value : g_activeBlends) {
+            if (value == clip) {
+                value = nullptr;
+                if (count != 0u) --count;
+            }
         }
     }
-    ReleaseSRWLockExclusive(&lock);
-}
-
-template <std::size_t Size>
-std::uint32_t TrackedCount(const std::array<void*, Size>& entries,
-                           SRWLOCK& lock) {
-    std::uint32_t count{};
-    AcquireSRWLockShared(&lock);
-    for (void* value : entries) {
-        if (value) ++count;
-    }
-    ReleaseSRWLockShared(&lock);
-    return count;
+    g_activeBlendCount.store(count, std::memory_order_release);
+    ReleaseSRWLockExclusive(&g_blendLock);
 }
 
 std::uint32_t ActiveAuthoredBlendCount() {
-    return TrackedCount(g_crossFades, g_crossFadeLock) +
-        TrackedCount(g_authoredVisualBlends, g_authoredVisualBlendLock);
-}
-
-bool IsAuthoredVisualBlend(std::uintptr_t vtableRva) {
-    for (const std::uint32_t candidate :
-         g_contract.authoredBlendVtableRvas) {
-        if (candidate != 0u && candidate == vtableRva) return true;
-    }
-    return false;
+    return g_activeBlendCount.load(std::memory_order_acquire);
 }
 
 bool ContainsVtableRva(std::span<const std::uint32_t> candidates,
@@ -235,6 +234,10 @@ bool ContainsVtableRva(std::span<const std::uint32_t> candidates,
     return false;
 }
 
+bool IsAuthoredVisualBlend(std::uintptr_t vtableRva) {
+    return ContainsVtableRva(g_contract.authoredBlendVtableRvas, vtableRva);
+}
+
 bool IsCameraClip(std::uintptr_t vtableRva) {
     return ContainsVtableRva(g_contract.cameraClipVtableRvas, vtableRva);
 }
@@ -243,37 +246,32 @@ bool IsMotionClip(std::uintptr_t vtableRva) {
     return ContainsVtableRva(g_contract.motionClipVtableRvas, vtableRva);
 }
 
-std::uintptr_t VtableRva(const void* clip) {
-    void* vtable{};
-    if (!ReadField(clip, 0u, vtable)) return 0u;
-    const std::uintptr_t address = reinterpret_cast<std::uintptr_t>(vtable);
+std::uintptr_t VtableRva(const void* clipPtr) {
+    if (!clipPtr) return 0u;
+    const auto* clip = static_cast<const CutsceneClip*>(clipPtr);
+    const std::uintptr_t address = reinterpret_cast<std::uintptr_t>(clip->vtable);
     return g_imageBase && address >= g_imageBase ? address - g_imageBase : 0u;
 }
 
-bool IsCrossFadeClip(const void* clip) {
-    void* vtable{};
-    return clip && g_crossFadeVtable != 0u &&
-        ReadField(clip, 0u, vtable) &&
-        reinterpret_cast<std::uintptr_t>(vtable) == g_crossFadeVtable;
+void ClearTrackedBlends() {
+    AcquireSRWLockExclusive(&g_blendLock);
+    g_activeBlends.fill(nullptr);
+    g_activeBlendCount.store(0u, std::memory_order_release);
+    ReleaseSRWLockExclusive(&g_blendLock);
 }
 
-void ResetHoldState() {
-    g_holdDeadlineMilliseconds.store(0u, std::memory_order_release);
-    g_holdCameraEnded.store(false, std::memory_order_release);
+void ResetHoldStateLocked() {
+    g_holdScheduler = 0u;
+    g_holdDeadlineMilliseconds = 0u;
+    g_holdCameraEnded = false;
+    g_holdActive.store(false, std::memory_order_release);
 }
 
 void ClearAnyHold() {
-    if (g_holdScheduler.exchange(0u, std::memory_order_acq_rel)) {
-        ResetHoldState();
-    }
-}
-
-void ClearHoldForScheduler(void* scheduler) {
-    std::uintptr_t expected = reinterpret_cast<std::uintptr_t>(scheduler);
-    if (expected && g_holdScheduler.compare_exchange_strong(
-            expected, 0u, std::memory_order_acq_rel)) {
-        ResetHoldState();
-    }
+    if (!g_holdActive.load(std::memory_order_acquire)) return;
+    AcquireSRWLockExclusive(&g_holdLock);
+    ResetHoldStateLocked();
+    ReleaseSRWLockExclusive(&g_holdLock);
 }
 
 void ArmTerminalFrameHold(void* scheduler) {
@@ -286,59 +284,57 @@ void ArmTerminalFrameHold(void* scheduler) {
     }
 
     const std::uintptr_t candidate = reinterpret_cast<std::uintptr_t>(scheduler);
-    std::uintptr_t expected = 0u;
-    const bool newlyArmed = g_holdScheduler.compare_exchange_strong(
-        expected, candidate, std::memory_order_acq_rel);
-    if (newlyArmed || expected == candidate) {
-        if (newlyArmed) {
-            g_holdCameraEnded.store(false, std::memory_order_release);
+    const ULONGLONG deadline =
+        GetTickCount64() + kMaximumTerminalFrameHoldMilliseconds;
+    AcquireSRWLockExclusive(&g_holdLock);
+    if (g_holdScheduler == 0u || g_holdScheduler == candidate) {
+        if (g_holdScheduler == 0u) {
+            g_holdCameraEnded = false;
         }
-        g_holdDeadlineMilliseconds.store(
-            GetTickCount64() + kMaximumTerminalFrameHoldMilliseconds,
-            std::memory_order_release);
+        g_holdScheduler = candidate;
+        g_holdDeadlineMilliseconds = deadline;
+        g_holdActive.store(true, std::memory_order_release);
     }
+    ReleaseSRWLockExclusive(&g_holdLock);
 }
 
 void ReleaseAfterNextPresent(void* scheduler) {
-    if (g_holdScheduler.load(std::memory_order_acquire) ==
-        reinterpret_cast<std::uintptr_t>(scheduler)) {
-        g_holdCameraEnded.store(true, std::memory_order_release);
+    const std::uintptr_t target = reinterpret_cast<std::uintptr_t>(scheduler);
+    if (!target || !g_holdActive.load(std::memory_order_acquire)) return;
+    AcquireSRWLockExclusive(&g_holdLock);
+    if (g_holdScheduler == target) {
+        g_holdCameraEnded = true;
     }
+    ReleaseSRWLockExclusive(&g_holdLock);
 }
 
 EndpointSample SampleEndpoint(
-    const void* clip, std::uintptr_t vtableRva,
+    const CutsceneClip* clip, std::uintptr_t vtableRva,
     std::int32_t referenceStep) {
     EndpointSample sample;
-    void* data = ReadTrustedField<void*>(clip, 0x14u);
-    const std::int32_t state =
-        ReadTrustedField<std::int32_t>(clip, 0x1Cu);
-    const std::int32_t current =
-        ReadTrustedField<std::int32_t>(clip, 0x28u);
-    const std::int32_t step =
-        ReadTrustedField<std::int32_t>(clip, 0x2Cu);
-    if (!data || state != 2 || step <= 0) return sample;
+    if (!clip || !clip->data || clip->state != 2 || clip->step <= 0) {
+        return sample;
+    }
 
-    const std::int32_t start =
-        ReadTrustedField<std::int32_t>(data, 0x04u);
+    const std::int32_t start = clip->data->start;
     std::int32_t end{};
     if (IsCameraClip(vtableRva)) {
-        end = ReadTrustedField<std::int32_t>(data, 0x10u);
+        end = clip->data->cameraEnd;
     } else if (IsMotionClip(vtableRva)) {
-        end = ReadTrustedField<std::int32_t>(data, 0x18u);
-        end = g_contract.endpointPolicy.adjustMotionEnd(start, end);
+        end = g_contract.endpointPolicy.adjustMotionEnd(
+            start, clip->data->motionEnd);
     } else {
         return sample;
     }
 
     const std::int64_t remaining =
-        static_cast<std::int64_t>(end) - start - current;
+        static_cast<std::int64_t>(end) - start - clip->current;
     if (!g_contract.endpointPolicy.endpointInLookahead(
             remaining, referenceStep)) {
         return sample;
     }
     sample.remaining = static_cast<std::int32_t>(remaining);
-    sample.step = step;
+    sample.step = clip->step;
     sample.approaching = true;
     return sample;
 }
@@ -351,40 +347,28 @@ void KeepClosestEndpoint(EndpointSample sample, EndpointSample& closest) {
 }
 
 void ScanEndpointList(
-    const void* scheduler, std::size_t listOffset,
+    const CutsceneListNode* head,
     std::int32_t referenceStep,
     EndpointSample& camera, EndpointSample& motion) {
-    void* node = ReadTrustedField<void*>(scheduler, listOffset);
-    for (std::size_t index = 0u;
-         node && index < kMaximumSchedulerListNodes; ++index) {
-        void* next = ReadTrustedField<void*>(node, 4u);
-        const auto* clip = static_cast<const std::byte*>(node) - 8u;
-        void* vtable = ReadTrustedField<void*>(clip, 0u);
-        const std::uintptr_t address =
-            reinterpret_cast<std::uintptr_t>(vtable);
-        const std::uintptr_t vtableRva =
-            g_imageBase && address >= g_imageBase
-                ? address - g_imageBase : 0u;
+    ForEachClip(head, [&](const CutsceneClip* clip) {
+        const std::uintptr_t vtableRva = VtableRva(clip);
         const EndpointSample sample =
             SampleEndpoint(clip, vtableRva, referenceStep);
         if (IsCameraClip(vtableRva)) KeepClosestEndpoint(sample, camera);
         if (IsMotionClip(vtableRva)) KeepClosestEndpoint(sample, motion);
-        if (next == node) return;
-        node = next;
-    }
+        return true;
+    });
 }
 
 std::int32_t ReferenceStep() {
-    if (g_liveReferenceStep) {
-        return ReadTrustedField<std::int32_t>(g_liveReferenceStep, 0u);
-    }
-    return g_contract.fixedReferenceStep;
+    return g_liveReferenceStep ? *g_liveReferenceStep
+                               : g_contract.fixedReferenceStep;
 }
 
-void ArmUpcomingTerminalCut(void* scheduler) {
-    if (!scheduler || ActiveAuthoredBlendCount() != 0u ||
+void ArmUpcomingTerminalCut(void* schedulerPtr) {
+    if (!schedulerPtr || ActiveAuthoredBlendCount() != 0u ||
         g_cinematicScheduler.load(std::memory_order_acquire) !=
-            reinterpret_cast<std::uintptr_t>(scheduler)) {
+            reinterpret_cast<std::uintptr_t>(schedulerPtr)) {
         return;
     }
     const float frameMilliseconds = performance::CurrentFrameMilliseconds();
@@ -394,17 +378,16 @@ void ArmUpcomingTerminalCut(void* scheduler) {
         return;
     }
 
+    const auto* scheduler = static_cast<const CutsceneScheduler*>(schedulerPtr);
     EndpointSample camera;
     EndpointSample motion;
-    ScanEndpointList(scheduler, kSchedulerPrimaryListOffset,
-                     referenceStep, camera, motion);
-    ScanEndpointList(scheduler, kSchedulerSecondaryListOffset,
-                     referenceStep, camera, motion);
+    ScanEndpointList(scheduler->primaryList, referenceStep, camera, motion);
+    ScanEndpointList(scheduler->secondaryList, referenceStep, camera, motion);
     if (!camera.approaching || !motion.approaching) return;
 
     if (g_contract.endpointPolicy.crossesTerminal(
             camera, motion, referenceStep)) {
-        ArmTerminalFrameHold(scheduler);
+        ArmTerminalFrameHold(schedulerPtr);
     }
 }
 
@@ -441,7 +424,7 @@ std::uintptr_t __fastcall CrossFadeEnterHook(
         hookTiming, "hook.cutscene.cross-fade-enter-total");
     if (!g_originalCrossFadeEnter) return 0u;
     const std::uintptr_t result = g_originalCrossFadeEnter(clip, context);
-    SetTracked(g_crossFades, g_crossFadeLock, clip, true);
+    SetTrackedBlend(clip, true);
     ClearAnyHold();
     return result;
 }
@@ -456,8 +439,7 @@ std::uintptr_t __fastcall ScreenEnvBlendEnterHook(
     const std::uintptr_t result =
         g_originalScreenEnvBlendEnter(clip, context);
     if (authored) {
-        SetTracked(
-            g_authoredVisualBlends, g_authoredVisualBlendLock, clip, true);
+        SetTrackedBlend(clip, true);
         ClearAnyHold();
     }
     return result;
@@ -467,7 +449,7 @@ std::uintptr_t EnterTrackedBlend(ClipCallbackFn original,
                                  void* clip, void* context) {
     if (!original) return 0u;
     const std::uintptr_t result = original(clip, context);
-    SetTracked(g_authoredVisualBlends, g_authoredVisualBlendLock, clip, true);
+    SetTrackedBlend(clip, true);
     ClearAnyHold();
     return result;
 }
@@ -505,25 +487,18 @@ std::uintptr_t __fastcall ClipEndHook(
     NOVAFIX_PROFILE_NAMED_SCOPE(
         hookTiming, "hook.cutscene.clip-end-total");
     if (!g_originalClipEnd) return 0u;
-    const std::uintptr_t vtableRva = VtableRva(clip);
-    const bool crossFade = IsCrossFadeClip(clip);
-    const bool authoredVisualBlend = IsAuthoredVisualBlend(vtableRva);
-    if (g_contract.effectClipFallback && g_currentCleanupScheduler &&
-        vtableRva == g_contract.effectClipVtableRva) {
-        ArmTerminalFrameHold(g_currentCleanupScheduler);
-    } else if (g_currentCleanupScheduler &&
-               IsCameraClip(vtableRva)) {
-        ReleaseAfterNextPresent(g_currentCleanupScheduler);
+    if (g_currentCleanupScheduler) {
+        const std::uintptr_t vtableRva = VtableRva(clip);
+        if (g_contract.effectClipFallback &&
+            vtableRva == g_contract.effectClipVtableRva) {
+            ArmTerminalFrameHold(g_currentCleanupScheduler);
+        } else if (IsCameraClip(vtableRva)) {
+            ReleaseAfterNextPresent(g_currentCleanupScheduler);
+        }
     }
 
     const std::uintptr_t result = g_originalClipEnd(clip, context);
-    if (authoredVisualBlend) {
-        SetTracked(
-            g_authoredVisualBlends, g_authoredVisualBlendLock, clip, false);
-    }
-    if (crossFade) {
-        SetTracked(g_crossFades, g_crossFadeLock, clip, false);
-    }
+    SetTrackedBlend(clip, false);
     return result;
 }
 
@@ -544,17 +519,11 @@ std::uintptr_t __fastcall SchedulerCleanupHook(void* scheduler, void*) {
 }
 
 void RevertCoreHooks() {
-    bool clean = true;
-    clean = g_commonClipEnterDetour.RevertAndClear(
-                g_originalCommonClipEnter) && clean;
-    clean = g_schedulerEnterDetour.RevertAndClear(
-                g_originalSchedulerEnter) && clean;
-    clean = g_schedulerCleanupDetour.RevertAndClear(
-                g_originalSchedulerCleanup) && clean;
-    clean = g_clipEndDetour.RevertAndClear(g_originalClipEnd) && clean;
-    clean = g_crossFadeEnterDetour.RevertAndClear(
-                g_originalCrossFadeEnter) && clean;
-    if (clean) g_crossFadeVtable = 0u;
+    g_commonClipEnterDetour.RevertAndClear(g_originalCommonClipEnter);
+    g_schedulerEnterDetour.RevertAndClear(g_originalSchedulerEnter);
+    g_schedulerCleanupDetour.RevertAndClear(g_originalSchedulerCleanup);
+    g_clipEndDetour.RevertAndClear(g_originalClipEnd);
+    g_crossFadeEnterDetour.RevertAndClear(g_originalCrossFadeEnter);
 }
 
 bool InstallCoreHooks(const ImageView& image) {
@@ -570,7 +539,6 @@ bool InstallCoreHooks(const ImageView& image) {
         g_contract.crossFadeVtableRva, sizeof(void*));
     if (!crossFade || !end || !cleanup || !crossFadeVtable) return false;
 
-    g_crossFadeVtable = *crossFadeVtable;
     const bool crossFadeInstalled = g_crossFadeEnterDetour.Install(
         "cutscene-terminal-frame-crossfade-fix",
         const_cast<std::byte*>(crossFade->data()),
@@ -741,7 +709,6 @@ bool ValidateContract(const Contract& contract) {
         contract.effectClipVtableRva != 0u &&
         !contract.cameraClipVtableRvas.empty() &&
         !contract.motionClipVtableRvas.empty() &&
-        contract.schedulerCursorOffset != 0u &&
         !contract.authoredBlendVtableRvas.empty() &&
         contract.screenEnvBlendEnter && contract.whiteFadeEnter &&
         contract.whiteAllClipFadeEnter && contract.fadeScreenEnter &&
@@ -803,34 +770,33 @@ bool Install(const Contract& contract) {
 }
 
 bool ShouldSuppressPresent() {
+    if (!g_holdActive.load(std::memory_order_acquire)) return false;
     const ULONGLONG now = GetTickCount64();
-    std::uintptr_t scheduler =
-        g_holdScheduler.load(std::memory_order_acquire);
-    if (!scheduler) return false;
-
-    const ULONGLONG deadline =
-        g_holdDeadlineMilliseconds.load(std::memory_order_acquire);
-    if (!deadline || now > deadline) {
-        if (g_holdScheduler.compare_exchange_strong(
-                scheduler, 0u, std::memory_order_acq_rel)) {
-            ResetHoldState();
-        }
+    AcquireSRWLockExclusive(&g_holdLock);
+    if (!g_holdScheduler) {
+        ReleaseSRWLockExclusive(&g_holdLock);
+        return false;
+    }
+    if (!g_holdDeadlineMilliseconds || now > g_holdDeadlineMilliseconds) {
+        ResetHoldStateLocked();
+        ReleaseSRWLockExclusive(&g_holdLock);
         return false;
     }
     if (ActiveAuthoredBlendCount() != 0u) {
-        ClearAnyHold();
+        ResetHoldStateLocked();
+        ReleaseSRWLockExclusive(&g_holdLock);
         return false;
     }
-
-    if (g_holdCameraEnded.load(std::memory_order_acquire)) {
-        ClearHoldForScheduler(reinterpret_cast<void*>(scheduler));
+    if (g_holdCameraEnded) {
+        ResetHoldStateLocked();
     }
+    ReleaseSRWLockExclusive(&g_holdLock);
     return true;
 }
 
 void BeforeDeviceReset() {
-    g_holdScheduler.store(0u, std::memory_order_release);
-    ResetHoldState();
+    ClearAnyHold();
+    ClearTrackedBlends();
 }
 
 } // namespace novafix::game::cutscene_terminal_frame::runtime

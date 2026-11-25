@@ -2,7 +2,7 @@
 
 #include "diagnostics/log.h"
 #include "common/module_path.h"
-#include "compat/addons/addon_directories.h"
+#include "compat/addons/addon_loader.h"
 
 #include <windows.h>
 #include <tlhelp32.h>
@@ -14,9 +14,7 @@
 #include <cstdint>
 #include <cwchar>
 #include <cwctype>
-#include <iomanip>
 #include <iterator>
-#include <sstream>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -27,44 +25,6 @@ namespace {
 INIT_ONCE g_scanOnce = INIT_ONCE_STATIC_INIT;
 Report g_report;
 
-HMODULE OwnModule() {
-    HMODULE module = nullptr;
-    GetModuleHandleExW(
-        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
-            GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-        reinterpret_cast<LPCWSTR>(&g_scanOnce), &module);
-    return module;
-}
-
-std::wstring Join(std::wstring_view left, std::wstring_view right) {
-    if (left.empty()) return std::wstring(right);
-    std::wstring result(left);
-    if (result.back() != L'\\' && result.back() != L'/') result.push_back(L'\\');
-    result.append(right);
-    return result;
-}
-
-bool IsWithinDirectory(std::wstring_view filePath, std::wstring_view directory) {
-    while (!directory.empty() &&
-           (directory.back() == L'\\' || directory.back() == L'/')) {
-        directory.remove_suffix(1);
-    }
-    if (directory.empty() || filePath.size() <= directory.size()) return false;
-    const std::wstring prefix(filePath.substr(0, directory.size()));
-    const std::wstring root(directory);
-    if (_wcsicmp(prefix.c_str(), root.c_str()) != 0) return false;
-    const wchar_t separator = filePath[directory.size()];
-    return separator == L'\\' || separator == L'/';
-}
-
-bool HasModuleExtension(std::wstring_view filePath) {
-    const size_t dot = filePath.find_last_of(L'.');
-    if (dot == std::wstring_view::npos) return false;
-    const std::wstring extension(filePath.substr(dot));
-    return _wcsicmp(extension.c_str(), L".dll") == 0 ||
-           _wcsicmp(extension.c_str(), L".asi") == 0;
-}
-
 std::wstring FileStem(std::wstring_view filePath) {
     const size_t separator = filePath.find_last_of(L"\\/");
     const size_t begin = separator == std::wstring_view::npos ? 0 : separator + 1;
@@ -73,17 +33,11 @@ std::wstring FileStem(std::wstring_view filePath) {
     return std::wstring(filePath.substr(begin, end - begin));
 }
 
-std::wstring FileName(std::wstring_view filePath) {
-    const size_t separator = filePath.find_last_of(L"\\/");
-    return std::wstring(filePath.substr(
-        separator == std::wstring_view::npos ? 0 : separator + 1));
-}
-
 bool IsStockGameModule(std::wstring_view modulePath,
                        const std::wstring& novaDirectory) {
     // Hide stock middleware beside the game, but not inside add-on directories
     if (!path::Equivalent(path::Directory(modulePath), novaDirectory)) return false;
-    const std::wstring name = FileName(modulePath);
+    const std::wstring name = path::FileName(modulePath);
     constexpr std::array<const wchar_t*, 3> stockNames{
         L"bink2w32.dll",
         L"steam_api.dll",
@@ -158,7 +112,7 @@ bool ContainsPath(const std::vector<Entry>& entries, const std::wstring& candida
 }
 
 BOOL CALLBACK Scan(PINIT_ONCE, PVOID, PVOID*) {
-    const std::wstring ownPath = path::ModuleFile(OwnModule());
+    const std::wstring ownPath = path::ModuleFile(path::OwnModule());
     const std::wstring novaDirectory = path::Directory(ownPath);
     if (ownPath.empty() || novaDirectory.empty()) {
         Log("Loaded-module notification disabled: NovaFix path unavailable");
@@ -206,7 +160,7 @@ bool IsInNotificationScope(const std::wstring& modulePath,
                            const std::wstring& novaModulePath) {
     if (modulePath.empty() || novaDirectory.empty() ||
         path::Equivalent(modulePath, novaModulePath) ||
-        !HasModuleExtension(modulePath)) {
+        !compat::HasLoadableModuleExtension(modulePath)) {
         return false;
     }
     if (path::Equivalent(path::Directory(modulePath), novaDirectory)) {
@@ -216,8 +170,8 @@ bool IsInNotificationScope(const std::wstring& modulePath,
         compat::kAddonDirectoryNames.begin(),
         compat::kAddonDirectoryNames.end(),
         [&](std::wstring_view directoryName) {
-            return IsWithinDirectory(
-                modulePath, Join(novaDirectory, directoryName));
+            return path::IsWithinDirectory(
+                modulePath, path::Join(novaDirectory, directoryName));
         });
 }
 
@@ -259,21 +213,21 @@ std::wstring Signature(const Report& report) {
 
     std::uint64_t hash = 14695981039346656037ull;
     const auto append = [&](wchar_t character) {
-        const auto value = static_cast<std::uint32_t>(character);
-        for (unsigned shift = 0; shift < 32u; shift += 8u) {
-            hash ^= static_cast<std::uint8_t>(value >> shift);
-            hash *= 1099511628211ull;
-        }
+        const auto value = static_cast<std::uint16_t>(character);
+        hash ^= static_cast<std::uint8_t>(value);
+        hash *= 1099511628211ull;
+        hash ^= static_cast<std::uint8_t>(value >> 8u);
+        hash *= 1099511628211ull;
     };
     for (const std::wstring& identity : identities) {
         for (const wchar_t character : identity) append(character);
         append(L'\0');
     }
 
-    std::wostringstream text;
-    text << std::hex << std::uppercase << std::setw(16) << std::setfill(L'0')
-         << hash;
-    return text.str();
+    wchar_t text[17]{};
+    _snwprintf_s(text, std::size(text), _TRUNCATE, L"%016llX",
+                 static_cast<unsigned long long>(hash));
+    return text;
 }
 
 } // namespace novafix::compat::loaded_modules

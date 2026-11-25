@@ -1,6 +1,8 @@
 #include "notifications/sounds.h"
 
+#include "common/module_path.h"
 #include "diagnostics/log.h"
+#include "resource_ids.h"
 #include "settings/performance_settings.h"
 
 #include <windows.h>
@@ -11,9 +13,9 @@
 namespace novafix::notifications::sounds {
 namespace {
 
-constexpr WORD kStartupSoundResource = 102u;
-constexpr WORD kMenuOpenSoundResource = 103u;
-constexpr WORD kMenuCloseSoundResource = 104u;
+constexpr WORD kStartupSoundResource = IDR_NOVAFIX_STARTUP_SOUND;
+constexpr WORD kMenuOpenSoundResource = IDR_NOVAFIX_MENU_OPEN_SOUND;
+constexpr WORD kMenuCloseSoundResource = IDR_NOVAFIX_MENU_CLOSE_SOUND;
 constexpr ULONGLONG kStartupDelayMilliseconds = 1000u;
 
 std::atomic<ULONGLONG> g_firstSuccessfulPresent{};
@@ -28,17 +30,8 @@ bool GameOwnsForegroundWindow() {
     return processId == GetCurrentProcessId();
 }
 
-HMODULE ModuleHandle() {
-    HMODULE module{};
-    GetModuleHandleExW(
-        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
-            GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-        reinterpret_cast<LPCWSTR>(&ModuleHandle), &module);
-    return module;
-}
-
 bool PlayEmbedded(WORD resource, bool preserveExistingSound) {
-    const HMODULE module = ModuleHandle();
+    const HMODULE module = path::OwnModule();
     const DWORD flags = SND_ASYNC | SND_RESOURCE | SND_NODEFAULT |
         (preserveExistingSound ? SND_NOSTOP : 0u);
     if (module && PlaySoundW(MAKEINTRESOURCEW(resource), module, flags)) {

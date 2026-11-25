@@ -2,14 +2,15 @@
 
 #include "common/module_path.h"
 #include "game/core/game_profile.h"
-#include "settings/config_path.h"
 #include "settings/ini_value.h"
 #include "settings/named_values.h"
+#include "settings/settings_store.h"
 
 #include <windows.h>
 
 #include <algorithm>
 #include <atomic>
+#include <charconv>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -19,15 +20,11 @@
 namespace novafix::settings {
 namespace {
 
-INIT_ONCE g_loadOnce = INIT_ONCE_STATIC_INIT;
-SRWLOCK g_settingsLock = SRWLOCK_INIT;
-GraphicsSettings g_active{};
-GraphicsSettings g_stored{};
+SettingsStore<GraphicsSettings> g_store;
 std::wstring g_configPath;
 std::wstring g_launcherPath;
 std::atomic_bool g_launcherIntegration{true};
 std::atomic<game::Title> g_title{game::Title::Unknown};
-std::atomic_uint64_t g_activeGeneration{1};
 std::atomic_bool g_correctScreenSpaceAlignment{true};
 std::atomic_bool g_roundMinimap{false};
 
@@ -84,14 +81,21 @@ bool ReplaceXmlInteger(std::string& xml, const char* tag, int value) {
     return true;
 }
 
-unsigned ShadowFromLauncherIndex(int index) {
-    constexpr unsigned values[]{512, 1024, 2048, 4096, 8192};
-    return values[std::clamp(index, 0, 4)];
-}
+constexpr unsigned kShadowResolutions[]{512, 1024, 2048, 4096, 8192};
+constexpr unsigned kMsaaSampleCounts[]{2, 4, 8, 16};
+constexpr unsigned kAnisotropyLevels[]{0, 2, 4, 8, 16};
 
-unsigned MsaaFromLauncherIndex(int index) {
-    constexpr unsigned values[]{2, 4, 8, 16};
-    return values[std::clamp(index, 0, 3)];
+template <std::size_t N>
+int NearestIndex(unsigned value, const unsigned (&values)[N]) {
+    int best = 0;
+    for (int i = 1; i < static_cast<int>(N); ++i) {
+        const unsigned currentDistance =
+            values[i] > value ? values[i] - value : value - values[i];
+        const unsigned bestDistance =
+            values[best] > value ? values[best] - value : value - values[best];
+        if (currentDistance < bestDistance) best = i;
+    }
+    return best;
 }
 
 void Normalize(GraphicsSettings& value) {
@@ -105,20 +109,12 @@ void Normalize(GraphicsSettings& value) {
     }
     value.backBufferWidth = std::clamp(value.backBufferWidth, 640u, 16384u);
     value.backBufferHeight = std::clamp(value.backBufferHeight, 480u, 16384u);
-    value.shadowResolution = ShadowFromLauncherIndex(ShadowLauncherIndex(value.shadowResolution));
-    value.msaaSamples = MsaaFromLauncherIndex(MsaaLauncherIndex(value.msaaSamples));
-    constexpr unsigned anisotropyValues[]{0, 2, 4, 8, 16};
-    unsigned nearest = anisotropyValues[0];
-    for (const unsigned candidate : anisotropyValues) {
-        const unsigned distance = candidate > value.anisotropicFiltering
-            ? candidate - value.anisotropicFiltering
-            : value.anisotropicFiltering - candidate;
-        const unsigned bestDistance = nearest > value.anisotropicFiltering
-            ? nearest - value.anisotropicFiltering
-            : value.anisotropicFiltering - nearest;
-        if (distance < bestDistance) nearest = candidate;
-    }
-    value.anisotropicFiltering = nearest;
+    value.shadowResolution =
+        kShadowResolutions[NearestIndex(value.shadowResolution, kShadowResolutions)];
+    value.msaaSamples =
+        kMsaaSampleCounts[NearestIndex(value.msaaSamples, kMsaaSampleCounts)];
+    value.anisotropicFiltering =
+        kAnisotropyLevels[NearestIndex(value.anisotropicFiltering, kAnisotropyLevels)];
     if (!std::isfinite(value.xiii2MipLodBias)) {
         value.xiii2MipLodBias = 0.0f;
     }
@@ -137,7 +133,7 @@ void Normalize(GraphicsSettings& value) {
         std::clamp(value.minimapVerticalOffset, -16384.0f, 16384.0f);
 }
 
-BOOL CALLBACK LoadSettings(PINIT_ONCE, PVOID, PVOID*) {
+GraphicsSettings LoadSettings() {
     BuildPaths();
     GraphicsSettings loaded{};
     const bool hasConfig = !g_configPath.empty() && GetFileAttributesW(g_configPath.c_str()) != INVALID_FILE_ATTRIBUTES;
@@ -198,16 +194,10 @@ BOOL CALLBACK LoadSettings(PINIT_ONCE, PVOID, PVOID*) {
             loaded.xiii2OptimizeShadowPipeline);
     }
     Normalize(loaded);
-    g_active = loaded;
-    g_stored = loaded;
     g_correctScreenSpaceAlignment.store(
         loaded.correctScreenSpaceAlignment, std::memory_order_release);
     g_roundMinimap.store(loaded.roundMinimap, std::memory_order_release);
-    return TRUE;
-}
-
-void EnsureLoaded() {
-    InitOnceExecuteOnce(&g_loadOnce, &LoadSettings, nullptr, nullptr);
+    return loaded;
 }
 
 void AddSetting(std::vector<ini::Entry>& entries, const wchar_t* key,
@@ -227,9 +217,16 @@ void AddSetting(std::vector<ini::Entry>& entries, const wchar_t* key,
 
 void AddSetting(std::vector<ini::Entry>& entries, const wchar_t* key,
                 float value) {
-    wchar_t text[32]{};
-    _snwprintf_s(text, _countof(text), _TRUNCATE, L"%.2f", value);
-    entries.push_back({key, text});
+    char ascii[32]{};
+    const auto formatted = std::to_chars(
+        ascii, ascii + sizeof(ascii), value, std::chars_format::fixed, 2);
+    std::wstring text;
+    if (formatted.ec == std::errc{}) {
+        text.assign(ascii, formatted.ptr);
+    } else {
+        text = L"0.00";
+    }
+    entries.push_back({key, std::move(text)});
 }
 
 bool SaveConfig(const GraphicsSettings& value) {
@@ -242,39 +239,35 @@ bool SaveConfig(const GraphicsSettings& value) {
 
     std::vector<ini::Entry> entries;
     entries.reserve(24);
-    if (ff13 || ff13_2 || unknown) {
-        AddSetting(entries, L"OverrideLauncherGraphics",
-                   value.overrideLauncherGraphics);
-        AddSetting(entries, L"DisplayMode",
-                   static_cast<unsigned>(value.displayMode),
-                   names::kDisplayMode);
-        AddSetting(entries, L"Monitor", value.monitorIndex, names::kMonitor);
-        AddSetting(entries, L"Width", value.width);
-        AddSetting(entries, L"Height", value.height);
-        AddSetting(entries, L"CustomBackBuffer", value.customBackBuffer);
-        AddSetting(entries, L"BackBufferWidth", value.backBufferWidth);
-        AddSetting(entries, L"BackBufferHeight", value.backBufferHeight);
-        AddSetting(entries, L"ShadowResolution", value.shadowResolution);
-        AddSetting(entries, L"MSAA", value.msaaSamples);
-        AddSetting(entries, L"OptimizeUiVertexBuffer",
-                   value.optimizeUiVertexBuffer);
-        AddSetting(entries, L"CorrectScreenSpaceAlignment",
-                   value.correctScreenSpaceAlignment);
-        AddSetting(entries, L"AnisotropicFiltering",
-                   value.anisotropicFiltering);
-    }
+    AddSetting(entries, L"OverrideLauncherGraphics",
+               value.overrideLauncherGraphics);
+    AddSetting(entries, L"DisplayMode",
+               static_cast<unsigned>(value.displayMode),
+               names::kDisplayMode);
+    AddSetting(entries, L"Monitor", value.monitorIndex, names::kMonitor);
+    AddSetting(entries, L"Width", value.width);
+    AddSetting(entries, L"Height", value.height);
+    AddSetting(entries, L"CustomBackBuffer", value.customBackBuffer);
+    AddSetting(entries, L"BackBufferWidth", value.backBufferWidth);
+    AddSetting(entries, L"BackBufferHeight", value.backBufferHeight);
+    AddSetting(entries, L"ShadowResolution", value.shadowResolution);
+    AddSetting(entries, L"MSAA", value.msaaSamples);
+    AddSetting(entries, L"OptimizeUiVertexBuffer",
+               value.optimizeUiVertexBuffer);
+    AddSetting(entries, L"CorrectScreenSpaceAlignment",
+               value.correctScreenSpaceAlignment);
+    AddSetting(entries, L"AnisotropicFiltering",
+               value.anisotropicFiltering);
     if (ff13 || unknown) {
         AddSetting(entries, L"HighResolutionScissorFix",
                    value.highResolutionScissorFix);
     }
-    if (ff13 || ff13_2 || unknown) {
-        AddSetting(entries, L"RoundMinimap", value.roundMinimap);
-        AddSetting(entries, L"MinimapScale", value.minimapScale);
-        AddSetting(entries, L"MinimapHorizontalOffset",
-                   value.minimapHorizontalOffset);
-        AddSetting(entries, L"MinimapVerticalOffset",
-                   value.minimapVerticalOffset);
-    }
+    AddSetting(entries, L"RoundMinimap", value.roundMinimap);
+    AddSetting(entries, L"MinimapScale", value.minimapScale);
+    AddSetting(entries, L"MinimapHorizontalOffset",
+               value.minimapHorizontalOffset);
+    AddSetting(entries, L"MinimapVerticalOffset",
+               value.minimapVerticalOffset);
     if (ff13_2 || unknown) {
         AddSetting(entries, L"XIII2MipLodBias", value.xiii2MipLodBias);
         AddSetting(entries, L"XIII2ShaderCorrections",
@@ -326,27 +319,11 @@ void SetLauncherIntegrationEnabled(bool enabled) {
 }
 
 GraphicsSettings Active() {
-    EnsureLoaded();
-    thread_local std::uint64_t cachedGeneration{};
-    thread_local GraphicsSettings cached{};
-    const std::uint64_t generation =
-        g_activeGeneration.load(std::memory_order_acquire);
-    if (cachedGeneration == generation) return cached;
-
-    AcquireSRWLockShared(&g_settingsLock);
-    cached = g_active;
-    cachedGeneration =
-        g_activeGeneration.load(std::memory_order_relaxed);
-    ReleaseSRWLockShared(&g_settingsLock);
-    return cached;
+    return g_store.Active(&LoadSettings);
 }
 
 GraphicsSettings Stored() {
-    EnsureLoaded();
-    AcquireSRWLockShared(&g_settingsLock);
-    const GraphicsSettings value = g_stored;
-    ReleaseSRWLockShared(&g_settingsLock);
-    return value;
+    return g_store.Stored(&LoadSettings);
 }
 
 bool OverridesLauncherGraphics() {
@@ -354,32 +331,25 @@ bool OverridesLauncherGraphics() {
 }
 
 void PreviewGraphics(const GraphicsSettings& requested) {
-    EnsureLoaded();
     GraphicsSettings value = requested;
     Normalize(value);
-    AcquireSRWLockExclusive(&g_settingsLock);
-    ApplyLiveFields(g_active, value);
-    g_activeGeneration.fetch_add(1, std::memory_order_release);
-    ReleaseSRWLockExclusive(&g_settingsLock);
+    g_store.Preview(&LoadSettings, value, &ApplyLiveFields);
 }
 
 bool CorrectScreenSpaceAlignmentEnabled() {
+    g_store.EnsureLoaded(&LoadSettings);
     return g_correctScreenSpaceAlignment.load(std::memory_order_acquire);
 }
 
 bool RoundMinimapEnabled() {
-    EnsureLoaded();
+    g_store.EnsureLoaded(&LoadSettings);
     return g_roundMinimap.load(std::memory_order_acquire);
 }
 
 bool Save(const GraphicsSettings& requested) {
-    EnsureLoaded();
+    const GraphicsSettings previous = Stored();
     GraphicsSettings value = requested;
     Normalize(value);
-
-    AcquireSRWLockShared(&g_settingsLock);
-    const GraphicsSettings previous = g_stored;
-    ReleaseSRWLockShared(&g_settingsLock);
 
     const bool configSaved = SaveConfig(value);
     const bool launcherSettingsChanged =
@@ -391,36 +361,16 @@ bool Save(const GraphicsSettings& requested) {
         value.overrideLauncherGraphics && launcherSettingsChanged &&
         g_launcherIntegration.load(std::memory_order_acquire);
     if (synchronizeLauncher) (void)SynchronizeLauncher(value);
-    if (configSaved) {
-        AcquireSRWLockExclusive(&g_settingsLock);
-        g_stored = value;
-        ApplyLiveFields(g_active, value);
-        g_activeGeneration.fetch_add(1, std::memory_order_release);
-        ReleaseSRWLockExclusive(&g_settingsLock);
-    }
+    if (configSaved) g_store.CommitSaved(&LoadSettings, value, &ApplyLiveFields);
     return configSaved;
 }
 
 int ShadowLauncherIndex(unsigned resolution) {
-    constexpr unsigned values[]{512, 1024, 2048, 4096, 8192};
-    int best = 0;
-    for (int i = 1; i < 5; ++i) {
-        const unsigned currentDistance = values[i] > resolution ? values[i] - resolution : resolution - values[i];
-        const unsigned bestDistance = values[best] > resolution ? values[best] - resolution : resolution - values[best];
-        if (currentDistance < bestDistance) best = i;
-    }
-    return best;
+    return NearestIndex(resolution, kShadowResolutions);
 }
 
 int MsaaLauncherIndex(unsigned samples) {
-    constexpr unsigned values[]{2, 4, 8, 16};
-    int best = 0;
-    for (int i = 1; i < 4; ++i) {
-        const unsigned currentDistance = values[i] > samples ? values[i] - samples : samples - values[i];
-        const unsigned bestDistance = values[best] > samples ? values[best] - samples : samples - values[best];
-        if (currentDistance < bestDistance) best = i;
-    }
-    return best;
+    return NearestIndex(samples, kMsaaSampleCounts);
 }
 
 } // namespace novafix::settings

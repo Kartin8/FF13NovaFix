@@ -155,6 +155,23 @@ bool PatchExecutableImport(const char* dllName, const char* functionName,
                              functionName, replacement, original);
 }
 
+bool RestoreExecutableImport(const char* dllName, const char* functionName,
+                             void* hook, void* original) {
+    if (!hook || !original) return false;
+    void** const slot = FindModuleImportSlot(
+        GetModuleHandleW(nullptr), dllName, functionName, 0u, false);
+    if (!slot || *slot != hook) return false;
+    DWORD oldProtect{};
+    if (!VirtualProtect(slot, sizeof(*slot), PAGE_READWRITE, &oldProtect)) {
+        return false;
+    }
+    const bool restored =
+        InterlockedCompareExchangePointer(slot, original, hook) == hook;
+    DWORD unused{};
+    VirtualProtect(slot, sizeof(*slot), oldProtect, &unused);
+    return restored;
+}
+
 bool PatchExecutableImportOrdinal(const char* dllName, WORD ordinal,
                                   void* replacement, void** original) {
     return PatchModuleImportOrdinal(GetModuleHandleW(nullptr), "executable",

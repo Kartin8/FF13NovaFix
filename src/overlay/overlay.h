@@ -12,13 +12,12 @@ void SelectPresentationWindow(HWND window);
 HWND PresentationWindow();
 
 bool IsOpen();
-bool WantsInput();
 bool CapturesInput();
 bool CapturesControllerInput();
 void CloseForFocusLoss();
 // Suspend ImGui while the game handles a potentially cancelable close request.
 void PrepareForApplicationClose();
-bool ForwardWin32InputMessage(HWND window, UINT message, WPARAM wParam,
+void ForwardWin32InputMessage(HWND window, UINT message, WPARAM wParam,
                               LPARAM lParam);
 
 void OnPresent(IDirect3DDevice9* device);
