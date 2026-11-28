@@ -71,6 +71,7 @@ std::uint64_t g_nextId{1u};
 bool g_acknowledgementReleasePending{};
 std::atomic_flag g_pumping = ATOMIC_FLAG_INIT;
 std::atomic_bool g_pumpNeeded{};
+std::atomic_bool g_dedicatedPumpActive{};
 std::atomic_bool g_movementBlocked{};
 std::atomic_bool g_gameplayInputBlocked{};
 std::atomic_bool g_inlineGlyphsSupported{};
@@ -131,30 +132,14 @@ bool Utf8ToWide(const char* source, std::wstring& result,
 
 bool CopyOptions(const NovaFixPluginNativeMessageOptions* source,
                  NovaFixPluginNativeMessageOptions* destination) {
-    if (!source || !destination) return false;
-    DWORD exceptionCode{};
-    return guarded_call::ResultOr<bool>([&] {
-        if (source->structSize < kNativeMessageOptionsV1Size) return false;
-        std::memset(destination, 0, sizeof(*destination));
-        std::memcpy(destination, source,
-                    std::min<std::size_t>(source->structSize,
-                                          sizeof(*destination)));
-        return true;
-    }, false, &exceptionCode);
+    return guarded_call::CopySizedStruct(
+        source, kNativeMessageOptionsV1Size, destination);
 }
 
 bool CopyOptions(const NovaFixPluginNativeNotificationOptions* source,
                  NovaFixPluginNativeNotificationOptions* destination) {
-    if (!source || !destination) return false;
-    DWORD exceptionCode{};
-    return guarded_call::ResultOr<bool>([&] {
-        if (source->structSize < kNotificationOptionsV1Size) return false;
-        std::memset(destination, 0, sizeof(*destination));
-        std::memcpy(destination, source,
-                    std::min<std::size_t>(source->structSize,
-                                          sizeof(*destination)));
-        return true;
-    }, false, &exceptionCode);
+    return guarded_call::CopySizedStruct(
+        source, kNotificationOptionsV1Size, destination);
 }
 
 std::uint32_t EnqueueCopied(
@@ -188,6 +173,128 @@ std::uint32_t EnqueueCopied(
     return NOVAFIX_PLUGIN_RESULT_ACCEPTED;
 }
 
+enum class PumpAction { None, Close, Focus, Open };
+
+struct PumpPlan {
+    PumpAction action{PumpAction::None};
+    Backend backend;
+    void* product{};
+    QueuedMessage message;
+};
+
+PumpPlan PlanNextPumpStep(ULONGLONG now, bool acknowledgementPressed) {
+    PumpPlan plan;
+    std::scoped_lock lock(g_mutex);
+    plan.backend = g_backend;
+    if (!g_supported || !plan.backend.canOpen || !plan.backend.open ||
+        !plan.backend.close) {
+        return plan;
+    }
+
+    if (!g_active.product && g_acknowledgementReleasePending) {
+        if (acknowledgementPressed) return plan;
+        g_acknowledgementReleasePending = false;
+        g_gameplayInputBlocked.store(false, std::memory_order_release);
+    }
+
+    if (g_active.product) {
+        if (!g_active.closeRequested && g_active.durationMs != 0u &&
+            now - g_active.openedAt >= g_active.durationMs) {
+            g_active.closeRequested = true;
+            plan.action = PumpAction::Close;
+            plan.product = g_active.product;
+            return plan;
+        }
+        if (!g_active.closeRequested &&
+            g_active.mode == NOVAFIX_PLUGIN_NATIVE_NOTIFICATION_ACKNOWLEDGE) {
+            if (!acknowledgementPressed) {
+                g_active.acknowledgementArmed = true;
+            } else if (g_active.acknowledgementArmed) {
+                g_active.closeRequested = true;
+                g_acknowledgementReleasePending = true;
+                plan.action = PumpAction::Close;
+                plan.product = g_active.product;
+                return plan;
+            }
+            if (!g_active.choiceFocused && plan.backend.focusChoice) {
+                plan.action = PumpAction::Focus;
+                plan.product = g_active.product;
+                return plan;
+            }
+        }
+        return plan;
+    }
+
+    if (g_queue.empty()) {
+        g_pumpNeeded.store(false, std::memory_order_release);
+        return plan;
+    }
+    if (now - g_lastClosedAt < kCloseSettleMs ||
+        now - g_queue.front().queuedAt < g_queue.front().delayMs) {
+        return plan;
+    }
+
+    plan.action = PumpAction::Open;
+    plan.message = g_queue.front();
+    return plan;
+}
+
+void ExecuteCloseAction(const Backend& backend, void* product) {
+    if (backend.close(product)) return;
+    std::scoped_lock lock(g_mutex);
+    if (g_active.product == product) {
+        g_active.closeRequested = false;
+        g_acknowledgementReleasePending = false;
+    }
+    LogWarning("Add-on notification close failed");
+}
+
+void ExecuteFocusAction(const Backend& backend, void* product) {
+    if (!backend.focusChoice(product)) return;
+    std::scoped_lock lock(g_mutex);
+    if (g_active.product == product) {
+        g_active.choiceFocused = true;
+    }
+}
+
+void TryOpenNext(const Backend& backend, const QueuedMessage& message) {
+    if (!backend.canOpen()) return;
+    static std::uint64_t lastFailedMessage{};
+    const bool reportFailure = lastFailedMessage != message.id;
+
+    int horizontalAlignment = 1;
+    int verticalAlignment = 1;
+    if (message.position !=
+        NOVAFIX_PLUGIN_NATIVE_NOTIFICATION_POSITION_DEFAULT) {
+        const std::uint32_t index = message.position - 1u;
+        // The games use 1=center, 2=leading/top, 3=trailing/bottom.
+        constexpr int kGridToNative[]{2, 1, 3};
+        horizontalAlignment = kGridToNative[index % 3u];
+        verticalAlignment = kGridToNative[index / 3u];
+    }
+
+    const OpenRequest request{
+        message.mode, message.durationMs, horizontalAlignment,
+        verticalAlignment, message.exclusiveInput};
+    void* const product = backend.open(message.text, request, reportFailure);
+    if (!product) {
+        lastFailedMessage = message.id;
+        return;
+    }
+
+    std::scoped_lock lock(g_mutex);
+    if (!g_queue.empty() && g_queue.front().id == message.id) {
+        g_queue.pop_front();
+    }
+    g_active = {product, message.mode, message.durationMs,
+                GetTickCount64(), false, false, false};
+    g_hasActiveNotification.store(true, std::memory_order_relaxed);
+    g_movementBlocked.store(message.exclusiveInput, std::memory_order_release);
+    g_gameplayInputBlocked.store(
+        message.mode == NOVAFIX_PLUGIN_NATIVE_NOTIFICATION_ACKNOWLEDGE,
+        std::memory_order_release);
+}
+
 std::uint32_t NOVAFIX_PLUGIN_CALL EnqueueFromService(
     void*, const char* utf8Text,
     const NovaFixPluginNativeNotificationOptions* options) {
@@ -195,6 +302,8 @@ std::uint32_t NOVAFIX_PLUGIN_CALL EnqueueFromService(
 }
 
 } // namespace
+
+std::atomic_bool g_hasActiveNotification{false};
 
 void Configure(bool supported, bool inlineGlyphsSupported) {
     std::scoped_lock lock(g_mutex);
@@ -212,6 +321,7 @@ void Configure(bool supported, bool inlineGlyphsSupported) {
         g_backend = {};
         g_queue.clear();
         g_active = {};
+        g_hasActiveNotification.store(false, std::memory_order_relaxed);
         g_acknowledgementReleasePending = false;
         g_pumpNeeded.store(false, std::memory_order_release);
         g_movementBlocked.store(false, std::memory_order_release);
@@ -236,8 +346,6 @@ uint32_t QueueEx(const char* utf8Text,
     if (!CopyOptions(options, &copiedOptions) ||
         (copiedOptions.flags &
          ~NOVAFIX_PLUGIN_NATIVE_MESSAGE_EXCLUSIVE_INPUT) != 0u ||
-        (copiedOptions.flags &
-         NOVAFIX_PLUGIN_NATIVE_MESSAGE_EXCLUSIVE_INPUT) == 0u ||
         copiedOptions.delayMs > kMaximumTimeMs ||
         copiedOptions.durationMs > kMaximumTimeMs) {
         return NOVAFIX_PLUGIN_RESULT_INVALID_ARGUMENT;
@@ -249,8 +357,11 @@ uint32_t QueueEx(const char* utf8Text,
             : NovaFixPlugin_MakeTimedNotificationOptions(
                   copiedOptions.durationMs);
     translated.delayMs = copiedOptions.delayMs;
-    // Legacy timed messages may still request exclusive input.
-    return EnqueueCopied(utf8Text, translated, true);
+    const bool exclusiveInput =
+        copiedOptions.durationMs == 0u ||
+        (copiedOptions.flags &
+         NOVAFIX_PLUGIN_NATIVE_MESSAGE_EXCLUSIVE_INPUT) != 0u;
+    return EnqueueCopied(utf8Text, translated, exclusiveInput);
 }
 
 uint32_t Enqueue(
@@ -282,126 +393,37 @@ const NovaFixPluginNativeNotificationService* Service() {
     return &g_service;
 }
 
+void SetDedicatedPumpActive(bool active) noexcept {
+    g_dedicatedPumpActive.store(active, std::memory_order_release);
+}
+
+bool NeedsFallbackPump() noexcept {
+    return g_pumpNeeded.load(std::memory_order_acquire) &&
+        !g_dedicatedPumpActive.load(std::memory_order_acquire);
+}
+
 void Pump() {
-    // Hot LR UI path; avoid clock and synchronization work when idle
+    // Hot LR UI path; avoid clock and synchronization work when idle.
     if (!g_pumpNeeded.load(std::memory_order_acquire)) return;
     if (g_pumping.test_and_set(std::memory_order_acquire)) return;
     struct Guard {
         ~Guard() { g_pumping.clear(std::memory_order_release); }
     } guard;
 
-    const ULONGLONG now = GetTickCount64();
-    const bool acknowledgementPressed = AcknowledgementPressed();
-    Backend backend;
-    QueuedMessage message;
-    void* productToClose{};
-    void* productToFocus{};
-    {
-        std::scoped_lock lock(g_mutex);
-        backend = g_backend;
-        if (!g_supported || !backend.canOpen || !backend.open ||
-            !backend.close) {
-            return;
-        }
-        if (!g_active.product && g_acknowledgementReleasePending) {
-            if (acknowledgementPressed) return;
-            g_acknowledgementReleasePending = false;
-            g_gameplayInputBlocked.store(false, std::memory_order_release);
-        }
-        if (g_active.product && !g_active.closeRequested &&
-            g_active.durationMs != 0u &&
-            now - g_active.openedAt >= g_active.durationMs) {
-            productToClose = g_active.product;
-            g_active.closeRequested = true;
-        }
-        if (g_active.product && !g_active.closeRequested &&
-            g_active.mode ==
-                NOVAFIX_PLUGIN_NATIVE_NOTIFICATION_ACKNOWLEDGE) {
-            if (!g_active.choiceFocused && backend.focusChoice) {
-                productToFocus = g_active.product;
-            }
-            if (!acknowledgementPressed) {
-                g_active.acknowledgementArmed = true;
-            } else if (g_active.acknowledgementArmed) {
-                productToClose = g_active.product;
-                g_active.closeRequested = true;
-                g_acknowledgementReleasePending = true;
-            }
-        }
-        if (!productToClose && !productToFocus) {
-            if (g_active.product) {
-                return;
-            }
-            if (g_queue.empty()) {
-                g_pumpNeeded.store(false, std::memory_order_release);
-                return;
-            }
-            if (now - g_lastClosedAt < kCloseSettleMs) {
-                return;
-            }
-            if (now - g_queue.front().queuedAt < g_queue.front().delayMs) {
-                return;
-            }
-            message = g_queue.front();
-        }
-    }
-
-    if (productToClose) {
-        if (!backend.close(productToClose)) {
-            std::scoped_lock lock(g_mutex);
-            if (g_active.product == productToClose) {
-                g_active.closeRequested = false;
-                g_acknowledgementReleasePending = false;
-            }
-            LogWarning("Add-on notification close failed");
-        }
-        return;
-    }
-    if (productToFocus) {
-        const bool focused = backend.focusChoice(productToFocus);
-        std::scoped_lock lock(g_mutex);
-        if (focused && g_active.product == productToFocus) {
-            g_active.choiceFocused = true;
-        }
-        return;
-    }
-    if (!backend.canOpen()) return;
-    static std::uint64_t lastFailedMessage{};
-    const bool reportFailure = lastFailedMessage != message.id;
-    int horizontalAlignment = 1;
-    int verticalAlignment = 1;
-    if (message.position !=
-        NOVAFIX_PLUGIN_NATIVE_NOTIFICATION_POSITION_DEFAULT) {
-        const std::uint32_t index = message.position - 1u;
-        horizontalAlignment = static_cast<int>(index % 3u) + 1;
-        verticalAlignment = static_cast<int>(index / 3u) + 1;
-        // The games use 1=center, 2=leading/top, 3=trailing/bottom.
-        constexpr int kGridToNative[]{2, 1, 3};
-        horizontalAlignment = kGridToNative[horizontalAlignment - 1];
-        verticalAlignment = kGridToNative[verticalAlignment - 1];
-    }
-    const OpenRequest request{
-        message.mode, message.durationMs, horizontalAlignment,
-        verticalAlignment, message.exclusiveInput};
-    void* const product = backend.open(
-        message.text, request, reportFailure);
-    if (!product) {
-        lastFailedMessage = message.id;
-        return;
-    }
-
-    {
-        std::scoped_lock lock(g_mutex);
-        if (!g_queue.empty() && g_queue.front().id == message.id) {
-            g_queue.pop_front();
-        }
-        g_active = {product, message.mode, message.durationMs,
-                    GetTickCount64(), false, false, false};
-        g_movementBlocked.store(
-            message.exclusiveInput, std::memory_order_release);
-        g_gameplayInputBlocked.store(
-            message.mode == NOVAFIX_PLUGIN_NATIVE_NOTIFICATION_ACKNOWLEDGE,
-            std::memory_order_release);
+    const PumpPlan plan = PlanNextPumpStep(
+        GetTickCount64(), AcknowledgementPressed());
+    switch (plan.action) {
+    case PumpAction::Close:
+        ExecuteCloseAction(plan.backend, plan.product);
+        break;
+    case PumpAction::Focus:
+        ExecuteFocusAction(plan.backend, plan.product);
+        break;
+    case PumpAction::Open:
+        TryOpenNext(plan.backend, plan.message);
+        break;
+    case PumpAction::None:
+        break;
     }
 }
 
@@ -413,6 +435,7 @@ void NotifyClosed(void* product) {
         g_active.mode == NOVAFIX_PLUGIN_NATIVE_NOTIFICATION_ACKNOWLEDGE &&
         g_acknowledgementReleasePending;
     g_active = {};
+    g_hasActiveNotification.store(false, std::memory_order_relaxed);
     g_movementBlocked.store(false, std::memory_order_release);
     if (!keepInputBlocked) {
         g_gameplayInputBlocked.store(false, std::memory_order_release);

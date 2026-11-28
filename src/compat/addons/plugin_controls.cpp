@@ -1,9 +1,10 @@
 #include "compat/addons/plugin_controls.h"
 #include "compat/addons/plugin_descriptor.h"
-#include "compat/addons/plugin_services.h"
+#include "compat/addons/native_notifications.h"
 
 #include "common/guarded_call.h"
 #include "diagnostics/log.h"
+#include "novafix/plugin.hpp"
 
 #include <algorithm>
 #include <array>
@@ -13,11 +14,127 @@
 #include <cstdint>
 #include <iterator>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
+// Plugin C/C++ ABI contract assertions (32-bit x86 host).
+static_assert(sizeof(void*) == 4u);
+static_assert(offsetof(NovaFixPluginNativeMenuItem, userData) == 28u);
+static_assert(sizeof(NovaFixPluginNativeMenuItem) == 32u);
+static_assert(offsetof(NovaFixPluginNativeMenu, items) == 20u);
+static_assert(sizeof(NovaFixPluginNativeMenu) == 24u);
+static_assert(offsetof(NovaFixPluginControl, extensions) == 56u);
+static_assert(offsetof(NovaFixPluginDescriptor, author) == 40u);
+static_assert(offsetof(NovaFixPluginHost, hostContext) == 28u);
+static_assert(sizeof(NovaFixPluginControl) == 60u);
+static_assert(sizeof(NovaFixPluginDescriptor) == 76u);
+static_assert(sizeof(NovaFixPluginHost) == 36u);
+static_assert(sizeof(NovaFixPluginExtension) == 16u);
+static_assert(sizeof(NovaFixPluginControlStateExtension) == 24u);
+static_assert(sizeof(NovaFixPluginStatusTextExtension) == 28u);
+static_assert(sizeof(NovaFixPluginColorExtension) == 32u);
+static_assert(sizeof(NovaFixPluginPresentationExtension) == 20u);
+static_assert(sizeof(NovaFixPluginValueDisplayExtension) == 28u);
+static_assert(sizeof(NovaFixPluginServiceHeader) == 8u);
+static_assert(sizeof(NovaFixPluginLogService) == 16u);
+static_assert(offsetof(NovaFixPluginNativeNotificationOptions, position) == 20u);
+static_assert(sizeof(NovaFixPluginNativeNotificationOptions) == 24u);
+static_assert(sizeof(NovaFixPluginNativeNotificationService) == 20u);
+static_assert(std::is_trivially_copyable_v<NovaFixPluginControl>);
+static_assert(std::is_trivially_copyable_v<NovaFixPluginDescriptor>);
+static_assert(std::is_trivially_copyable_v<NovaFixPluginHost>);
+static_assert(std::is_trivially_copyable_v<NovaFixPluginNativeNotificationOptions>);
+static_assert(std::is_nothrow_constructible_v<
+              novafix::Plugin, const char*, const char*,
+              const NovaFixPluginControl(&)[1], novafix::PluginMetadata>);
+static_assert(std::is_nothrow_constructible_v<
+              novafix::Plugin, const char*, const char*,
+              const novafix::Control(&)[1], novafix::PluginMetadata>);
+
 namespace novafix::compat::plugin_controls {
 namespace {
+
+template <std::size_t Capacity>
+bool CopyPluginLogText(const char* source, std::array<char, Capacity>* output,
+                       bool allowTruncation) {
+    if (!source || !output) return false;
+    DWORD exceptionCode{};
+    return guarded_call::ResultOr<bool>([&] {
+        for (std::size_t index = 0u; index < Capacity; ++index) {
+            const char value = source[index];
+            (*output)[index] = value == '\r' || value == '\n' ? ' ' : value;
+            if (value == '\0') return true;
+        }
+        (*output)[Capacity - 1u] = '\0';
+        return allowTruncation;
+    }, false, &exceptionCode);
+}
+
+LogLevel CoreLogLevel(std::uint32_t level) {
+    switch (level) {
+    case NOVAFIX_PLUGIN_LOG_DEBUG: return LogLevel::Debug;
+    case NOVAFIX_PLUGIN_LOG_INFO: return LogLevel::Info;
+    case NOVAFIX_PLUGIN_LOG_WARNING: return LogLevel::Warning;
+    case NOVAFIX_PLUGIN_LOG_ERROR: return LogLevel::Error;
+    default: return LogLevel::Off;
+    }
+}
+
+std::uint32_t NOVAFIX_PLUGIN_CALL WritePluginLog(
+    void*, std::uint32_t level, const char* pluginId,
+    const char* utf8Message) {
+    const LogLevel coreLevel = CoreLogLevel(level);
+    if (coreLevel == LogLevel::Off || !pluginId || !utf8Message) {
+        return NOVAFIX_PLUGIN_RESULT_INVALID_ARGUMENT;
+    }
+
+    std::array<char, NOVAFIX_PLUGIN_MAX_ID_BYTES + 1u> id{};
+    std::array<char, NOVAFIX_PLUGIN_MAX_LOG_MESSAGE_BYTES + 1u> message{};
+    if (!CopyPluginLogText(pluginId, &id, false) ||
+        !CopyPluginLogText(utf8Message, &message, true) ||
+        id[0] == '\0' || message[0] == '\0') {
+        return NOVAFIX_PLUGIN_RESULT_INVALID_ARGUMENT;
+    }
+
+    LogMessage(coreLevel, "[Add-on:%s] %s", id.data(), message.data());
+    return NOVAFIX_PLUGIN_RESULT_ACCEPTED;
+}
+
+const NovaFixPluginLogService kLogService{
+    {sizeof(NovaFixPluginLogService), NOVAFIX_PLUGIN_LOG_SERVICE_VERSION},
+    nullptr, &WritePluginLog};
+
+bool ServiceIdEquals(const char* candidate, std::string_view expected) {
+    if (!candidate) return false;
+    DWORD exceptionCode{};
+    return guarded_call::ResultOr<bool>([&] {
+        for (std::size_t index = 0u; index <= expected.size(); ++index) {
+            if (candidate[index] !=
+                (index == expected.size() ? '\0' : expected[index])) {
+                return false;
+            }
+        }
+        return true;
+    }, false, &exceptionCode);
+}
+
+const void* NOVAFIX_PLUGIN_CALL GetPluginService(
+    void*, const char* serviceId, std::uint32_t minimumVersion) {
+    if (minimumVersion <= kLogService.header.version &&
+        ServiceIdEquals(serviceId, NOVAFIX_PLUGIN_SERVICE_LOG)) {
+        return &kLogService;
+    }
+    const NovaFixPluginNativeNotificationService* const notifications =
+        native_notifications::Service();
+    if (notifications &&
+        minimumVersion <= notifications->header.version &&
+        ServiceIdEquals(
+            serviceId, NOVAFIX_PLUGIN_SERVICE_NATIVE_NOTIFICATIONS)) {
+        return notifications;
+    }
+    return nullptr;
+}
 
 std::vector<Plugin> g_plugins;
 bool g_hasNativeMenus{};
@@ -27,94 +144,7 @@ NovaFixPluginHost g_host{
     sizeof(NovaFixPluginHost), NOVAFIX_PLUGIN_API_VERSION,
     NOVAFIX_PLUGIN_GAME_UNKNOWN, g_hostGameName.c_str(),
     g_hostVersion.c_str(), nullptr, nullptr, nullptr,
-    &plugin_services::GetService};
-
-bool TryQuery(NovaFixPluginQueryFn query,
-              const NovaFixPluginDescriptor** descriptor,
-              DWORD* exceptionCode) noexcept {
-    if (!query || !descriptor || !exceptionCode) return false;
-    return guarded_call::Run([&] {
-        *descriptor = query(&g_host);
-    }, exceptionCode);
-}
-
-bool TryRead(NovaFixPluginReadValueFn callback, void* userData, float* value,
-             DWORD* exceptionCode) noexcept {
-    if (!callback || !value || !exceptionCode) return false;
-    return guarded_call::Run([&] {
-        *value = callback(userData);
-    }, exceptionCode);
-}
-
-bool TryWrite(NovaFixPluginWriteValueFn callback, void* userData, float value,
-              DWORD* exceptionCode) noexcept {
-    if (!callback || !exceptionCode) return false;
-    return guarded_call::Run([&] {
-        callback(userData, value);
-    }, exceptionCode);
-}
-
-bool TryActivateControl(NovaFixPluginActivateControlFn callback,
-                        void* userData, DWORD* exceptionCode) noexcept {
-    if (!callback || !exceptionCode) return false;
-    return guarded_call::Run([&] {
-        callback(userData);
-    }, exceptionCode);
-}
-
-bool TryReadControlState(NovaFixPluginReadControlStateFn callback,
-                         void* userData, std::uint32_t* state,
-                         DWORD* exceptionCode) noexcept {
-    if (!callback || !state || !exceptionCode) return false;
-    return guarded_call::Run([&] {
-        *state = callback(userData);
-    }, exceptionCode);
-}
-
-bool TryReadText(NovaFixPluginReadTextFn callback, void* userData,
-                 char* output, std::uint32_t capacity,
-                 std::uint32_t* length, DWORD* exceptionCode) noexcept {
-    if (!callback || !output || !capacity || !length || !exceptionCode) {
-        return false;
-    }
-    return guarded_call::Run([&] {
-        *length = callback(userData, output, capacity);
-    }, exceptionCode);
-}
-
-bool TryReadColor(NovaFixPluginReadColorFn callback, void* userData,
-                  NovaFixPluginColor* value,
-                  DWORD* exceptionCode) noexcept {
-    if (!callback || !value || !exceptionCode) return false;
-    return guarded_call::Run([&] {
-        callback(userData, value);
-    }, exceptionCode);
-}
-
-bool TryWriteColor(NovaFixPluginWriteColorFn callback, void* userData,
-                   const NovaFixPluginColor* value,
-                   DWORD* exceptionCode) noexcept {
-    if (!callback || !value || !exceptionCode) return false;
-    return guarded_call::Run([&] {
-        callback(userData, value);
-    }, exceptionCode);
-}
-
-bool TryReadMenuState(NovaFixPluginReadMenuStateFn callback, void* userData,
-                      uint32_t* state, DWORD* exceptionCode) noexcept {
-    if (!callback || !state || !exceptionCode) return false;
-    return guarded_call::Run([&] {
-        *state = callback(userData);
-    }, exceptionCode);
-}
-
-bool TryActivateMenuItem(NovaFixPluginActivateMenuItemFn callback,
-                         void* userData, DWORD* exceptionCode) noexcept {
-    if (!callback || !exceptionCode) return false;
-    return guarded_call::Run([&] {
-        callback(userData);
-    }, exceptionCode);
-}
+    &GetPluginService};
 
 FARPROC NamedExport(HMODULE module, const char* name,
                     const char* decoratedName) {
@@ -125,26 +155,13 @@ FARPROC NamedExport(HMODULE module, const char* name,
     return query;
 }
 
-void MarkCallbackFailed(const Plugin& plugin, const Control& control,
-                        const char* operation, DWORD exceptionCode) {
-    if (control.callbackFailed) return;
-    control.callbackFailed = true;
-    if (exceptionCode) {
-        LogWarning("Add-on UI callback disabled: addon=%s control=%s operation=%s "
-            "exception=0x%08lX",
-            plugin.id.c_str(), control.id.c_str(), operation, exceptionCode);
-    } else {
-        LogWarning("Add-on UI callback disabled: addon=%s control=%s operation=%s "
-            "reason=invalid value",
-            plugin.id.c_str(), control.id.c_str(), operation);
-    }
-}
+using plugin_descriptor::IsNormalizedColor;
 
-void MarkSpecialCallbackFailed(const Plugin& plugin, const Control& control,
-                               bool* failed, const char* operation,
+void MarkControlCallbackFailed(const Plugin& plugin, const Control& control,
+                               bool& failed, const char* operation,
                                DWORD exceptionCode) {
-    if (!failed || *failed) return;
-    *failed = true;
+    if (failed) return;
+    failed = true;
     if (exceptionCode) {
         LogWarning("Add-on UI callback disabled: addon=%s control=%s operation=%s exception=0x%08lX",
                    plugin.id.c_str(), control.id.c_str(), operation,
@@ -181,7 +198,7 @@ void ConfigureHost(NovaFixPluginGame game, const char* gameName,
     g_host.showNativeMessage = showNativeMessage;
     g_host.showNativeMessageEx = showNativeMessageEx;
     g_host.hostContext = nullptr;
-    g_host.getService = &plugin_services::GetService;
+    g_host.getService = &GetPluginService;
 }
 
 bool Discover(HMODULE module, std::wstring_view source) {
@@ -196,8 +213,9 @@ bool Discover(HMODULE module, std::wstring_view source) {
     const FARPROC queryAddress = NamedExport(
         module, NOVAFIX_PLUGIN_QUERY_EXPORT, "_NovaFixPlugin_Query");
     if (!queryAddress) return false;
-    if (!TryQuery(reinterpret_cast<NovaFixPluginQueryFn>(queryAddress),
-                  &descriptorAddress, &exceptionCode)) {
+    const auto queryFn = reinterpret_cast<NovaFixPluginQueryFn>(queryAddress);
+    if (!guarded_call::Run([&] { descriptorAddress = queryFn(&g_host); },
+                           &exceptionCode)) {
         const std::wstring sourceText(source);
         LogWarning("Add-on UI query failed: source=%ls exception=0x%08lX",
             sourceText.c_str(), exceptionCode);
@@ -253,9 +271,11 @@ bool ReadValue(const Plugin& plugin, const Control& control, float* value) {
     }
     DWORD exceptionCode = 0;
     float result = 0.0f;
-    if (!TryRead(control.readValue, control.userData, &result, &exceptionCode) ||
+    if (!guarded_call::Run([&] { result = control.readValue(control.userData); },
+                           &exceptionCode) ||
         !std::isfinite(result)) {
-        MarkCallbackFailed(plugin, control, "read", exceptionCode);
+        MarkControlCallbackFailed(
+            plugin, control, control.callbackFailed, "read", exceptionCode);
         return false;
     }
     *value = result;
@@ -268,8 +288,10 @@ bool WriteValue(const Plugin& plugin, const Control& control, float value) {
         return false;
     }
     DWORD exceptionCode = 0;
-    if (!TryWrite(control.writeValue, control.userData, value, &exceptionCode)) {
-        MarkCallbackFailed(plugin, control, "write", exceptionCode);
+    if (!guarded_call::Run([&] { control.writeValue(control.userData, value); },
+                           &exceptionCode)) {
+        MarkControlCallbackFailed(
+            plugin, control, control.callbackFailed, "write", exceptionCode);
         return false;
     }
     return true;
@@ -280,9 +302,10 @@ bool ActivateControl(const Plugin& plugin, const Control& control) {
         return false;
     }
     DWORD exceptionCode = 0;
-    if (!TryActivateControl(control.activate, control.userData,
-                            &exceptionCode)) {
-        MarkCallbackFailed(plugin, control, "activate", exceptionCode);
+    if (!guarded_call::Run([&] { control.activate(control.userData); },
+                           &exceptionCode)) {
+        MarkControlCallbackFailed(
+            plugin, control, control.callbackFailed, "activate", exceptionCode);
         return false;
     }
     return true;
@@ -292,6 +315,7 @@ uint32_t ReadControlState(const Plugin& plugin, const Control& control) {
     constexpr std::uint32_t kDefault =
         NOVAFIX_PLUGIN_CONTROL_STATE_VISIBLE |
         NOVAFIX_PLUGIN_CONTROL_STATE_ENABLED;
+    if (!control.available) return NOVAFIX_PLUGIN_CONTROL_STATE_VISIBLE;
     if (!control.readState) return kDefault;
     if (control.stateCallbackFailed) {
         return NOVAFIX_PLUGIN_CONTROL_STATE_VISIBLE;
@@ -299,11 +323,12 @@ uint32_t ReadControlState(const Plugin& plugin, const Control& control) {
 
     DWORD exceptionCode{};
     std::uint32_t state{};
-    if (!TryReadControlState(control.readState, control.stateUserData, &state,
-                             &exceptionCode)) {
-        MarkSpecialCallbackFailed(plugin, control,
-                                  &control.stateCallbackFailed,
-                                  "read-state", exceptionCode);
+    if (!guarded_call::Run(
+            [&] { state = control.readState(control.stateUserData); },
+            &exceptionCode)) {
+        MarkControlCallbackFailed(
+            plugin, control, control.stateCallbackFailed,
+            "read-state", exceptionCode);
         return NOVAFIX_PLUGIN_CONTROL_STATE_VISIBLE;
     }
     return state & (NOVAFIX_PLUGIN_CONTROL_STATE_VISIBLE |
@@ -330,11 +355,13 @@ bool ReadText(const Plugin& plugin, const Control& control,
     std::array<char, kCapacity> buffer{};
     std::uint32_t length{};
     DWORD exceptionCode{};
-    if (!TryReadText(control.readText, control.textUserData, buffer.data(),
-                     kCapacity, &length, &exceptionCode)) {
-        MarkSpecialCallbackFailed(plugin, control,
-                                  &control.textCallbackFailed,
-                                  "read-text", exceptionCode);
+    if (!guarded_call::Run([&] {
+            length = control.readText(
+                control.textUserData, buffer.data(), kCapacity);
+        }, &exceptionCode)) {
+        MarkControlCallbackFailed(
+            plugin, control, control.textCallbackFailed,
+            "read-text", exceptionCode);
         return false;
     }
     length = std::min(length, kCapacity - 1u);
@@ -359,17 +386,13 @@ bool ReadColor(const Plugin& plugin, const Control& control,
     }
     DWORD exceptionCode{};
     NovaFixPluginColor result{};
-    if (!TryReadColor(control.readColor, control.colorUserData, &result,
-                      &exceptionCode) ||
-        !std::isfinite(result.red) || !std::isfinite(result.green) ||
-        !std::isfinite(result.blue) || !std::isfinite(result.alpha) ||
-        result.red < 0.0f || result.red > 1.0f ||
-        result.green < 0.0f || result.green > 1.0f ||
-        result.blue < 0.0f || result.blue > 1.0f ||
-        result.alpha < 0.0f || result.alpha > 1.0f) {
-        MarkSpecialCallbackFailed(plugin, control,
-                                  &control.colorCallbackFailed,
-                                  "read-color", exceptionCode);
+    if (!guarded_call::Run(
+            [&] { control.readColor(control.colorUserData, &result); },
+            &exceptionCode) ||
+        !IsNormalizedColor(result)) {
+        MarkControlCallbackFailed(
+            plugin, control, control.colorCallbackFailed,
+            "read-color", exceptionCode);
         return false;
     }
     *value = result;
@@ -379,20 +402,16 @@ bool ReadColor(const Plugin& plugin, const Control& control,
 bool WriteColor(const Plugin& plugin, const Control& control,
                 const NovaFixPluginColor& value) {
     if (!control.available || !control.writeColor ||
-        control.colorCallbackFailed || !std::isfinite(value.red) ||
-        !std::isfinite(value.green) || !std::isfinite(value.blue) ||
-        !std::isfinite(value.alpha) || value.red < 0.0f ||
-        value.red > 1.0f || value.green < 0.0f || value.green > 1.0f ||
-        value.blue < 0.0f || value.blue > 1.0f || value.alpha < 0.0f ||
-        value.alpha > 1.0f) {
+        control.colorCallbackFailed || !IsNormalizedColor(value)) {
         return false;
     }
     DWORD exceptionCode{};
-    if (!TryWriteColor(control.writeColor, control.colorUserData, &value,
-                       &exceptionCode)) {
-        MarkSpecialCallbackFailed(plugin, control,
-                                  &control.colorCallbackFailed,
-                                  "write-color", exceptionCode);
+    if (!guarded_call::Run(
+            [&] { control.writeColor(control.colorUserData, &value); },
+            &exceptionCode)) {
+        MarkControlCallbackFailed(
+            plugin, control, control.colorCallbackFailed,
+            "write-color", exceptionCode);
         return false;
     }
     return true;
@@ -407,8 +426,8 @@ bool ReadMenuState(const Plugin& plugin, const NativeMenuItem& item,
     }
     DWORD exceptionCode = 0;
     uint32_t result = 0;
-    if (!TryReadMenuState(item.readState, item.userData, &result,
-                          &exceptionCode)) {
+    if (!guarded_call::Run([&] { result = item.readState(item.userData); },
+                           &exceptionCode)) {
         MarkMenuCallbackFailed(plugin, item, "read", exceptionCode);
         return false;
     }
@@ -419,7 +438,8 @@ bool ReadMenuState(const Plugin& plugin, const NativeMenuItem& item,
 bool ActivateMenuItem(const Plugin& plugin, const NativeMenuItem& item) {
     if (!item.available || item.callbackFailed || !item.activate) return false;
     DWORD exceptionCode = 0;
-    if (!TryActivateMenuItem(item.activate, item.userData, &exceptionCode)) {
+    if (!guarded_call::Run([&] { item.activate(item.userData); },
+                           &exceptionCode)) {
         MarkMenuCallbackFailed(plugin, item, "activate", exceptionCode);
         return false;
     }

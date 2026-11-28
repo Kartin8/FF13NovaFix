@@ -1,6 +1,6 @@
 #include "compat/addons/plugin_descriptor.h"
-#include "compat/addons/plugin_descriptor_reader.h"
 
+#include "common/module_path.h"
 #include "diagnostics/log.h"
 
 #include <algorithm>
@@ -10,9 +10,132 @@
 #include <cstring>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace novafix::compat::plugin_descriptor {
+namespace reader {
+
+const void* ElementAddress(const void* base, std::uint32_t index,
+                           std::uint32_t stride) {
+    if (!base || !stride ||
+        index > UINTPTR_MAX / static_cast<std::uintptr_t>(stride)) {
+        return nullptr;
+    }
+    const std::uintptr_t address = reinterpret_cast<std::uintptr_t>(base);
+    const std::uintptr_t offset =
+        static_cast<std::uintptr_t>(index) * stride;
+    if (address > UINTPTR_MAX - offset) return nullptr;
+    return reinterpret_cast<const void*>(address + offset);
+}
+
+bool TryCopyNativeMenu(const void* source, std::size_t stride,
+                       NovaFixPluginNativeMenu* destination,
+                       DWORD* exceptionCode) noexcept {
+    if (!exceptionCode) return false;
+    return guarded_call::CopySizedStruct(
+        source, kNativeMenuRequiredSize, destination, exceptionCode, stride);
+}
+
+bool TryCopyNativeMenuItem(const void* source, std::size_t stride,
+                           NovaFixPluginNativeMenuItem* destination,
+                           DWORD* exceptionCode) noexcept {
+    if (!exceptionCode) return false;
+    return guarded_call::CopySizedStruct(
+        source, kNativeMenuItemRequiredSize, destination, exceptionCode, stride);
+}
+
+bool TryCopyControl(const void* source, std::size_t stride,
+                    NovaFixPluginControl* destination,
+                    DWORD* exceptionCode) noexcept {
+    if (!exceptionCode) return false;
+    return guarded_call::CopySizedStruct(
+        source, kControlRequiredSize, destination, exceptionCode, stride);
+}
+
+bool TryCopyExtensionHeader(const NovaFixPluginExtension* source,
+                            NovaFixPluginExtension* destination,
+                            DWORD* exceptionCode) noexcept {
+    if (!exceptionCode) return false;
+    return guarded_call::CopySizedStruct(
+        source, kExtensionHeaderV1Size, destination, exceptionCode);
+}
+
+bool TryCopyTextPointer(const char* const* source, std::uint32_t index,
+                        const char** destination,
+                        DWORD* exceptionCode) noexcept {
+    if (!source || !destination || !exceptionCode) return false;
+    return guarded_call::Run([&] {
+        *destination = source[index];
+    }, exceptionCode);
+}
+
 namespace {
+
+bool TryCopyText(const char* source, char* destination,
+                 std::size_t capacity, std::size_t* length,
+                 bool* truncated, DWORD* exceptionCode) noexcept {
+    if (!source || !destination || capacity < 2u || !length ||
+        !truncated || !exceptionCode) {
+        return false;
+    }
+    return guarded_call::ResultOr<bool>([&] {
+        for (std::size_t index = 0u; index + 1u < capacity; ++index) {
+            destination[index] = source[index];
+            if (source[index] == '\0') {
+                *length = index;
+                *truncated = false;
+                return true;
+            }
+        }
+        destination[capacity - 1u] = '\0';
+        *length = capacity - 1u;
+        *truncated = true;
+        return true;
+    }, false, exceptionCode);
+}
+
+} // namespace
+
+bool CopyText(const char* source, std::size_t maximum,
+              std::string_view fallback, std::string* output,
+              bool* truncated) {
+    if (!output) return false;
+    if (!source) {
+        output->assign(fallback);
+        if (truncated) *truncated = false;
+        return true;
+    }
+
+    char stackBuffer[NOVAFIX_PLUGIN_MAX_DESCRIPTION_BYTES + 1u];
+    std::vector<char> heapBuffer;
+    char* buffer = stackBuffer;
+    const std::size_t capacity = maximum + 1u;
+    if (capacity > sizeof(stackBuffer)) {
+        heapBuffer.resize(capacity);
+        buffer = heapBuffer.data();
+    }
+
+    std::size_t length = 0u;
+    bool wasTruncated = false;
+    DWORD exceptionCode = 0;
+    if (!TryCopyText(source, buffer, capacity, &length,
+                     &wasTruncated, &exceptionCode)) {
+        output->assign(fallback);
+        if (truncated) *truncated = false;
+        return false;
+    }
+    output->assign(buffer, length);
+    if (output->empty()) output->assign(fallback);
+    if (truncated) *truncated = wasTruncated;
+    return true;
+}
+
+} // namespace reader
+
+namespace {
+
+constexpr std::size_t kDescriptorRequiredSize =
+    offsetof(NovaFixPluginDescriptor, nativeMenuCount);
 
 using reader::CopyText;
 using reader::ElementAddress;
@@ -30,38 +153,13 @@ constexpr std::uint32_t kMaxNativeMenuItems =
     NOVAFIX_PLUGIN_MAX_NATIVE_MENU_ITEMS;
 
 std::string SourceName(std::wstring_view source) {
-    const std::size_t separator = source.find_last_of(L"\\/");
-    if (separator != std::wstring_view::npos) {
-        source.remove_prefix(separator + 1u);
-    }
-    if (source.empty()) return "Unnamed addon";
-
-    const int required = WideCharToMultiByte(
-        CP_UTF8, WC_ERR_INVALID_CHARS, source.data(),
-        static_cast<int>(source.size()), nullptr, 0, nullptr, nullptr);
-    if (required <= 0) return "Unnamed addon";
-    std::string result(static_cast<std::size_t>(required), '\0');
-    if (WideCharToMultiByte(
-            CP_UTF8, WC_ERR_INVALID_CHARS, source.data(),
-            static_cast<int>(source.size()), result.data(), required,
-            nullptr, nullptr) != required) {
-        return "Unnamed addon";
-    }
-    return result;
+    const std::string name = path::WideToUtf8(path::FileName(source));
+    return name.empty() ? "Unnamed addon" : name;
 }
 
 bool IsKnownNativeMenuType(std::uint32_t type) {
     return type >= NOVAFIX_PLUGIN_NATIVE_MENU_ACTION &&
            type <= NOVAFIX_PLUGIN_NATIVE_MENU_SUBMENU;
-}
-
-bool IsNormalizedColor(const NovaFixPluginColor& color) {
-    return std::isfinite(color.red) && std::isfinite(color.green) &&
-           std::isfinite(color.blue) && std::isfinite(color.alpha) &&
-           color.red >= 0.0f && color.red <= 1.0f &&
-           color.green >= 0.0f && color.green <= 1.0f &&
-           color.blue >= 0.0f && color.blue <= 1.0f &&
-           color.alpha >= 0.0f && color.alpha <= 1.0f;
 }
 
 bool CopyNativeMenuItem(const void* address, std::uint32_t stride,
@@ -189,6 +287,14 @@ bool CopyNativeMenu(const void* address, std::uint32_t stride,
 
 } // namespace
 
+bool CopyDescriptor(const NovaFixPluginDescriptor* source,
+                    NovaFixPluginDescriptor* destination,
+                    DWORD* exceptionCode) noexcept {
+    if (!exceptionCode) return false;
+    return guarded_call::CopySizedStruct(
+        source, kDescriptorRequiredSize, destination, exceptionCode);
+}
+
 void ReadIdentity(const NovaFixPluginDescriptor& descriptor,
                   std::wstring_view source, std::size_t fallbackIndex,
                   plugin_controls::Plugin& plugin) {
@@ -210,11 +316,8 @@ void ReadIdentity(const NovaFixPluginDescriptor& descriptor,
         CopyText(descriptor.website, kMaxDescriptionLength, {},
                  &plugin.website);
     const NovaFixPluginColor headerColor = descriptor.headerColor;
-    const auto colorSpecified = [](const NovaFixPluginColor& color) {
-        return color.red != 0.0f || color.green != 0.0f ||
-               color.blue != 0.0f || color.alpha != 0.0f;
-    };
-    const bool colorRequested = colorSpecified(headerColor);
+    // ABI contract: alpha zero keeps the default header color.
+    const bool colorRequested = headerColor.alpha != 0.0f;
     if (colorRequested && IsNormalizedColor(headerColor)) {
         plugin.headerColor = headerColor;
         plugin.hasHeaderColor = true;

@@ -2,7 +2,6 @@
 
 #include "diagnostics/log.h"
 #include "common/module_path.h"
-#include "compat/addons/addon_directories.h"
 #include "compat/addons/addon_storage.h"
 #include "compat/compatibility.h"
 #include "compat/addons/plugin_controls.h"
@@ -32,49 +31,24 @@ struct FileIdentity {
     bool valid{};
 };
 
-enum class Status {
-    Loaded,
-    AlreadyLoaded,
-    SkippedDuplicate,
-    SkippedReserved,
-    SkippedCompetingFix,
-    Failed,
-};
-
-struct Report {
-    std::wstring directory;
-    unsigned loaded{};
-    unsigned skipped{};
-    unsigned failed{};
-};
-
 INIT_ONCE g_loadOnce = INIT_ONCE_STATIC_INIT;
-Report g_report;
+unsigned g_loadedCount{};
 std::atomic_bool g_reuseExistingDirectory{false};
 
-HMODULE OwnModule() {
-    HMODULE module = nullptr;
-    GetModuleHandleExW(
-        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
-            GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-        reinterpret_cast<LPCWSTR>(&g_loadOnce), &module);
-    return module;
-}
+struct AddonDirectorySelection {
+    std::size_t primaryIndex{};
+    bool createPrimary{};
+};
 
-std::wstring Join(std::wstring_view left, std::wstring_view right) {
-    if (left.empty()) return std::wstring(right);
-    std::wstring result(left);
-    if (result.back() != L'\\' && result.back() != L'/') result.push_back(L'\\');
-    result.append(right);
-    return result;
-}
-
-bool HasLoadableExtension(std::wstring_view name) {
-    const size_t dot = name.find_last_of(L'.');
-    if (dot == std::wstring_view::npos) return false;
-    const std::wstring extension(name.substr(dot));
-    return _wcsicmp(extension.c_str(), L".dll") == 0 ||
-           _wcsicmp(extension.c_str(), L".asi") == 0;
+AddonDirectorySelection ResolveAddonDirectorySelection(
+    bool reuseExisting,
+    const std::array<bool, kAddonDirectoryNames.size()>& existing) {
+    if (reuseExisting) {
+        for (std::size_t index = 0; index < existing.size(); ++index) {
+            if (existing[index]) return {index, false};
+        }
+    }
+    return {0u, !existing[0]};
 }
 
 bool IsReservedRenderer(std::wstring_view relativePath) {
@@ -92,7 +66,7 @@ void Collect(const std::wstring& directory, const std::wstring& relative,
              std::wstring_view directoryName, size_t directoryIndex,
              std::vector<Candidate>* output) {
     if (!output) return;
-    const std::wstring pattern = Join(directory, L"*");
+    const std::wstring pattern = path::Join(directory, L"*");
     WIN32_FIND_DATAW data{};
     HANDLE search = FindFirstFileW(pattern.c_str(), &data);
     if (search == INVALID_HANDLE_VALUE) return;
@@ -100,9 +74,9 @@ void Collect(const std::wstring& directory, const std::wstring& relative,
     do {
         const std::wstring_view name(data.cFileName);
         if (name == L"." || name == L"..") continue;
-        const std::wstring pathName = Join(directory, name);
+        const std::wstring pathName = path::Join(directory, name);
         const std::wstring relativeName = relative.empty()
-            ? std::wstring(name) : Join(relative, name);
+            ? std::wstring(name) : path::Join(relative, name);
         if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
             // Do not recurse into reparse points; they may escape the add-on tree or form cycles
             if (!(data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
@@ -111,10 +85,10 @@ void Collect(const std::wstring& directory, const std::wstring& relative,
             }
             continue;
         }
-        if (HasLoadableExtension(name)) {
+        if (HasLoadableModuleExtension(name)) {
             output->push_back({
                 pathName,
-                Join(directoryName, relativeName),
+                path::Join(directoryName, relativeName),
                 relativeName,
                 directoryIndex,
             });
@@ -143,30 +117,65 @@ bool SameIdentity(const FileIdentity& left, const FileIdentity& right) {
            left.indexHigh == right.indexHigh && left.indexLow == right.indexLow;
 }
 
-HMODULE FindLoadedByIdentity(const FileIdentity& wanted) {
-    if (!wanted.valid) return nullptr;
+struct LoadedModuleEntry {
+    void* baseAddress{};
+    std::wstring path;
+    FileIdentity identity{};
+    bool identityQueried{};
+};
 
+std::vector<LoadedModuleEntry> SnapshotLoadedModules(
+    std::wstring_view gameDirectory) {
+    std::vector<LoadedModuleEntry> entries;
     HANDLE snapshot = CreateToolhelp32Snapshot(
         TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, GetCurrentProcessId());
-    if (snapshot == INVALID_HANDLE_VALUE) return nullptr;
+    if (snapshot == INVALID_HANDLE_VALUE) return entries;
 
     MODULEENTRY32W entry{};
     entry.dwSize = sizeof(entry);
-    HMODULE retained = nullptr;
     if (Module32FirstW(snapshot, &entry)) {
         do {
-            // ModuleFile handles paths longer than MAX_PATH
-            const std::wstring loadedPath = path::ModuleFile(entry.hModule);
-            if (!loadedPath.empty() && SameIdentity(wanted, IdentityOf(loadedPath))) {
-                // Keep our own reference even if a dependency loaded it first
-                GetModuleHandleExW(
-                    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
-                    reinterpret_cast<LPCWSTR>(entry.modBaseAddr), &retained);
-                break;
+            // Only inspect modules under the game tree; skips ~100 system DLLs.
+            std::wstring loadedPath = path::ModuleFile(entry.hModule);
+            if (!loadedPath.empty() &&
+                path::IsWithinDirectory(loadedPath, gameDirectory)) {
+                entries.push_back({
+                    entry.modBaseAddr,
+                    std::move(loadedPath),
+                    {},
+                    false,
+                });
             }
         } while (Module32NextW(snapshot, &entry));
     }
     CloseHandle(snapshot);
+    return entries;
+}
+
+HMODULE FindLoadedByIdentity(const FileIdentity& wanted,
+                             const std::wstring& candidatePath,
+                             std::vector<LoadedModuleEntry>& loadedModules) {
+    if (!wanted.valid) return nullptr;
+
+    HMODULE direct = nullptr;
+    if (GetModuleHandleExW(0, candidatePath.c_str(), &direct) && direct) {
+        return direct;
+    }
+
+    HMODULE retained = nullptr;
+    for (LoadedModuleEntry& entry : loadedModules) {
+        if (!entry.identityQueried) {
+            entry.identity = IdentityOf(entry.path);
+            entry.identityQueried = true;
+        }
+        if (SameIdentity(wanted, entry.identity)) {
+            // Keep our own reference even if a dependency loaded it first
+            GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                reinterpret_cast<LPCWSTR>(entry.baseAddress), &retained);
+            break;
+        }
+    }
     return retained;
 }
 
@@ -211,23 +220,6 @@ bool IsX86Dll(const std::wstring& filePath) {
     return valid;
 }
 
-void Record(Status status) {
-    switch (status) {
-    case Status::Loaded:
-    case Status::AlreadyLoaded:
-        ++g_report.loaded;
-        break;
-    case Status::SkippedDuplicate:
-    case Status::SkippedReserved:
-    case Status::SkippedCompetingFix:
-        ++g_report.skipped;
-        break;
-    case Status::Failed:
-        ++g_report.failed;
-        break;
-    }
-}
-
 HMODULE Load(const std::wstring& filePath, DWORD* error) {
     if (error) *error = ERROR_SUCCESS;
     constexpr DWORD flags =
@@ -250,7 +242,7 @@ HMODULE Load(const std::wstring& filePath, DWORD* error) {
 }
 
 BOOL CALLBACK LoadAll(PINIT_ONCE, PVOID, PVOID*) {
-    const HMODULE ownModule = OwnModule();
+    const HMODULE ownModule = path::OwnModule();
     const std::wstring ownPath = path::ModuleFile(ownModule);
     const std::wstring directory = path::Directory(ownPath);
     if (directory.empty()) {
@@ -258,42 +250,43 @@ BOOL CALLBACK LoadAll(PINIT_ONCE, PVOID, PVOID*) {
         return TRUE;
     }
 
+    std::array<std::wstring, compat::kAddonDirectoryNames.size()>
+        addonDirectories{};
     std::array<bool, compat::kAddonDirectoryNames.size()>
         existingDirectories{};
     for (size_t index = 0; index < compat::kAddonDirectoryNames.size();
          ++index) {
-        const std::wstring candidate = Join(
+        addonDirectories[index] = path::Join(
             directory, compat::kAddonDirectoryNames[index]);
-        const DWORD attributes = GetFileAttributesW(candidate.c_str());
+        const DWORD attributes =
+            GetFileAttributesW(addonDirectories[index].c_str());
         existingDirectories[index] =
             attributes != INVALID_FILE_ATTRIBUTES &&
             (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
     }
-    const auto selection = compat::ResolveAddonDirectorySelection(
+    const auto selection = ResolveAddonDirectorySelection(
         g_reuseExistingDirectory.load(std::memory_order_acquire),
         existingDirectories);
-    g_report.directory = Join(
-        directory, compat::kAddonDirectoryNames[selection.primaryIndex]);
+    const std::wstring& primaryDirectory =
+        addonDirectories[selection.primaryIndex];
     if (selection.createPrimary &&
-        !CreateDirectoryW(g_report.directory.c_str(), nullptr)) {
+        !CreateDirectoryW(primaryDirectory.c_str(), nullptr)) {
         const DWORD error = GetLastError();
         if (error != ERROR_ALREADY_EXISTS) {
             LogWarning("Add-on directory creation failed: path=%ls error=%lu",
-                g_report.directory.c_str(), error);
+                primaryDirectory.c_str(), error);
             return TRUE;
         }
+    }
+    if (selection.createPrimary) {
+        existingDirectories[selection.primaryIndex] = true;
     }
 
     std::vector<Candidate> candidates;
     for (size_t index = 0; index < compat::kAddonDirectoryNames.size(); ++index) {
-        const std::wstring_view name = compat::kAddonDirectoryNames[index];
-        const std::wstring candidateDirectory = Join(directory, name);
-        const DWORD attributes = GetFileAttributesW(candidateDirectory.c_str());
-        if (attributes == INVALID_FILE_ATTRIBUTES ||
-            !(attributes & FILE_ATTRIBUTE_DIRECTORY)) {
-            continue;
-        }
-        Collect(candidateDirectory, L"", name, index, &candidates);
+        if (!existingDirectories[index]) continue;
+        Collect(addonDirectories[index], L"",
+                compat::kAddonDirectoryNames[index], index, &candidates);
     }
     std::sort(candidates.begin(), candidates.end(),
               [](const Candidate& left, const Candidate& right) {
@@ -312,10 +305,19 @@ BOOL CALLBACK LoadAll(PINIT_ONCE, PVOID, PVOID*) {
     const FileIdentity ownIdentity = IdentityOf(ownPath);
     std::vector<FileIdentity> seen;
     seen.reserve(candidates.size());
+    std::vector<LoadedModuleEntry> loadedModules;
+    if (!candidates.empty()) {
+        // Warm up Steam Input's PeekMessageW hook outside the loader lock before add-on DllMain runs.
+        if (GetModuleHandleW(L"GameOverlayRenderer.dll")) {
+            MSG msg{};
+            PeekMessageW(&msg, nullptr, WM_NULL, WM_NULL,
+                         PM_NOREMOVE | PM_NOYIELD);
+        }
+        loadedModules = SnapshotLoadedModules(directory);
+    }
 
     for (const Candidate& candidate : candidates) {
         if (IsReservedRenderer(candidate.relativePath)) {
-            Record(Status::SkippedReserved);
             continue;
         }
 
@@ -324,25 +326,23 @@ BOOL CALLBACK LoadAll(PINIT_ONCE, PVOID, PVOID*) {
             std::any_of(seen.begin(), seen.end(), [&](const FileIdentity& item) {
                 return SameIdentity(identity, item);
             })) {
-            Record(Status::SkippedDuplicate);
             continue;
         }
         if (identity.valid) seen.push_back(identity);
 
         if (compatibility::ShouldBlockExtraLibrary(candidate.path)) {
-            Record(Status::SkippedCompetingFix);
             continue;
         }
 
-        if (HMODULE existing = FindLoadedByIdentity(identity)) {
+        if (HMODULE existing = FindLoadedByIdentity(
+                identity, candidate.path, loadedModules)) {
             addon_storage::Register(existing, candidate.path);
             plugin_controls::Discover(existing, candidate.relativePath);
-            Record(Status::AlreadyLoaded);
+            ++g_loadedCount;
             continue;
         }
 
         if (!IsX86Dll(candidate.path)) {
-            Record(Status::Failed);
             LogWarning("Add-on rejected: invalid or non-x86 path=%ls",
                 candidate.relativePath.c_str());
             continue;
@@ -351,15 +351,17 @@ BOOL CALLBACK LoadAll(PINIT_ONCE, PVOID, PVOID*) {
         DWORD error = ERROR_SUCCESS;
         HMODULE module = Load(candidate.path, &error);
         if (!module) {
-            Record(Status::Failed);
             LogWarning("Add-on load failed: path=%ls error=%lu",
                 candidate.relativePath.c_str(), error);
             continue;
         }
+        if (identity.valid) {
+            loadedModules.push_back({module, candidate.path, identity, true});
+        }
 
         addon_storage::Register(module, candidate.path);
         plugin_controls::Discover(module, candidate.relativePath);
-        Record(Status::Loaded);
+        ++g_loadedCount;
         if (GetProcAddress(module, "Direct3DCreate9")) {
             LogWarning(
                 "D3D9 renderer loaded as add-on: path=%ls; use d3d9_chain.dll, " 
@@ -385,7 +387,7 @@ void Initialize() {
 
 unsigned LoadedCount() {
     Initialize();
-    return g_report.loaded;
+    return g_loadedCount;
 }
 
 } // namespace novafix::compat::addon_loader

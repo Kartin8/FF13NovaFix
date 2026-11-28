@@ -2,6 +2,7 @@
 
 #include "novafix/plugin_api.h"
 
+#include <atomic>
 #include <string_view>
 
 namespace novafix::compat::native_notifications {
@@ -35,8 +36,16 @@ uint32_t Enqueue(
 
 const NovaFixPluginNativeNotificationService* Service();
 
+extern std::atomic_bool g_hasActiveNotification;
+
+inline bool HasActiveNotification() noexcept {
+    return g_hasActiveNotification.load(std::memory_order_relaxed);
+}
+
 // Called from a game UI/update point, never from Present or an add-on thread
 // Only backend callbacks may touch native game objects
+void SetDedicatedPumpActive(bool active) noexcept;
+bool NeedsFallbackPump() noexcept;
 void Pump();
 void NotifyClosed(void* product);
 bool ShouldSuppressClose(void* product);

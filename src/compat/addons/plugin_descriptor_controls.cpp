@@ -1,5 +1,4 @@
 #include "compat/addons/plugin_descriptor.h"
-#include "compat/addons/plugin_descriptor_reader.h"
 
 #include "diagnostics/log.h"
 
@@ -111,6 +110,116 @@ void BuildValueFormat(plugin_controls::Control* control,
     control->valueFormat.append(EscapeFormatLiteral(display.suffix));
 }
 
+void ApplyControlStateExtension(const NovaFixPluginExtension* current,
+                                plugin_controls::Control* output,
+                                std::string* warning) {
+    NovaFixPluginControlStateExtension extension{};
+    DWORD exceptionCode{};
+    const bool copied = TryCopyExtension(
+        current, &extension, kControlStateExtensionV1Size, &exceptionCode);
+    if (copied && extension.readState && !output->readState) {
+        output->readState = extension.readState;
+        output->stateUserData = extension.userData;
+    } else if (extension.readState && output->readState) {
+        SetWarning(warning, "duplicate control state extension was ignored");
+    } else if (!extension.readState) {
+        SetWarning(warning, "control state extension is invalid");
+    }
+}
+
+void ApplyStatusTextExtension(const NovaFixPluginExtension* current,
+                              plugin_controls::Control* output,
+                              std::string* warning) {
+    NovaFixPluginStatusTextExtension extension{};
+    DWORD exceptionCode{};
+    const bool copied = TryCopyExtension(
+        current, &extension, kStatusTextExtensionV1Size, &exceptionCode);
+    if (copied && extension.readText && !output->readText) {
+        output->readText = extension.readText;
+        output->textUserData = extension.userData;
+        output->refreshIntervalMs = extension.refreshIntervalMs;
+    } else if (extension.readText && output->readText) {
+        SetWarning(warning, "duplicate status text extension was ignored");
+    } else if (!extension.readText) {
+        SetWarning(warning, "status text extension is invalid");
+    }
+}
+
+void ApplyColorExtension(const NovaFixPluginExtension* current,
+                         plugin_controls::Control* output,
+                         std::string* warning) {
+    NovaFixPluginColorExtension extension{};
+    DWORD exceptionCode{};
+    const bool copied = TryCopyExtension(
+        current, &extension, kColorExtensionV1Size, &exceptionCode);
+    if (copied && extension.readColor && extension.writeColor &&
+        !output->readColor) {
+        output->readColor = extension.readColor;
+        output->writeColor = extension.writeColor;
+        output->colorUserData = extension.userData;
+        output->colorFlags = extension.flags & NOVAFIX_PLUGIN_COLOR_ALPHA;
+    } else if (extension.readColor && extension.writeColor && output->readColor) {
+        SetWarning(warning, "duplicate color extension was ignored");
+    } else if (!extension.readColor || !extension.writeColor) {
+        SetWarning(warning, "color extension is invalid");
+    }
+}
+
+void ApplyPresentationExtension(const NovaFixPluginExtension* current,
+                                plugin_controls::Control* output,
+                                bool& seen,
+                                std::string* warning) {
+    if (seen) {
+        SetWarning(warning, "duplicate presentation extension was ignored");
+        return;
+    }
+    NovaFixPluginPresentationExtension extension{};
+    DWORD exceptionCode{};
+    if (!TryCopyExtension(current, &extension, kPresentationExtensionV1Size,
+                          &exceptionCode)) {
+        SetWarning(warning, "presentation extension is invalid");
+        return;
+    }
+    constexpr std::uint32_t kKnownFlags =
+        NOVAFIX_PLUGIN_PRESENTATION_ADVANCED |
+        NOVAFIX_PLUGIN_PRESENTATION_RESTART_REQUIRED |
+        NOVAFIX_PLUGIN_PRESENTATION_EXPERIMENTAL |
+        NOVAFIX_PLUGIN_PRESENTATION_COLLAPSED_BY_DEFAULT;
+    output->presentationFlags = extension.flags & kKnownFlags;
+    seen = true;
+}
+
+void ApplyValueDisplayExtension(const NovaFixPluginExtension* current,
+                                ValueDisplay* valueDisplay,
+                                bool& seen,
+                                std::string* warning) {
+    if (seen) {
+        SetWarning(warning, "duplicate value display extension was ignored");
+        return;
+    }
+    NovaFixPluginValueDisplayExtension extension{};
+    DWORD exceptionCode{};
+    if (!TryCopyExtension(current, &extension, kValueDisplayExtensionV1Size,
+                          &exceptionCode)) {
+        SetWarning(warning, "value display extension is invalid");
+        return;
+    }
+    if (!CopyText(extension.prefix, kMaxValueAffixLength, {},
+                  &valueDisplay->prefix) ||
+        !CopyText(extension.suffix, kMaxValueAffixLength, {},
+                  &valueDisplay->suffix)) {
+        SetWarning(warning, "value display text was replaced");
+    }
+    if (extension.decimalPlaces <= 6u ||
+        extension.decimalPlaces == NOVAFIX_PLUGIN_DECIMALS_DEFAULT) {
+        valueDisplay->decimalPlaces = extension.decimalPlaces;
+    } else {
+        SetWarning(warning, "value display decimal count was ignored");
+    }
+    valueDisplay->present = true;
+    seen = true;
+}
+
 void ReadControlExtensions(const NovaFixPluginExtension* first,
                            plugin_controls::Control* output,
                            ValueDisplay* valueDisplay,
@@ -122,6 +231,7 @@ void ReadControlExtensions(const NovaFixPluginExtension* first,
     std::uint32_t count = 0u;
     bool presentationSeen = false;
     bool valueDisplaySeen = false;
+
     while (current && count < kMaxExtensions) {
         if (std::find(visited.begin(), visited.begin() + count, current) !=
             visited.begin() + count) {
@@ -141,109 +251,27 @@ void ReadControlExtensions(const NovaFixPluginExtension* first,
             break;
         }
 
-        if (header.version >= NOVAFIX_PLUGIN_CONTROL_EXTENSION_VERSION &&
-            header.type == NOVAFIX_PLUGIN_EXTENSION_CONTROL_STATE) {
-            NovaFixPluginControlStateExtension extension{};
-            if (TryCopyExtension(current, &extension,
-                                 kControlStateExtensionV1Size,
-                                 &exceptionCode) &&
-                extension.readState && !output->readState) {
-                output->readState = extension.readState;
-                output->stateUserData = extension.userData;
-            } else if (extension.readState && output->readState) {
-                SetWarning(warning,
-                           "duplicate control state extension was ignored");
-            } else if (!extension.readState) {
-                SetWarning(warning, "control state extension is invalid");
-            }
-        } else if (header.version >=
-                       NOVAFIX_PLUGIN_CONTROL_EXTENSION_VERSION &&
-                   header.type == NOVAFIX_PLUGIN_EXTENSION_STATUS_TEXT) {
-            NovaFixPluginStatusTextExtension extension{};
-            if (TryCopyExtension(current, &extension,
-                                 kStatusTextExtensionV1Size,
-                                 &exceptionCode) &&
-                extension.readText && !output->readText) {
-                output->readText = extension.readText;
-                output->textUserData = extension.userData;
-                output->refreshIntervalMs = extension.refreshIntervalMs;
-            } else if (extension.readText && output->readText) {
-                SetWarning(warning,
-                           "duplicate status text extension was ignored");
-            } else if (!extension.readText) {
-                SetWarning(warning, "status text extension is invalid");
-            }
-        } else if (header.version >=
-                       NOVAFIX_PLUGIN_CONTROL_EXTENSION_VERSION &&
-                   header.type == NOVAFIX_PLUGIN_EXTENSION_COLOR) {
-            NovaFixPluginColorExtension extension{};
-            if (TryCopyExtension(current, &extension,
-                                 kColorExtensionV1Size,
-                                 &exceptionCode) &&
-                extension.readColor && extension.writeColor &&
-                !output->readColor) {
-                output->readColor = extension.readColor;
-                output->writeColor = extension.writeColor;
-                output->colorUserData = extension.userData;
-                output->colorFlags =
-                    extension.flags & NOVAFIX_PLUGIN_COLOR_ALPHA;
-            } else if (extension.readColor && extension.writeColor &&
-                       output->readColor) {
-                SetWarning(warning,
-                           "duplicate color extension was ignored");
-            } else if (!extension.readColor || !extension.writeColor) {
-                SetWarning(warning, "color extension is invalid");
-            }
-        } else if (header.version >=
-                       NOVAFIX_PLUGIN_CONTROL_EXTENSION_VERSION &&
-                   header.type == NOVAFIX_PLUGIN_EXTENSION_PRESENTATION) {
-            NovaFixPluginPresentationExtension extension{};
-            if (!presentationSeen &&
-                TryCopyExtension(current, &extension,
-                                 kPresentationExtensionV1Size,
-                                 &exceptionCode)) {
-                constexpr std::uint32_t kKnownFlags =
-                    NOVAFIX_PLUGIN_PRESENTATION_ADVANCED |
-                    NOVAFIX_PLUGIN_PRESENTATION_RESTART_REQUIRED |
-                    NOVAFIX_PLUGIN_PRESENTATION_EXPERIMENTAL |
-                    NOVAFIX_PLUGIN_PRESENTATION_COLLAPSED_BY_DEFAULT;
-                output->presentationFlags = extension.flags & kKnownFlags;
-                presentationSeen = true;
-            } else if (presentationSeen) {
-                SetWarning(warning,
-                           "duplicate presentation extension was ignored");
-            } else {
-                SetWarning(warning, "presentation extension is invalid");
-            }
-        } else if (header.version >=
-                       NOVAFIX_PLUGIN_CONTROL_EXTENSION_VERSION &&
-                   header.type == NOVAFIX_PLUGIN_EXTENSION_VALUE_DISPLAY) {
-            NovaFixPluginValueDisplayExtension extension{};
-            if (!valueDisplaySeen &&
-                TryCopyExtension(current, &extension,
-                                 kValueDisplayExtensionV1Size,
-                                 &exceptionCode)) {
-                if (!CopyText(extension.prefix, kMaxValueAffixLength, {},
-                              &valueDisplay->prefix) ||
-                    !CopyText(extension.suffix, kMaxValueAffixLength, {},
-                              &valueDisplay->suffix)) {
-                    SetWarning(warning, "value display text was replaced");
-                }
-                if (extension.decimalPlaces <= 6u ||
-                    extension.decimalPlaces ==
-                        NOVAFIX_PLUGIN_DECIMALS_DEFAULT) {
-                    valueDisplay->decimalPlaces = extension.decimalPlaces;
-                } else {
-                    SetWarning(warning,
-                               "value display decimal count was ignored");
-                }
-                valueDisplay->present = true;
-                valueDisplaySeen = true;
-            } else if (valueDisplaySeen) {
-                SetWarning(warning,
-                           "duplicate value display extension was ignored");
-            } else {
-                SetWarning(warning, "value display extension is invalid");
+        if (header.version >= NOVAFIX_PLUGIN_CONTROL_EXTENSION_VERSION) {
+            switch (header.type) {
+            case NOVAFIX_PLUGIN_EXTENSION_CONTROL_STATE:
+                ApplyControlStateExtension(current, output, warning);
+                break;
+            case NOVAFIX_PLUGIN_EXTENSION_STATUS_TEXT:
+                ApplyStatusTextExtension(current, output, warning);
+                break;
+            case NOVAFIX_PLUGIN_EXTENSION_COLOR:
+                ApplyColorExtension(current, output, warning);
+                break;
+            case NOVAFIX_PLUGIN_EXTENSION_PRESENTATION:
+                ApplyPresentationExtension(
+                    current, output, presentationSeen, warning);
+                break;
+            case NOVAFIX_PLUGIN_EXTENSION_VALUE_DISPLAY:
+                ApplyValueDisplayExtension(
+                    current, valueDisplay, valueDisplaySeen, warning);
+                break;
+            default:
+                break;
             }
         }
         current = header.next;
@@ -309,6 +337,65 @@ bool CopyChoiceOptions(const NovaFixPluginControl& source,
     return true;
 }
 
+void SanitizeExtensionsForType(std::uint32_t type,
+                               plugin_controls::Control* output,
+                               ValueDisplay& valueDisplay,
+                               std::string* warning) {
+    if (valueDisplay.present &&
+        type != NOVAFIX_PLUGIN_CONTROL_INT_SLIDER &&
+        type != NOVAFIX_PLUGIN_CONTROL_FLOAT_SLIDER) {
+        SetWarning(warning,
+                   "value display extension was ignored for this control");
+        valueDisplay = {};
+    }
+    if (output->readText && type != NOVAFIX_PLUGIN_CONTROL_STATUS_TEXT) {
+        SetWarning(warning,
+                   "status text extension was ignored for this control");
+        output->readText = nullptr;
+        output->textUserData = nullptr;
+    }
+    if (output->readColor && type != NOVAFIX_PLUGIN_CONTROL_COLOR) {
+        SetWarning(warning,
+                   "color extension was ignored for this control");
+        output->readColor = nullptr;
+        output->writeColor = nullptr;
+        output->colorUserData = nullptr;
+    }
+    if (type != NOVAFIX_PLUGIN_CONTROL_SECTION &&
+        (output->presentationFlags &
+         NOVAFIX_PLUGIN_PRESENTATION_COLLAPSED_BY_DEFAULT)) {
+        SetWarning(warning, "collapsed-by-default applies to sections only");
+        output->presentationFlags &=
+            ~NOVAFIX_PLUGIN_PRESENTATION_COLLAPSED_BY_DEFAULT;
+    }
+}
+
+void ConfigureSliderRange(const NovaFixPluginControl& source,
+                          const ValueDisplay& valueDisplay,
+                          plugin_controls::Control* output) {
+    if (!std::isfinite(source.minimum) ||
+        !std::isfinite(source.maximum) ||
+        !std::isfinite(source.step) ||
+        source.minimum >= source.maximum || source.step <= 0.0f) {
+        Disable(output, "Invalid slider range");
+        return;
+    }
+    const bool integer = source.type == NOVAFIX_PLUGIN_CONTROL_INT_SLIDER;
+    if (integer &&
+        (source.minimum < -kSafeIntegerLimit ||
+         source.maximum > kSafeIntegerLimit || source.step < 1.0f ||
+         source.minimum != std::round(source.minimum) ||
+         source.maximum != std::round(source.maximum) ||
+         source.step != std::round(source.step))) {
+        Disable(output, "Integer slider values must be whole numbers");
+        return;
+    }
+    output->minimum = source.minimum;
+    output->maximum = source.maximum;
+    output->step = source.step;
+    BuildValueFormat(output, valueDisplay, integer);
+}
+
 bool CopyControl(const void* address, std::uint32_t stride,
                  std::uint32_t index,
                  plugin_controls::Control* output,
@@ -321,8 +408,8 @@ bool CopyControl(const void* address, std::uint32_t stride,
         if (warning) *warning = "descriptor memory is unreadable";
         return false;
     }
-    const std::string fallbackId =
-        "control_" + std::to_string(index + 1u);
+
+    const std::string fallbackId = "control_" + std::to_string(index + 1u);
     bool idTruncated = false;
     bool labelTruncated = false;
     const bool idReadable = CopyText(
@@ -335,22 +422,21 @@ bool CopyControl(const void* address, std::uint32_t stride,
         source.label, kMaxLabelLength, fallbackLabel, &output->label,
         &labelTruncated);
     const bool descriptionReadable = CopyText(
-        source.description, kMaxDescriptionLength, {},
-        &output->description);
+        source.description, kMaxDescriptionLength, {}, &output->description);
+
     output->type = source.type;
     output->readValue = source.readValue;
     output->writeValue = source.writeValue;
     output->activate = source.activate;
     output->userData = source.userData;
+
     ValueDisplay valueDisplay;
     ReadControlExtensions(
         source.extensions, output, &valueDisplay, warning, chain);
     if (!output->available) return true;
 
     if (!idReadable || !labelReadable || !descriptionReadable) {
-        if (warning) {
-            *warning = "unreadable text was replaced with a fallback";
-        }
+        if (warning) *warning = "unreadable text was replaced with a fallback";
     } else if (idTruncated || labelTruncated) {
         if (warning) *warning = "overlong text was truncated";
     }
@@ -360,61 +446,33 @@ bool CopyControl(const void* address, std::uint32_t stride,
         return true;
     }
 
-    if (valueDisplay.present &&
-        source.type != NOVAFIX_PLUGIN_CONTROL_INT_SLIDER &&
-        source.type != NOVAFIX_PLUGIN_CONTROL_FLOAT_SLIDER) {
-        SetWarning(warning,
-                   "value display extension was ignored for this control");
-        valueDisplay = {};
-    }
-    if (output->readText &&
-        source.type != NOVAFIX_PLUGIN_CONTROL_STATUS_TEXT) {
-        SetWarning(warning,
-                   "status text extension was ignored for this control");
-        output->readText = nullptr;
-        output->textUserData = nullptr;
-    }
-    if (output->readColor && source.type != NOVAFIX_PLUGIN_CONTROL_COLOR) {
-        SetWarning(warning,
-                   "color extension was ignored for this control");
-        output->readColor = nullptr;
-        output->writeColor = nullptr;
-        output->colorUserData = nullptr;
-    }
-    if (source.type != NOVAFIX_PLUGIN_CONTROL_SECTION &&
-        (output->presentationFlags &
-         NOVAFIX_PLUGIN_PRESENTATION_COLLAPSED_BY_DEFAULT)) {
-        SetWarning(warning,
-                   "collapsed-by-default applies to sections only");
-        output->presentationFlags &=
-            ~NOVAFIX_PLUGIN_PRESENTATION_COLLAPSED_BY_DEFAULT;
-    }
+    SanitizeExtensionsForType(source.type, output, valueDisplay, warning);
 
-    if (source.type == NOVAFIX_PLUGIN_CONTROL_HEADER ||
-        source.type == NOVAFIX_PLUGIN_CONTROL_SEPARATOR ||
-        source.type == NOVAFIX_PLUGIN_CONTROL_TEXT ||
-        source.type == NOVAFIX_PLUGIN_CONTROL_SECTION) {
+    switch (source.type) {
+    case NOVAFIX_PLUGIN_CONTROL_HEADER:
+    case NOVAFIX_PLUGIN_CONTROL_SEPARATOR:
+    case NOVAFIX_PLUGIN_CONTROL_TEXT:
+    case NOVAFIX_PLUGIN_CONTROL_SECTION:
         return true;
-    }
-    if (source.type == NOVAFIX_PLUGIN_CONTROL_STATUS_TEXT) {
+    case NOVAFIX_PLUGIN_CONTROL_STATUS_TEXT:
         if (!output->readText) Disable(output, "Missing text callback");
         return true;
-    }
-    if (source.type == NOVAFIX_PLUGIN_CONTROL_COLOR) {
+    case NOVAFIX_PLUGIN_CONTROL_COLOR:
         if (!output->readColor || !output->writeColor) {
             Disable(output, "Missing color callback");
         }
         return true;
-    }
-    if (source.type == NOVAFIX_PLUGIN_CONTROL_BUTTON) {
+    case NOVAFIX_PLUGIN_CONTROL_BUTTON:
         if (!source.activate) Disable(output, "Missing activate callback");
         return true;
+    default:
+        break;
     }
+
     if (!source.readValue || !source.writeValue) {
         Disable(output, "Missing read or write callback");
         return true;
     }
-
     if (source.type == NOVAFIX_PLUGIN_CONTROL_CHECKBOX) {
         output->minimum = 0.0f;
         output->maximum = 1.0f;
@@ -426,27 +484,7 @@ bool CopyControl(const void* address, std::uint32_t stride,
         return CopyChoiceOptions(source, output, warning);
     }
 
-    if (!std::isfinite(source.minimum) ||
-        !std::isfinite(source.maximum) ||
-        !std::isfinite(source.step) ||
-        source.minimum >= source.maximum || source.step <= 0.0f) {
-        Disable(output, "Invalid slider range");
-        return true;
-    }
-    if (source.type == NOVAFIX_PLUGIN_CONTROL_INT_SLIDER &&
-        (source.minimum < -kSafeIntegerLimit ||
-         source.maximum > kSafeIntegerLimit || source.step < 1.0f ||
-         source.minimum != std::round(source.minimum) ||
-         source.maximum != std::round(source.maximum) ||
-         source.step != std::round(source.step))) {
-        Disable(output, "Integer slider values must be whole numbers");
-        return true;
-    }
-    output->minimum = source.minimum;
-    output->maximum = source.maximum;
-    output->step = source.step;
-    BuildValueFormat(output, valueDisplay,
-                     source.type == NOVAFIX_PLUGIN_CONTROL_INT_SLIDER);
+    ConfigureSliderRange(source, valueDisplay, output);
     return true;
 }
 
