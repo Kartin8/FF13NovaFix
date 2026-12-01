@@ -27,7 +27,10 @@ constexpr CapabilityMask kCapabilities =
     CapabilityBit(Capability::SnapshotPhotoMode) |
     CapabilityBit(Capability::SchemataRename) |
     CapabilityBit(Capability::MapMarkerRename) |
-    CapabilityBit(Capability::ChocoboRename);
+    CapabilityBit(Capability::ChocoboRename) |
+    CapabilityBit(Capability::PerformanceOptimization) |
+    CapabilityBit(Capability::NativeTextEditor) |
+    CapabilityBit(Capability::NativeNotifications);
 
 constexpr std::array<BuildDescriptor, 1> kBuilds{{
     {
@@ -47,7 +50,7 @@ constexpr std::array<FeatureDescriptor, 10> kFeatures{{
      &facial_animation_timing::Initialize, &facial_animation_timing::Pump,
      nullptr},
     {"dynamic-prompts", Capability::DynamicPrompts,
-     &lr_prompts::Pump, nullptr, nullptr},
+     &lr_prompts::Initialize, nullptr, nullptr},
     {"controller-hotplug", Capability::ControllerHotplug,
      &controller_hotplug::Initialize,
      &controller_hotplug::Pump,
@@ -57,10 +60,10 @@ constexpr std::array<FeatureDescriptor, 10> kFeatures{{
      &controller_vibration::Initialize,
      &controller_vibration::Pump,
      &controller_vibration::NotifyDeviceTopologyChanged},
+    {"native-text-editor", Capability::NativeTextEditor,
+     &lr_text_editor::Initialize, &lr_text_editor::Pump, nullptr},
     {"snapshot-photo-mode", Capability::SnapshotPhotoMode,
-     &lr_snapshot::Pump, nullptr, nullptr},
-    {"native-text-editor", Capability::SnapshotPhotoMode,
-     nullptr, &lr_text_editor::Pump, nullptr},
+     &lr_snapshot::Initialize, nullptr, nullptr},
     {"native-chocobo-rename", Capability::ChocoboRename,
      &lr_chocobo_rename::Initialize, &lr_chocobo_rename::Pump, nullptr},
     {"native-schemata-rename", Capability::SchemataRename,

@@ -2,7 +2,6 @@
 
 #include "diagnostics/hook_profiler.h"
 #include "diagnostics/log.h"
-#include "game/titles/ff13_2/timing/frame_timing_policy.h"
 #include "game/shared/timing/frame_pacing.h"
 #include "game/core/game_profile.h"
 #include "game/core/image_view.h"
@@ -57,11 +56,9 @@ void __fastcall RootMoveTaskHook(void* owner, void*,
     const std::uint32_t rawTicks = *g_authoredQuantum;
     const std::uint32_t wallTicks =
         frame_pacing::AppliedPresentationDeltaTicks();
+    const bool highRefresh = frame_pacing::IsHighRefreshPresentationActive();
     const std::uint32_t appliedTicks =
-        xiii2_frame_timing_policy::Xiii2RootMotionTicks(
-            rawTicks, wallTicks,
-            frame_pacing::IsHighRefreshPresentationActive(),
-            ownsAuthoredQuantum);
+        (highRefresh && wallTicks != 0u) ? wallTicks : rawTicks;
     const bool corrected = appliedTicks != rawTicks;
 
     if (corrected) {
@@ -108,8 +105,9 @@ BOOL CALLBACK Initialize(PINIT_ONCE, PVOID, PVOID*) {
 
 } // namespace
 
-void Initialize() {
+bool Initialize() {
     InitOnceExecuteOnce(&g_initializeOnce, &Initialize, nullptr, nullptr);
+    return g_installed.load(std::memory_order_acquire);
 }
 
 void Pump() {

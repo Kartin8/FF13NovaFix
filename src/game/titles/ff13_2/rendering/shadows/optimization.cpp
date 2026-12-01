@@ -105,6 +105,11 @@ void ApplyRequestedState() {
 
 } // namespace
 
+bool Initialize() {
+    Pump();
+    return InstallationViable();
+}
+
 void Pump() {
     EnsureInitialized();
     if (g_activationComplete.load(std::memory_order_acquire)) return;

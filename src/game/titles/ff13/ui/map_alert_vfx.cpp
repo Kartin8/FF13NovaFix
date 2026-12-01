@@ -1,7 +1,7 @@
 #include "game/titles/ff13/ui/map_alert_vfx.h"
 
 #include "diagnostics/log.h"
-#include "display/aspect_runtime.h"
+#include "display/aspect_ratio.h"
 #include "game/core/image_view.h"
 #include "game/shared/ui/map_alert_transform.h"
 #include "game/titles/ff13/ui/minimap_layout.h"
@@ -13,7 +13,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <memory>
 #include <optional>
 #include <span>
 
@@ -39,7 +38,6 @@ using CreateFn = int (__cdecl*)(const char*, const float*, int, void*, int);
 using PositionFn = int (__cdecl*)(int, const float*, int);
 using ViewportExtentFn = int (__cdecl*)();
 
-std::unique_ptr<patch::Transaction> g_callPatch;
 CreateFn g_create{};
 PositionFn g_position{};
 ViewportExtentFn g_width{};
@@ -96,7 +94,7 @@ void Install(const ImageView& image) {
         const auto bytes = image.At(rva, 1u);
         return bytes ? const_cast<std::byte*>(bytes->data()) : nullptr;
     };
-    auto patch = std::make_unique<patch::Transaction>(
+    patch::Transaction patch(
         "ff13-map-alert-vfx-layout",
         std::span<std::byte>(const_cast<std::byte*>(image.Bytes().data()),
                              image.Bytes().size()),
@@ -124,7 +122,7 @@ void Install(const ImageView& image) {
         std::memcmp(heightBytes->data(), kViewportPrefix.data(),
                     kViewportPrefix.size()) != 0 ||
         !expected || !replacement ||
-        !patch->Add(kCreateCallRva, *expected, *replacement)) {
+        !patch.Add(kCreateCallRva, *expected, *replacement)) {
         LogWarning("XIII map-alert VFX layout unavailable: call contract mismatch");
         return;
     }
@@ -132,11 +130,9 @@ void Install(const ImageView& image) {
     g_position = reinterpret_cast<PositionFn>(positionFn);
     g_width = reinterpret_cast<ViewportExtentFn>(widthFn);
     g_height = reinterpret_cast<ViewportExtentFn>(heightFn);
-    const auto status = patch->Apply();
-    if (status == patch::ApplyStatus::Applied ||
-        status == patch::ApplyStatus::AlreadyApplied) {
-        g_callPatch = std::move(patch);
-    } else {
+    const auto status = patch.Apply();
+    if (status != patch::ApplyStatus::Applied &&
+        status != patch::ApplyStatus::AlreadyApplied) {
         LogWarning("XIII map-alert VFX layout unavailable: status=%s",
                    patch::ApplyStatusName(status));
     }

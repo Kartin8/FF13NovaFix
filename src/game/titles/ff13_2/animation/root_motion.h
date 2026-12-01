@@ -2,7 +2,7 @@
 
 namespace novafix::game::xiii2_root_motion {
 
-void Initialize();
+bool Initialize();
 
 // Replaces UPDATE_ROOT_MOVE's authored quantum with presentation time
 void Pump();

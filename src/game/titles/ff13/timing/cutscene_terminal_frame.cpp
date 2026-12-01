@@ -29,7 +29,6 @@ constexpr std::uint32_t kWhiteFadeEnterRva = 0x00720B30u;
 constexpr std::uint32_t kWhiteAllClipFadeEnterRva = 0x0071EA40u;
 constexpr std::uint32_t kFadeScreenEnterRva = 0x00BDC2A0u;
 constexpr std::uint32_t kCaptureEnterRva = 0x0071F970u;
-constexpr std::uint32_t kSchedulerCursorOffset = 0x90u;
 constexpr float kReferenceGateMarginMilliseconds = 1.0f;
 
 bool IsReferenceStep(std::int32_t step) {
@@ -121,11 +120,6 @@ std::int32_t KeepMotionEnd(std::int32_t, std::int32_t end) {
     return end;
 }
 
-bool EndpointInLookahead(
-    std::int64_t remaining, std::int32_t referenceStep) {
-    return IsEndpointInLookahead(remaining, referenceStep);
-}
-
 bool CrossesTerminal(const EndpointSample& camera,
                      const EndpointSample& motion,
                      std::int32_t referenceStep) {
@@ -151,7 +145,6 @@ Contract BuildContract() {
     contract.effectClipVtableRva = kEffectClipVtableRva;
     contract.cameraClipVtableRvas = kCameraClipVtableRvas;
     contract.motionClipVtableRvas = kMotionClipVtableRvas;
-    contract.schedulerCursorOffset = kSchedulerCursorOffset;
     contract.authoredBlendVtableRvas = kAuthoredBlendVtableRvas;
     contract.screenEnvBlendEnter = {
         kScreenEnvBlendEnterRva, Bytes(kScreenEnvBlendEnterPrefix)};
@@ -165,13 +158,15 @@ Contract BuildContract() {
     contract.liveReferenceStepRva = kCutReferenceStepRva;
     contract.effectClipFallback = true;
     contract.endpointPolicy = {
-        &KeepMotionEnd, &EndpointInLookahead, &IsHighRefresh,
+        &KeepMotionEnd, &IsEndpointInLookahead, &IsHighRefresh,
         &CrossesTerminal};
     return contract;
 }
 
+bool g_installed{};
+
 BOOL CALLBACK Initialize(PINIT_ONCE, PVOID, PVOID*) {
-    cutscene_terminal_frame::runtime::Install(BuildContract());
+    g_installed = cutscene_terminal_frame::runtime::Install(BuildContract());
     return TRUE;
 }
 
@@ -179,8 +174,9 @@ INIT_ONCE g_initializeOnce = INIT_ONCE_STATIC_INIT;
 
 } // namespace
 
-void Pump() {
+bool Initialize() {
     InitOnceExecuteOnce(&g_initializeOnce, &Initialize, nullptr, nullptr);
+    return g_installed;
 }
 
 } // namespace novafix::game::ff13_cutscene_terminal_frame

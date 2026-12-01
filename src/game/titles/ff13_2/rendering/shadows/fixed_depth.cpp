@@ -1,6 +1,6 @@
 #include "game/titles/ff13_2/rendering/shadows/fixed_depth.h"
 
-#include "diagnostics/hook_profiler.h"
+#include "d3d9/device/redundant_state_filter.h"
 #include "diagnostics/log.h"
 #include "d3d9/shaders/shader_corrections.h"
 #include "game/core/game_profile.h"
@@ -64,6 +64,8 @@ using StretchRect = int (__cdecl*)(
 struct DepthBiasScope {
     IDirect3DDevice9* device{};
     DWORD savedBias{};
+    DWORD appliedBias{};
+    bool biasApplied{};
     bool active{};
 };
 
@@ -79,6 +81,7 @@ std::byte* g_imageBase{};
 void** g_deviceSource{};
 std::atomic_bool g_available{false};
 volatile LONG g_enabled{};
+volatile BYTE g_scopeActive{};
 thread_local DepthBiasScope g_scope{};
 
 template <std::size_t Size>
@@ -98,27 +101,31 @@ bool ApplyRelocatedAddress(std::array<std::byte, Size>& prefix,
 }
 
 int __cdecl BeginDepthBias(void* caster) {
-    if (!caster || !g_deviceSource ||
-        InterlockedCompareExchange(&g_enabled, 0, 0) == 0) {
-        return 0;
-    }
-    std::uint32_t nodeTag{};
-    std::memcpy(&nodeTag, static_cast<const std::byte*>(caster) + 0x14C,
-                sizeof(nodeTag));
+    if (!caster || !g_deviceSource) return 0;
+    const uint32_t nodeTag =
+        *reinterpret_cast<const uint32_t*>(static_cast<const BYTE*>(caster) + 0x14Cu);
     if (nodeTag != kBlocNodeTag) return 0;
 
     auto* device = static_cast<IDirect3DDevice9*>(*g_deviceSource);
-    DWORD depthBias{};
-    if (!device || FAILED(device->GetRenderState(D3DRS_DEPTHBIAS,
-                                                  &depthBias))) {
-        return 0;
+    if (!device) return 0;
+    DWORD depthBias = 0u;
+    IDirect3DDevice9* const realDev =
+        d3d9::redundant_state_filter::TrackedDevice();
+    if (!realDev ||
+        !d3d9::redundant_state_filter::TryGetRenderState(
+            realDev, D3DRS_DEPTHBIAS, &depthBias)) {
+        if (FAILED(device->GetRenderState(D3DRS_DEPTHBIAS, &depthBias))) {
+            return 0;
+        }
     }
-    g_scope = {device, depthBias, true};
+    g_scope = {device, depthBias, depthBias, false, true};
+    g_scopeActive = 1u;
     return 1;
 }
 
 void __cdecl EndDepthBias() {
-    if (g_scope.active && g_scope.device) {
+    g_scopeActive = 0u;
+    if (g_scope.active && g_scope.biasApplied && g_scope.device) {
         g_scope.device->SetRenderState(D3DRS_DEPTHBIAS, g_scope.savedBias);
     }
     g_scope = {};
@@ -130,12 +137,16 @@ void __cdecl ApplyDepthBias(const std::uintptr_t* stack) {
                         g_imageBase + kShadowIndexedDrawReturnRva)) {
         return;
     }
-    g_scope.device->SetRenderState(
-        D3DRS_DEPTHBIAS,
-        d3d9::shader_corrections::OpaqueShadowBiasBits());
+    const DWORD biasBits = d3d9::shader_corrections::OpaqueShadowBiasBits();
+    const DWORD currentBias =
+        g_scope.biasApplied ? g_scope.appliedBias : g_scope.savedBias;
+    if (biasBits != currentBias) {
+        g_scope.device->SetRenderState(D3DRS_DEPTHBIAS, biasBits);
+        g_scope.appliedBias = biasBits;
+        g_scope.biasApplied = (biasBits != g_scope.savedBias);
+    }
 }
 
-#if defined(_M_IX86) || defined(__i386__)
 __declspec(naked) void CasterDrawHook() {
     __asm {
         cmp dword ptr [g_enabled], 0
@@ -150,7 +161,9 @@ __declspec(naked) void CasterDrawHook() {
         push ebp
         mov ecx, esi
         call edx
+        push eax
         call EndDepthBias
+        pop eax
         jmp dword ptr [g_casterDrawContinue]
     nativeDraw:
         jmp dword ptr [g_casterDrawTrampoline]
@@ -159,7 +172,7 @@ __declspec(naked) void CasterDrawHook() {
 
 __declspec(naked) void IndexedDrawHook() {
     __asm {
-        cmp dword ptr [g_enabled], 0
+        cmp byte ptr [g_scopeActive], 0
         je nativeDraw
         pushfd
         pushad
@@ -173,16 +186,10 @@ __declspec(naked) void IndexedDrawHook() {
         jmp dword ptr [g_indexedDrawTrampoline]
     }
 }
-#else
-void CasterDrawHook() {}
-void IndexedDrawHook() {}
-#endif
 
 int __cdecl StretchRectHook(
     void* source, const RECT* sourceRect, void* destination,
     const RECT* destinationRect, int filter) {
-    NOVAFIX_PROFILE_NAMED_SCOPE(
-        hookTiming, "hook.ff13-2.shadow-stretch-rect-total");
     StretchRect original = g_originalStretchRect;
     if (!original) return 0;
     const auto* returnAddress =
@@ -269,8 +276,9 @@ BOOL CALLBACK Initialize(PINIT_ONCE, PVOID, PVOID*) {
 
 } // namespace
 
-void Pump() {
+bool Initialize() {
     InitOnceExecuteOnce(&g_initializeOnce, &Initialize, nullptr, nullptr);
+    return g_available.load(std::memory_order_acquire);
 }
 
 bool Available() {

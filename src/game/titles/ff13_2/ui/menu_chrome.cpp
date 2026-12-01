@@ -1,497 +1,387 @@
 #include "game/titles/ff13_2/ui/menu_chrome.h"
 
-#include "display/aspect_runtime.h"
+#include "display/aspect_ratio.h"
 #include "game/core/game_profile.h"
 #include "game/core/image_view.h"
+#include "game/titles/ff13_2/ui/gui_types.h"
 #include "patch/detour32.h"
-#include "patch/memory_access.h"
 
-#include <windows.h>
-
-#include <array>
-#include <cmath>
-#include <cstddef>
-#include <cstdint>
-#include <cstring>
+#include <math.h>
+#include <string.h>
 
 namespace novafix::game::xiii2_menu_chrome {
-namespace {
 
-constexpr std::uint32_t kDetailUpdateRva = 0x0049C5C0u;
-constexpr std::uint32_t kGuideUpdateRva = 0x003F0A20u;
-constexpr std::uint32_t kHistoriaVtableRva = 0x009EC900u;
-constexpr std::uint32_t kGuideTextVtableRva = 0x00A48D58u;
-constexpr std::uint32_t kHelpVtableRva = 0xDEBE70u - 0x400000u;
-constexpr std::uint32_t kSecondaryGuideVtableRva = 0xDEDA40u - 0x400000u;
-constexpr std::uint32_t kSaveLoadVtableRva = 0xE41258u - 0x400000u;
-constexpr std::uint32_t kGroupVtableRva = 0xE48828u - 0x400000u;
-constexpr std::uint32_t kPersistentTextVtableRva = 0xDE8F58u - 0x400000u;
-constexpr std::uint32_t kScrollWindowVtableRva = 0xE41818u - 0x400000u;
-constexpr std::uint32_t kScrollWindowDrawRva = 0x89B070u - 0x400000u;
-constexpr std::array<std::byte, 13> kScrollWindowDrawPrefix{
-    std::byte{0x83}, std::byte{0xEC}, std::byte{0x1C}, std::byte{0x56},
-    std::byte{0x8B}, std::byte{0xF1}, std::byte{0xF6}, std::byte{0x86},
-    std::byte{0xCC}, std::byte{0x00}, std::byte{0x00}, std::byte{0x00},
-    std::byte{0x02},
-};
-constexpr std::array<std::byte, 7> kGuideUpdatePrefix{
-    std::byte{0x81}, std::byte{0xEC}, std::byte{0xD8}, std::byte{0x04},
-    std::byte{0x00}, std::byte{0x00}, std::byte{0xA1},
-};
-constexpr std::array<std::byte, 14> kDetailUpdatePrefix{
-    std::byte{0x56}, std::byte{0x8B}, std::byte{0xF1}, std::byte{0x8B},
-    std::byte{0x86}, std::byte{0x94}, std::byte{0x00}, std::byte{0x00},
-    std::byte{0x00}, std::byte{0x57}, std::byte{0x85}, std::byte{0xC0},
-    std::byte{0x74}, std::byte{0x19},
-};
-constexpr std::uint32_t kDetailVtableRva = 0x00A41F00u;
-constexpr std::uint32_t kHeaderNodeId = 927u;
-constexpr std::uint32_t kDetailNodeId = 1264u;
-constexpr std::uint32_t kDetailBackingNodeId = 1265u;
-constexpr std::uint32_t kHeaderRowNodeId = 1270u;
-constexpr std::uint32_t kHeaderRowFillNodeId = 1280u;
-constexpr std::uint32_t kHeaderRowBackingNodeId = 1471u;
-constexpr std::uint32_t kBottomNodeId = 1291u;
-constexpr std::uint32_t kBottomBackingNodeId = 1483u;
-constexpr float kCenterX = 640.0f;
-constexpr float kMinimumSafeScaleX = 0.25f;
-constexpr float kEpsilon = 0.0001f;
+using namespace xiii2_ui;
 
-constexpr std::size_t kRootOffset = 0x34u;
-constexpr std::size_t kFirstChildOffset = 0x08u;
-constexpr std::size_t kParentOffset = 0x04u;
-constexpr std::size_t kNextSiblingOffset = 0x14u;
-constexpr std::size_t kScaleXOffset = 0x68u;
-constexpr std::size_t kPositionXOffset = 0xA8u;
-constexpr std::size_t kNodeIdOffset = 0xC0u;
-constexpr std::size_t kDirtyFlagsOffset = 0xCCu;
-constexpr std::uint32_t kTransformDirty = 0x04u;
+static constexpr uint32_t kDetailUpdateRva       = 0x0049C5C0u;
+static constexpr uint32_t kGuideUpdateRva        = 0x003F0A20u;
+static constexpr uint32_t kScrollWindowDrawRva   = RVA(0x89B070);
 
-using DetailUpdateFn = char (__thiscall*)(void* product, float delta);
-using GuideUpdateFn = void (__thiscall*)(void* product, float delta);
-using ScrollWindowDrawFn = void (__thiscall*)(void* window, int layer);
+static constexpr uint32_t kDetailVtableRva       = 0x00A41F00u;
+static constexpr uint32_t kHistoriaVtableRva     = 0x009EC900u;
+static constexpr uint32_t kGuideTextVtableRva    = 0x00A48D58u;
+static constexpr uint32_t kHelpVtableRva         = RVA(0xDEBE70);
+static constexpr uint32_t kSecondaryGuideVtable  = RVA(0xDEDA40);
+static constexpr uint32_t kSaveLoadVtableRva     = RVA(0xE41258);
+static constexpr uint32_t kGroupVtableRva        = RVA(0xE48828);
+static constexpr uint32_t kPersistentTextVtable  = RVA(0xDE8F58);
+static constexpr uint32_t kScrollWindowVtableRva = RVA(0xE41818);
+
+static const BYTE kSig_ScrollWindowDraw[] = {
+    0x83, 0xEC, 0x1C, 0x56, 0x8B, 0xF1, 0xF6, 0x86, 0xCC, 0x00, 0x00, 0x00, 0x02
+};
+static const BYTE kSig_GuideUpdate[] = {
+    0x81, 0xEC, 0xD8, 0x04, 0x00, 0x00, 0xA1
+};
+static const BYTE kSig_DetailUpdate[] = {
+    0x56, 0x8B, 0xF1, 0x8B, 0x86, 0x94, 0x00, 0x00, 0x00, 0x57, 0x85, 0xC0, 0x74, 0x19
+};
+
+static constexpr uint32_t kIdHeader           = 927u;
+static constexpr uint32_t kIdDetail           = 1264u;
+static constexpr uint32_t kIdDetailBacking    = 1265u;
+static constexpr uint32_t kIdHeaderRow        = 1270u;
+static constexpr uint32_t kIdHeaderRowFill    = 1280u;
+static constexpr uint32_t kIdHeaderRowBacking = 1471u;
+static constexpr uint32_t kIdBottom           = 1291u;
+static constexpr uint32_t kIdBottomBacking    = 1483u;
+
+static constexpr float kCenterX          = 640.0f;
+static constexpr float kMinSafeScaleX    = 0.25f;
+static constexpr float kEpsilon          = 0.0001f;
+
+struct HistoriaProduct : GuiProduct {
+    BYTE     pad_38[0x114];
+    GuiNode* location; // +0x14C
+    BYTE     pad_150[0x14];
+    GuiNode* list;     // +0x164
+    GuiNode* buttons;  // +0x168
+};
+static_assert(offsetof(HistoriaProduct, location) == 0x14C);
+static_assert(offsetof(HistoriaProduct, list)     == 0x164);
+static_assert(offsetof(HistoriaProduct, buttons)  == 0x168);
+
+struct SaveLoadProduct : GuiProduct {
+    BYTE     pad_38[0x38];
+    GuiNode* content;  // +0x70
+    BYTE     pad_74[0x4A8];
+    GuiNode* label;    // +0x51C
+    BYTE     pad_520[0x14];
+    GuiNode* buttons;  // +0x534
+};
+static_assert(offsetof(SaveLoadProduct, content) == 0x70);
+static_assert(offsetof(SaveLoadProduct, label)   == 0x51C);
+static_assert(offsetof(SaveLoadProduct, buttons) == 0x534);
+
+using DetailUpdateFn     = char (__thiscall*)(GuiProduct*, float);
+using GuideUpdateFn      = void (__thiscall*)(GuiProduct*, float);
+using ScrollWindowDrawFn = void (__thiscall*)(GuiNode*, int);
 
 struct NodeBaseline {
-    std::byte* node{};
-    float scaleX{1.0f};
-    float positionX{};
+    GuiNode* node;
+    float    scaleX;
+    float    posX;
 };
 
 struct BackingBaseline {
-    void* product{};
-    std::byte* root{};
-    NodeBaseline header{};
-    std::byte* detail{};
-    NodeBaseline detailBacking{};
-    NodeBaseline headerRowFill{};
-    NodeBaseline headerRowBacking{};
-    NodeBaseline bottomBacking{};
+    GuiProduct*  product;
+    GuiNode*     root;
+    NodeBaseline header;
+    GuiNode*     detail;
+    NodeBaseline detailBacking;
+    NodeBaseline headerRowFill;
+    NodeBaseline headerRowBacking;
+    NodeBaseline bottomBacking;
 };
 
-INIT_ONCE g_once = INIT_ONCE_STATIC_INIT;
-patch::Detour32 g_updateDetour;
-patch::Detour32 g_guideDetour;
-patch::Detour32 g_scrollDrawDetour;
-ScrollWindowDrawFn g_originalScrollDraw{};
-void* g_historiaRoot{};
-void* g_historiaList{};
-thread_local void* g_historiaListDraw{};
-GuideUpdateFn g_originalGuideUpdate{};
-void* g_guideProduct{};
-std::byte* g_guideRoot{};
-std::byte* g_guideText{};
-DetailUpdateFn g_originalUpdate{};
-const std::byte* g_imageBase{};
-BackingBaseline g_baseline{};
+static INIT_ONCE          g_once = INIT_ONCE_STATIC_INIT;
+static patch::Detour32    g_updateDetour;
+static patch::Detour32    g_guideDetour;
+static patch::Detour32    g_scrollDrawDetour;
+static DetailUpdateFn     oDetailUpdate     = nullptr;
+static GuideUpdateFn      oGuideUpdate      = nullptr;
+static ScrollWindowDrawFn oScrollWindowDraw = nullptr;
+static uintptr_t          g_base            = 0;
 
-template <typename T>
-T& NativeField(void* object, std::size_t offset) {
-    return *reinterpret_cast<T*>(static_cast<std::byte*>(object) + offset);
-}
+static GuiNode*            g_historiaList     = nullptr;
+static DWORD               g_historiaTick     = 0u;
+static thread_local GuiNode* g_historiaListDraw = nullptr;
+static BackingBaseline     g_baseline{};
 
-template <typename T>
-bool ReadAt(const std::byte* object, std::size_t offset, T& value) {
-    if (!object ||
-        !patch::memory::IsReadable(object + offset, sizeof(T))) {
+static bool CaptureBacking(GuiProduct* product, BackingBaseline& out) {
+    GuiNode* root = product->root;
+    if (!root) return false;
+
+    GuiNode* header = root->firstChild;
+    if (!header || header->parent != root || header->nodeId != kIdHeader) return false;
+
+    GuiNode* detail = header->nextSibling;
+    if (!detail || detail->parent != root || detail->nodeId != kIdDetail) return false;
+
+    GuiNode* detailBacking = detail->firstChild;
+    if (!detailBacking || detailBacking->nodeId != kIdDetailBacking) return false;
+
+    GuiNode* headerRow = detailBacking->nextSibling;
+    if (!headerRow || headerRow->nodeId != kIdHeaderRow) return false;
+
+    GuiNode* headerRowFill = headerRow->firstChild;
+    if (!headerRowFill || headerRowFill->nodeId != kIdHeaderRowFill) return false;
+
+    GuiNode* headerRowBacking = headerRowFill->nextSibling;
+    if (!headerRowBacking || headerRowBacking->nodeId != kIdHeaderRowBacking) return false;
+
+    GuiNode* label  = headerRow->nextSibling;
+    GuiNode* bottom = label ? label->nextSibling : nullptr;
+    if (!bottom || bottom->nodeId != kIdBottom) return false;
+
+    GuiNode* bottomBacking = bottom->firstChild;
+    if (!bottomBacking || bottomBacking->nodeId != kIdBottomBacking) return false;
+
+    if (!isfinite(header->scaleX) || !isfinite(header->posX) ||
+        !isfinite(detailBacking->scaleX) || !isfinite(detailBacking->posX) ||
+        !isfinite(headerRowFill->scaleX) || !isfinite(headerRowFill->posX) || headerRowFill->posX <= 0.0f ||
+        !isfinite(headerRowBacking->scaleX) || !isfinite(headerRowBacking->posX) ||
+        !isfinite(bottomBacking->scaleX) || !isfinite(bottomBacking->posX)) {
         return false;
     }
-    std::memcpy(&value, object + offset, sizeof(T));
+
+    out.product          = product;
+    out.root             = root;
+    out.detail           = detail;
+    out.header           = { header,           header->scaleX,           header->posX };
+    out.detailBacking    = { detailBacking,    detailBacking->scaleX,    detailBacking->posX };
+    out.headerRowFill    = { headerRowFill,    headerRowFill->scaleX,    headerRowFill->posX };
+    out.headerRowBacking = { headerRowBacking, headerRowBacking->scaleX, headerRowBacking->posX };
+    out.bottomBacking    = { bottomBacking,    bottomBacking->scaleX,    bottomBacking->posX };
     return true;
 }
 
-bool CaptureBacking(void* product, BackingBaseline& baseline) {
-    auto* bytes = static_cast<std::byte*>(product);
-    std::byte* root{};
-    std::byte* header{};
-    std::byte* detail{};
-    std::byte* detailBacking{};
-    std::byte* headerRow{};
-    std::byte* headerRowFill{};
-    std::byte* headerRowBacking{};
-    std::byte* label{};
-    std::byte* bottom{};
-    std::byte* bottomBacking{};
-    std::byte* parent{};
-    std::uint32_t headerId{};
-    std::uint32_t detailId{};
-    std::uint32_t detailBackingId{};
-    std::uint32_t headerRowId{};
-    std::uint32_t headerRowFillId{};
-    std::uint32_t headerRowBackingId{};
-    std::uint32_t bottomId{};
-    std::uint32_t bottomBackingId{};
-    if (!ReadAt(bytes, kRootOffset, root) ||
-        !ReadAt(root, kFirstChildOffset, header) ||
-        !ReadAt(header, kParentOffset, parent) || parent != root ||
-        !ReadAt(header, kNodeIdOffset, headerId) ||
-        !ReadAt(header, kNextSiblingOffset, detail) ||
-        !ReadAt(detail, kParentOffset, parent) || parent != root ||
-        !ReadAt(detail, kNodeIdOffset, detailId) ||
-        !ReadAt(detail, kFirstChildOffset, detailBacking) ||
-        !ReadAt(detailBacking, kNodeIdOffset, detailBackingId) ||
-        !ReadAt(detailBacking, kNextSiblingOffset, headerRow) ||
-        !ReadAt(headerRow, kNodeIdOffset, headerRowId) ||
-        !ReadAt(headerRow, kFirstChildOffset, headerRowFill) ||
-        !ReadAt(headerRowFill, kNodeIdOffset, headerRowFillId) ||
-        !ReadAt(headerRowFill, kNextSiblingOffset, headerRowBacking) ||
-        !ReadAt(headerRowBacking, kNodeIdOffset, headerRowBackingId) ||
-        !ReadAt(headerRow, kNextSiblingOffset, label) ||
-        !ReadAt(label, kNextSiblingOffset, bottom) ||
-        !ReadAt(bottom, kNodeIdOffset, bottomId) ||
-        !ReadAt(bottom, kFirstChildOffset, bottomBacking) ||
-        !ReadAt(bottomBacking, kNodeIdOffset, bottomBackingId) ||
-        headerId != kHeaderNodeId || detailId != kDetailNodeId ||
-        detailBackingId != kDetailBackingNodeId ||
-        headerRowId != kHeaderRowNodeId ||
-        headerRowFillId != kHeaderRowFillNodeId ||
-        headerRowBackingId != kHeaderRowBackingNodeId ||
-        bottomId != kBottomNodeId ||
-        bottomBackingId != kBottomBackingNodeId ||
-        !ReadAt(header, kScaleXOffset, baseline.header.scaleX) ||
-        !ReadAt(header, kPositionXOffset, baseline.header.positionX) ||
-        !ReadAt(detailBacking, kScaleXOffset,
-                baseline.detailBacking.scaleX) ||
-        !ReadAt(detailBacking, kPositionXOffset,
-                baseline.detailBacking.positionX) ||
-        !ReadAt(headerRowFill, kScaleXOffset,
-                baseline.headerRowFill.scaleX) ||
-        !ReadAt(headerRowFill, kPositionXOffset,
-                baseline.headerRowFill.positionX) ||
-        !ReadAt(headerRowBacking, kScaleXOffset,
-                baseline.headerRowBacking.scaleX) ||
-        !ReadAt(headerRowBacking, kPositionXOffset,
-                baseline.headerRowBacking.positionX) ||
-        !ReadAt(bottomBacking, kScaleXOffset,
-                baseline.bottomBacking.scaleX) ||
-        !ReadAt(bottomBacking, kPositionXOffset,
-                baseline.bottomBacking.positionX) ||
-        !std::isfinite(baseline.header.scaleX) ||
-        !std::isfinite(baseline.header.positionX) ||
-        !std::isfinite(baseline.detailBacking.scaleX) ||
-        !std::isfinite(baseline.detailBacking.positionX) ||
-        !std::isfinite(baseline.headerRowFill.scaleX) ||
-        !std::isfinite(baseline.headerRowFill.positionX) ||
-        baseline.headerRowFill.positionX <= 0.0f ||
-        !std::isfinite(baseline.headerRowBacking.scaleX) ||
-        !std::isfinite(baseline.headerRowBacking.positionX) ||
-        !std::isfinite(baseline.bottomBacking.scaleX) ||
-        !std::isfinite(baseline.bottomBacking.positionX)) {
-        return false;
-    }
-    for (auto* node : {header, detailBacking, headerRowFill,
-                       headerRowBacking, bottomBacking}) {
-        if (!patch::memory::IsWritable(node + kScaleXOffset,
-                                        sizeof(float)) ||
-            !patch::memory::IsWritable(node + kPositionXOffset,
-                                        sizeof(float)) ||
-            !patch::memory::IsWritable(node + kDirtyFlagsOffset,
-                                        sizeof(std::uint32_t))) {
-            return false;
-        }
-    }
-    baseline.product = product;
-    baseline.root = root;
-    baseline.header.node = header;
-    baseline.detail = detail;
-    baseline.detailBacking.node = detailBacking;
-    baseline.headerRowFill.node = headerRowFill;
-    baseline.headerRowBacking.node = headerRowBacking;
-    baseline.bottomBacking.node = bottomBacking;
-    return true;
+static bool BaselineMatchesLive(const BackingBaseline& cached,
+                                const BackingBaseline& live) {
+    return cached.product == live.product &&
+           cached.root == live.root &&
+           cached.detail == live.detail &&
+           cached.header.node == live.header.node &&
+           cached.detailBacking.node == live.detailBacking.node &&
+           cached.headerRowFill.node == live.headerRowFill.node &&
+           cached.headerRowBacking.node == live.headerRowBacking.node &&
+           cached.bottomBacking.node == live.bottomBacking.node;
 }
 
-void ApplyNode(const NodeBaseline& baseline, float scaleX,
-               float positionX) {
-    auto* node = baseline.node;
-    float& currentScale = *reinterpret_cast<float*>(node + kScaleXOffset);
-    float& currentPosition = *reinterpret_cast<float*>(
-        node + kPositionXOffset);
-    if (std::fabs(currentScale - scaleX) <= kEpsilon &&
-        std::fabs(currentPosition - positionX) <= kEpsilon) {
+static void ApplyNode(GuiNode* node, float scaleX, float posX) {
+    if (fabsf(node->scaleX - scaleX) <= kEpsilon && fabsf(node->posX - posX) <= kEpsilon)
         return;
-    }
-    currentScale = scaleX;
-    currentPosition = positionX;
-    *reinterpret_cast<std::uint32_t*>(node + kDirtyFlagsOffset) |=
-        kTransformDirty;
+    node->scaleX = scaleX;
+    node->posX   = posX;
+    node->flags |= kNodeFlagDirty;
 }
 
-void ApplyBacking(void* product) {
-    if (!product || !g_imageBase) return;
-    auto* bytes = static_cast<std::byte*>(product);
-    const void* vtable{};
-    if (!ReadAt(bytes, 0u, vtable) ||
-        vtable != g_imageBase + kDetailVtableRva) {
+static void ApplyBacking(GuiProduct* product) {
+    if (!product || !g_base || VtableRva(product, g_base) != kDetailVtableRva)
         return;
-    }
 
-    std::byte* root{};
-    std::byte* header{};
-    std::byte* detail{};
-    if (!ReadAt(bytes, kRootOffset, root) ||
-        !ReadAt(root, kFirstChildOffset, header) ||
-        !ReadAt(header, kNextSiblingOffset, detail)) {
-        return;
-    }
-    if (g_baseline.product != product || g_baseline.root != root ||
-        g_baseline.header.node != header ||
-        g_baseline.detail != detail) {
-        BackingBaseline next{};
-        if (!CaptureBacking(product, next)) return;
-        g_baseline = next;
+    BackingBaseline live{};
+    if (!CaptureBacking(product, live)) return;
+    if (!BaselineMatchesLive(g_baseline, live)) {
+        g_baseline = live;
     }
 
     const auto aspect = display::CurrentAspectRatio();
-    const float safeScaleX = aspect.valid &&
-            aspect.safeScaleX >= kMinimumSafeScaleX &&
-            aspect.safeScaleX < 1.0f
+    const float safeScaleX = (aspect.valid && aspect.safeScaleX >= kMinSafeScaleX && aspect.safeScaleX < 1.0f)
         ? aspect.safeScaleX : 1.0f;
-    const float overscan = kCenterX *
-        ((1.0f / safeScaleX) - 1.0f);
-    ApplyNode(g_baseline.header,
+    const float overscan = kCenterX * ((1.0f / safeScaleX) - 1.0f);
+
+    ApplyNode(g_baseline.header.node,
               g_baseline.header.scaleX / safeScaleX,
-              g_baseline.header.positionX - overscan);
-    ApplyNode(g_baseline.detailBacking,
+              g_baseline.header.posX - overscan);
+    ApplyNode(g_baseline.detailBacking.node,
               g_baseline.detailBacking.scaleX / safeScaleX,
-              g_baseline.detailBacking.positionX - overscan);
-    ApplyNode(g_baseline.headerRowFill,
+              g_baseline.detailBacking.posX - overscan);
+    ApplyNode(g_baseline.headerRowFill.node,
               g_baseline.headerRowFill.scaleX + overscan,
-              g_baseline.headerRowFill.positionX);
-    ApplyNode(g_baseline.headerRowBacking,
-              g_baseline.headerRowBacking.scaleX *
-                  (1.0f + overscan /
-                      g_baseline.headerRowFill.positionX),
-              g_baseline.headerRowBacking.positionX - overscan);
-    ApplyNode(g_baseline.bottomBacking,
+              g_baseline.headerRowFill.posX);
+    ApplyNode(g_baseline.headerRowBacking.node,
+              g_baseline.headerRowBacking.scaleX * (1.0f + overscan / g_baseline.headerRowFill.posX),
+              g_baseline.headerRowBacking.posX - overscan);
+    ApplyNode(g_baseline.bottomBacking.node,
               g_baseline.bottomBacking.scaleX / safeScaleX,
-              g_baseline.bottomBacking.positionX - overscan);
+              g_baseline.bottomBacking.posX - overscan);
 }
 
-char __fastcall DetailUpdateHook(void* product, void*, float delta) {
+static char __fastcall DetailUpdateHook(GuiProduct* product, void*, float delta) {
     ApplyBacking(product);
-    return g_originalUpdate ? g_originalUpdate(product, delta) : 0;
+    return oDetailUpdate ? oDetailUpdate(product, delta) : 0;
 }
 
-void __fastcall GuideUpdateHook(void* product, void*, float delta) {
-    if (g_originalGuideUpdate) g_originalGuideUpdate(product, delta);
-    const auto anchors = CaptureVerticalAnchors(
-        product, reinterpret_cast<std::uintptr_t>(g_imageBase));
-    g_historiaRoot = anchors.historiaRoot;
-    g_historiaList = anchors.historiaRoot ? anchors.header : nullptr;
+static void __fastcall GuideUpdateHook(GuiProduct* product, void*, float delta) {
+    if (oGuideUpdate) oGuideUpdate(product, delta);
+
+    const auto anchors = CaptureVerticalAnchors(product, g_base);
+    if (anchors.historiaRoot) {
+        g_historiaList = static_cast<GuiNode*>(anchors.header);
+        g_historiaTick = GetTickCount();
+    } else if (g_historiaList) {
+        g_historiaList = nullptr;
+        g_historiaTick = 0u;
+    }
+
     const auto aspect = display::CurrentAspectRatio();
     if (!aspect.valid || aspect.safeScaleX >= 1.0f ||
-        aspect.safeScaleX < kMinimumSafeScaleX || !product) return;
-    auto* bytes = static_cast<std::byte*>(product);
-    auto* root = *reinterpret_cast<std::byte**>(bytes + kRootOffset);
-    if (!root) return;
-    if (g_guideProduct != product || g_guideRoot != root) {
-        g_guideText = nullptr;
-        const void* vtable{};
-        if (!ReadAt(bytes, 0u, vtable) ||
-            vtable != g_imageBase + kHistoriaVtableRva) return;
-        std::byte* child{};
-        if (!ReadAt(root, kFirstChildOffset, child)) return;
-        for (unsigned count = 0; child && count < 32; ++count) {
-            const void* childVtable{};
-            std::byte* parent{};
-            float y{};
-            if (!ReadAt(child, 0u, childVtable) ||
-                !ReadAt(child, kParentOffset, parent) ||
-                !ReadAt(child, 0xACu, y)) return;
-            if (parent == root &&
-                childVtable == g_imageBase + kGuideTextVtableRva &&
-                std::fabs(y - 642.0f) < kEpsilon &&
-                patch::memory::IsWritable(
-                    child, kDirtyFlagsOffset + sizeof(std::uint32_t))) {
-                g_guideText = child;
-            }
-            if (!ReadAt(child, kNextSiblingOffset, child)) return;
-        }
-        if (!g_guideText) return;
-        g_guideProduct = product;
-        g_guideRoot = root;
+        aspect.safeScaleX < kMinSafeScaleX || !product ||
+        VtableRva(product, g_base) != kHistoriaVtableRva) {
+        return;
     }
-    const float target = 544.0f + kCenterX *
-        ((1.0f / aspect.safeScaleX) - 1.0f);
-    ApplyNode({g_guideText, 1.0f, 544.0f},
-              *reinterpret_cast<float*>(g_guideText + kScaleXOffset), target);
+
+    GuiNode* const root = product->root;
+    if (!root) return;
+
+    GuiNode* guideText = nullptr;
+    GuiNode* child = root->firstChild;
+    for (int i = 0; child && i < 32; ++i, child = child->nextSibling) {
+        if (child->parent == root &&
+            VtableRva(child, g_base) == kGuideTextVtableRva &&
+            fabsf(child->posY - 642.0f) < kEpsilon) {
+            guideText = child;
+        }
+    }
+    if (!guideText) return;
+
+    const float targetX = 544.0f + kCenterX * ((1.0f / aspect.safeScaleX) - 1.0f);
+    ApplyNode(guideText, guideText->scaleX, targetX);
 }
 
-void __fastcall ScrollWindowDrawHook(void* window, void*, int layer) {
-    struct RestoreDrawContext {
-        void* previous{g_historiaListDraw};
-        ~RestoreDrawContext() { g_historiaListDraw = previous; }
-    } restore;
+static void __fastcall ScrollWindowDrawHook(GuiNode* window, void*, int layer) {
+    GuiNode* const prev = g_historiaListDraw;
     g_historiaListDraw = nullptr;
-    if (window && window == g_historiaList && g_historiaRoot &&
-        NativeField<void*>(window, kParentOffset) == g_historiaRoot &&
-        NativeField<const void*>(window, 0u) == g_imageBase + kScrollWindowVtableRva &&
-        NativeField<const void*>(g_historiaRoot, 0u) == g_imageBase + kGroupVtableRva) {
-        // Compare only live native objects. The leading footer container and
-        // resource-740 title also reject an address recycled by another menu.
-        void* const footer = NativeField<void*>(g_historiaRoot, kFirstChildOffset);
-        void* const title = footer
-            ? NativeField<void*>(footer, kNextSiblingOffset) : nullptr;
-        void* const counter = title
-            ? NativeField<void*>(title, kNextSiblingOffset) : nullptr;
-        const auto counterId = counter
-            ? NativeField<std::uint32_t>(counter, kNodeIdOffset) : 0u;
-        if (title && NativeField<std::uint32_t>(title, kNodeIdOffset) == 740u &&
-            NativeField<void*>(title, kParentOffset) == g_historiaRoot &&
+
+    // Derive root directly from the live window being drawn; never dereference a stale global root.
+    GuiNode* const root = window ? window->parent : nullptr;
+    if (window && window == g_historiaList && root &&
+        g_historiaTick != 0u && GetTickCount() - g_historiaTick <= 250u &&
+        VtableRva(window, g_base) == kScrollWindowVtableRva &&
+        VtableRva(root, g_base) == kGroupVtableRva) {
+        GuiNode* footer  = root->firstChild;
+        GuiNode* title   = footer ? footer->nextSibling : nullptr;
+        GuiNode* counter = title ? title->nextSibling : nullptr;
+        const uint32_t counterId = counter ? counter->nodeId : 0u;
+
+        if (title && title->nodeId == 740u && title->parent == root &&
             (counterId == 1583u || counterId == 1442u) &&
-            NativeField<void*>(counter, kParentOffset) == g_historiaRoot) {
+            counter->parent == root) {
             g_historiaListDraw = window;
         }
     }
-    if (g_originalScrollDraw) g_originalScrollDraw(window, layer);
+
+    if (oScrollWindowDraw) oScrollWindowDraw(window, layer);
+    g_historiaListDraw = prev;
 }
 
-BOOL CALLBACK InitializeOnce(PINIT_ONCE, PVOID, PVOID*) {
+template <size_t N>
+static bool SigMatches(const ImageView& image, uint32_t rva, const BYTE (&sig)[N]) {
+    const auto bytes = image.At(rva, N);
+    return bytes && memcmp(bytes->data(), sig, N) == 0;
+}
+
+static BOOL CALLBACK InitializeOnce(PINIT_ONCE, PVOID, PVOID*) {
     if (CurrentProfile().title != Title::FinalFantasyXIII2 ||
         !Supports(Capability::ArbitraryAspectRatio)) {
         return TRUE;
     }
+
     const auto image = ImageView::FromModule(GetModuleHandleW(nullptr));
-    if (!image) return TRUE;
-    const auto target = image->At(kDetailUpdateRva,
-                                  kDetailUpdatePrefix.size());
-    if (!target || std::memcmp(target->data(), kDetailUpdatePrefix.data(),
-                                kDetailUpdatePrefix.size()) != 0) {
+    if (!image || !SigMatches(*image, kDetailUpdateRva, kSig_DetailUpdate))
         return TRUE;
-    }
-    g_imageBase = image->Bytes().data();
+
+    g_base = reinterpret_cast<uintptr_t>(image->Bytes().data());
+
     g_updateDetour.Install(
-        "ff13-2-menu-detail-backing",
-        const_cast<std::byte*>(target->data()),
-        reinterpret_cast<void*>(&DetailUpdateHook), kDetailUpdatePrefix,
-        reinterpret_cast<void**>(&g_originalUpdate));
-    const auto guide = image->At(kGuideUpdateRva, kGuideUpdatePrefix.size());
-    if (guide && std::memcmp(guide->data(), kGuideUpdatePrefix.data(),
-                             kGuideUpdatePrefix.size()) == 0) {
+        "ff13-2-menu-detail-backing", reinterpret_cast<void*>(g_base + kDetailUpdateRva),
+        reinterpret_cast<void*>(&DetailUpdateHook), ByteSpan(kSig_DetailUpdate),
+        reinterpret_cast<void**>(&oDetailUpdate));
+
+    if (SigMatches(*image, kGuideUpdateRva, kSig_GuideUpdate)) {
         g_guideDetour.Install(
-            "ff13-2-shared-menu-footer-guide",
-            const_cast<std::byte*>(guide->data()),
-            reinterpret_cast<void*>(&GuideUpdateHook), kGuideUpdatePrefix,
-            reinterpret_cast<void**>(&g_originalGuideUpdate));
+            "ff13-2-shared-menu-footer-guide", reinterpret_cast<void*>(g_base + kGuideUpdateRva),
+            reinterpret_cast<void*>(&GuideUpdateHook), ByteSpan(kSig_GuideUpdate),
+            reinterpret_cast<void**>(&oGuideUpdate));
     }
-    const auto scroll = image->At(kScrollWindowDrawRva, kScrollWindowDrawPrefix.size());
-    if (g_originalGuideUpdate && scroll &&
-        std::memcmp(scroll->data(), kScrollWindowDrawPrefix.data(),
-                    kScrollWindowDrawPrefix.size()) == 0) {
+
+    if (oGuideUpdate && SigMatches(*image, kScrollWindowDrawRva, kSig_ScrollWindowDraw)) {
         g_scrollDrawDetour.Install(
-            "ff13-2-historia-list-clip", const_cast<std::byte*>(scroll->data()),
-            reinterpret_cast<void*>(&ScrollWindowDrawHook), kScrollWindowDrawPrefix,
-            reinterpret_cast<void**>(&g_originalScrollDraw));
+            "ff13-2-historia-list-clip", reinterpret_cast<void*>(g_base + kScrollWindowDrawRva),
+            reinterpret_cast<void*>(&ScrollWindowDrawHook), ByteSpan(kSig_ScrollWindowDraw),
+            reinterpret_cast<void**>(&oScrollWindowDraw));
     }
     return TRUE;
 }
 
-} // namespace
-
-VerticalAnchors CaptureVerticalAnchors(void* product, std::uintptr_t imageBase) {
+VerticalAnchors CaptureVerticalAnchors(void* rawProduct, std::uintptr_t imageBase) {
     VerticalAnchors anchors{};
-    if (!product || !imageBase) return anchors;
-    // These are engine-owned objects inside their native update, rather than
-    // cached pointers to a menu that may have been destroyed/recreated.
-    const auto vtable = [](void* object) {
-        return reinterpret_cast<std::uintptr_t>(NativeField<void*>(object, 0u));
-    };
-    const auto productVtable = vtable(product);
-    const bool help = productVtable == imageBase + kHelpVtableRva;
-    const bool guide = productVtable == imageBase + kSecondaryGuideVtableRva;
-    const bool historia = productVtable == imageBase + kHistoriaVtableRva;
-    const bool saveLoad = productVtable == imageBase + kSaveLoadVtableRva;
-    if (!help && !guide && !saveLoad && !historia) return anchors;
-    void* const root = NativeField<void*>(product, kRootOffset);
-    if (!root || vtable(root) != imageBase + kGroupVtableRva ||
-        NativeField<void*>(root, kParentOffset)) return anchors;
-    if (help) {
+    if (!rawProduct || !imageBase) return anchors;
+
+    auto* product = static_cast<GuiProduct*>(rawProduct);
+    const uintptr_t vt = VtableRva(product, imageBase);
+    const bool isHelp     = (vt == kHelpVtableRva);
+    const bool isGuide    = (vt == kSecondaryGuideVtable);
+    const bool isHistoria = (vt == kHistoriaVtableRva);
+    const bool isSaveLoad = (vt == kSaveLoadVtableRva);
+    if (!isHelp && !isGuide && !isSaveLoad && !isHistoria) return anchors;
+
+    GuiNode* root = product->root;
+    if (!root || VtableRva(root, imageBase) != kGroupVtableRva || root->parent)
+        return anchors;
+
+    if (isHelp) {
         anchors.header = root;
-    } else if (guide) {
+    } else if (isGuide) {
         anchors.footers[0] = root;
-    } else if (historia) {
-        // 7EB6E0 mixes upper panels with a separate lower-info container.
-        // Never translate the common root or the independent gate effects.
+    } else if (isHistoria) {
+        auto* h = static_cast<HistoriaProduct*>(product);
         anchors.historiaRoot = root;
-        void* const location = NativeField<void*>(product, 0x14Cu);
-        void* const panel = location
-            ? NativeField<void*>(location, kParentOffset) : nullptr;
-        void* const footer = panel
-            ? NativeField<void*>(panel, kParentOffset) : nullptr;
-        if (panel && footer && vtable(panel) == imageBase + kGroupVtableRva &&
-            NativeField<std::uint32_t>(panel, kNodeIdOffset) == 717u &&
-            vtable(footer) == imageBase + kGroupVtableRva &&
-            NativeField<void*>(footer, kParentOffset) == root) {
+
+        GuiNode* panel  = h->location ? h->location->parent : nullptr;
+        GuiNode* footer = panel ? panel->parent : nullptr;
+        if (panel && footer &&
+            VtableRva(panel, imageBase) == kGroupVtableRva && panel->nodeId == 717u &&
+            VtableRva(footer, imageBase) == kGroupVtableRva && footer->parent == root) {
             anchors.footers[0] = footer;
         }
-        void* const buttons = NativeField<void*>(product, 0x168u);
-        if (buttons && vtable(buttons) == imageBase + kGuideTextVtableRva &&
-            NativeField<void*>(buttons, kParentOffset) == root) {
-            anchors.footers[1] = buttons;
+        if (h->buttons && VtableRva(h->buttons, imageBase) == kGuideTextVtableRva && h->buttons->parent == root) {
+            anchors.footers[1] = h->buttons;
         }
-        void* const list = NativeField<void*>(product, 0x164u);
-        if (g_originalScrollDraw && list &&
-            vtable(list) == imageBase + kScrollWindowVtableRva &&
-            NativeField<void*>(list, kParentOffset) == root) {
-            anchors.header = list;
+        if (oScrollWindowDraw && h->list &&
+            VtableRva(h->list, imageBase) == kScrollWindowVtableRva && h->list->parent == root) {
+            anchors.header = h->list;
         }
     } else {
-        // 8962B0 stores the Load/Save label at +0x51C and the button guide
-        // at +0x534. The label's resource-740 parent owns the whole header.
-        void* const label = NativeField<void*>(product, 0x51Cu);
-        void* const header = label
-            ? NativeField<void*>(label, kParentOffset) : nullptr;
-        if (header && vtable(header) == imageBase + kGroupVtableRva &&
-            NativeField<void*>(header, kParentOffset) == root &&
-            NativeField<std::uint32_t>(header, kNodeIdOffset) == 740u) {
+        auto* sl = static_cast<SaveLoadProduct*>(product);
+        GuiNode* header = sl->label ? sl->label->parent : nullptr;
+        if (header && VtableRva(header, imageBase) == kGroupVtableRva &&
+            header->parent == root && header->nodeId == 740u) {
             anchors.header = header;
         }
-        void* const content = NativeField<void*>(product, 0x70u);
-        void* const bottom = content
-            ? NativeField<void*>(content, kNextSiblingOffset) : nullptr;
-        if (bottom && vtable(bottom) == imageBase + kGroupVtableRva &&
-            NativeField<void*>(bottom, kParentOffset) == root &&
-            NativeField<std::uint32_t>(bottom, kNodeIdOffset) == 60u) {
+        GuiNode* bottom = sl->content ? sl->content->nextSibling : nullptr;
+        if (bottom && VtableRva(bottom, imageBase) == kGroupVtableRva &&
+            bottom->parent == root && bottom->nodeId == 60u) {
             anchors.footers[0] = bottom;
         }
-        void* const buttons = NativeField<void*>(product, 0x534u);
-        if (buttons && vtable(buttons) == imageBase + kPersistentTextVtableRva &&
-            NativeField<void*>(buttons, kParentOffset) == root) {
-            anchors.footers[1] = buttons;
+        if (sl->buttons && VtableRva(sl->buttons, imageBase) == kPersistentTextVtable && sl->buttons->parent == root) {
+            anchors.footers[1] = sl->buttons;
         }
     }
     return anchors;
 }
 
-bool IsHeader(void* node, const VerticalAnchors& anchors, std::uintptr_t imageBase) {
+bool IsHeader(void* rawNode, const VerticalAnchors& anchors, std::uintptr_t imageBase) {
+    auto* node = static_cast<GuiNode*>(rawNode);
     if (!node) return false;
     if (node == anchors.header) return true;
-    if (!anchors.historiaRoot ||
-        NativeField<void*>(node, kParentOffset) != anchors.historiaRoot ||
-        reinterpret_cast<std::uintptr_t>(NativeField<void*>(node, 0u)) !=
-            imageBase + kGroupVtableRva) return false;
-    // Native templates in 7EB6E0, including alternate counter/map modes.
-    switch (NativeField<std::uint32_t>(node, kNodeIdOffset)) {
+    if (!anchors.historiaRoot || node->parent != anchors.historiaRoot ||
+        VtableRva(node, imageBase) != kGroupVtableRva) {
+        return false;
+    }
+
+    switch (node->nodeId) {
     case 740u: case 1583u: case 1442u: // Title and total fragments
     case 755u: case 1687u: case 1574u: case 1711u: // Gate Matrix panels
         return true;
@@ -504,32 +394,37 @@ display::ScissorRect CorrectScissor(
     display::ScissorRect source, display::ScissorRect corrected,
     const display::AspectRatio& aspect) {
     if (!g_historiaListDraw || !aspect.valid || !aspect.correctionRequired ||
-        aspect.safeScaleY <= 0.0f || aspect.safeScaleY >= 1.0f) return corrected;
-    void* const list = g_historiaListDraw;
-    const double x = NativeField<float>(list, kPositionXOffset) - 4.0;
-    const double y = NativeField<float>(list, 0xACu);
-    const double width = NativeField<int>(list, 276u);
-    const double height = NativeField<int>(list, 280u);
-    const auto matches = [&](double scaleX, double scaleY) {
-        const double actualWidth = static_cast<double>(source.right) - source.left;
-        return std::fabs(source.left - x * scaleX) <= 1.5 &&
-            std::fabs(source.top - y * scaleY) <= 1.5 &&
-            std::fabs(source.bottom - (y + height) * scaleY) <= 2.0 &&
-            actualWidth >= (width + 8.0) * scaleX - 1.5 &&
-            actualWidth <= (width + 16.0) * scaleX + 1.5;
+        aspect.safeScaleY <= 0.0f || aspect.safeScaleY >= 1.0f) {
+        return corrected;
+    }
+
+    GuiNode* const list = g_historiaListDraw;
+    const double x = list->posX - 4.0;
+    const double y = list->posY;
+    const double w = list->clipWidth;
+    const double h = list->clipHeight;
+
+    const auto matches = [&](double sx, double sy) {
+        const double actualW = static_cast<double>(source.right) - source.left;
+        return fabs(source.left   - x * sx) <= 1.5 &&
+               fabs(source.top    - y * sy) <= 1.5 &&
+               fabs(source.bottom - (y + h) * sy) <= 2.0 &&
+               actualW >= (w + 8.0) * sx - 1.5 &&
+               actualW <= (w + 16.0) * sx + 1.5;
     };
-    // 89B070 clips from local +A8, while its children use the world matrix.
-    // 7A4830 may first scale the authored rectangle to the back buffer.
-    if (!matches(1.0, 1.0) &&
-        !matches(aspect.width / 1280.0, aspect.height / 720.0)) return corrected;
+
+    if (!matches(1.0, 1.0) && !matches(aspect.width / 1280.0, aspect.height / 720.0))
+        return corrected;
+
     const double gutter = (aspect.height - aspect.width * (9.0 / 16.0)) * 0.5;
-    corrected.top = static_cast<std::int32_t>(std::floor(corrected.top - gutter));
-    corrected.bottom = static_cast<std::int32_t>(std::ceil(corrected.bottom - gutter));
+    corrected.top    = static_cast<int32_t>(floor(corrected.top - gutter));
+    corrected.bottom = static_cast<int32_t>(ceil(corrected.bottom - gutter));
     return corrected;
 }
 
-void Initialize() {
+bool Initialize() {
     InitOnceExecuteOnce(&g_once, &InitializeOnce, nullptr, nullptr);
+    return g_updateDetour.IsInstalled();
 }
 
 } // namespace novafix::game::xiii2_menu_chrome

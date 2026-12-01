@@ -1,6 +1,6 @@
 #pragma once
 
-#include "input/prompt_policy.h"
+#include "input/activity.h"
 
 namespace novafix::game {
 

@@ -1,6 +1,6 @@
 #pragma once
 
-#include "game/titles/lightning_returns/ui/text_editor/session_context.h"
+#include "game/titles/lightning_returns/ui/text_editor/editor.h"
 
 #include <windows.h>
 

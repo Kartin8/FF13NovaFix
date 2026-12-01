@@ -1,11 +1,10 @@
 #include "game/titles/ff13/ui/gui_aspect.h"
 
-#include "display/aspect_runtime.h"
+#include "display/aspect_ratio.h"
 #include "game/core/image_view.h"
-#include "game/titles/ff13/camera/aspect_ratio_internal.h"
-#include "game/titles/ff13/ui/minimap_aspect.h"
+#include "game/titles/ff13/camera/aspect_ratio.h"
+#include "game/titles/ff13/ui/ff13_gui.h"
 #include "game/titles/ff13/ui/minimap_layout.h"
-#include "game/titles/ff13/ui/minimap_tilt.h"
 #include "patch/detour32.h"
 #include "patch/relative_branch.h"
 #include "patch/transaction.h"
@@ -47,11 +46,10 @@ constexpr std::uint32_t kGuiProjectionRva = 0x905980u - 0x400000u;
 constexpr std::uint32_t kGuiViewRva = 0x905B80u - 0x400000u;
 constexpr std::uint32_t kGuiProjectionCallRva = 0x905883u - 0x400000u;
 constexpr std::uint32_t kGuiViewCallRva = 0x9058A0u - 0x400000u;
-constexpr std::uint32_t kTitleWallpaperMatrixRva = 0xCD4620u - 0x400000u;
-constexpr std::uint32_t kTitleDrawCallRva = 0xCC4F20u - 0x400000u;
-constexpr std::uint32_t kTitleGeometryDrawRva = 0xC97270u - 0x400000u;
-constexpr std::uint32_t kGuiManagerPointerRva = 0x2826A4Cu - 0x400000u;
-constexpr std::uint32_t kTitleLogoVtableRva = 0x11997B0u - 0x400000u;
+constexpr std::uint32_t kTitleWallpaperMatrixRva = Rva(0xCD4620u);
+constexpr std::uint32_t kTitleDrawCallRva        = Rva(0xCC4F20u);
+constexpr std::uint32_t kTitleGeometryDrawRva    = Rva(0xC97270u);
+constexpr std::uint32_t kTitleLogoVtableRva      = Rva(0x11997B0u);
 constexpr std::array<std::byte, 5> kTitleWallpaperMatrixPrefix{
     std::byte{0x83}, std::byte{0xEC}, std::byte{0x68},
     std::byte{0x56}, std::byte{0x8B}};
@@ -99,7 +97,7 @@ patch::Detour32 g_titleGeometryDetour;
 VfxMatrixFn g_titleWallpaperMatrix{};
 VfxDrawFn g_titleDrawCall{};
 VfxGeometryDrawFn g_titleGeometryDraw{};
-void** g_guiManagerPointer{};
+GuiManager** g_guiManagerPointer{};
 void* g_titleLogoVtable{};
 GuiMatrixFn g_guiMatrix{};
 GuiDrawFn g_guiDraw{};
@@ -115,11 +113,6 @@ struct MinimapDrawLayoutContext {
     ff13_ui::MinimapLayout layout{};
 };
 thread_local MinimapDrawLayoutContext g_minimapLayout{};
-
-template <typename T>
-T& Field(void* object, std::size_t offset) {
-    return *reinterpret_cast<T*>(static_cast<std::byte*>(object) + offset);
-}
 
 enum class TitleLayer {
     Wallpaper,
@@ -164,12 +157,13 @@ TitleUnitInfo LayerForUnit(void* unit) {
         if (std::strcmp(parentName, "Root") == 0) {
             const char* const name = UnitName(child);
             if (!name) break;
-            constexpr char wallpaper[] = "\x95\xC7\x8E\x86\x81\x51\x94\x92";
-            constexpr char darkWallpaper[] = "\x95\xC7\x8E\x86\x81\x51\x8D\x95";
-            constexpr char crest[] = "\x83\x8D\x83\x53";
+            // Shift-JIS VFX unit names under "Root":
+            constexpr char wallpaper[] = "\x95\xC7\x8E\x86\x81\x51\x94\x92";     // 壁紙＿白 (Wallpaper_White)
+            constexpr char darkWallpaper[] = "\x95\xC7\x8E\x86\x81\x51\x8D\x95"; // 壁紙＿黒 (Wallpaper_Black)
+            constexpr char crest[] = "\x83\x8D\x83\x53";                         // ロゴ (Logo)
             constexpr char greyCrest[] =
-                "\x83\x8D\x83\x53(\x83\x4F\x83\x8C\x83\x43\x81\x6A";
-            constexpr char letters[] = "\x83\x8D\x83\x53\x8C\xC2\x95\xCA";
+                "\x83\x8D\x83\x53(\x83\x4F\x83\x8C\x83\x43\x81\x6A";             // ロゴ(グレイ） (Logo Grey)
+            constexpr char letters[] = "\x83\x8D\x83\x53\x8C\xC2\x95\xCA";       // ロゴ個別 (Logo Individual)
             if (std::strcmp(name, wallpaper) == 0) {
                 return {TitleLayer::Wallpaper, parent};
             }
@@ -204,14 +198,14 @@ TitleUnitInfo LayerForUnit(void* unit) {
 
 int TitleLogoMode() {
     if (!g_guiManagerPointer || !g_titleLogoVtable) return 0;
-    void* const manager = *g_guiManagerPointer;
+    GuiManager* const manager = *g_guiManagerPointer;
     if (!manager) return 0;
-    void* product = Field<void*>(manager, 712u);
+    GuiProduct* product = manager->products;
     for (unsigned count = 0; product && count < 32u; ++count) {
-        if (Field<void*>(product, 0u) == g_titleLogoVtable) {
+        if (product->vtable == g_titleLogoVtable) {
             return Field<int>(product, 0x184u);
         }
-        product = Field<void*>(product, 8u);
+        product = product->next;
     }
     return 0;
 }
@@ -227,10 +221,11 @@ void* __fastcall TitleWallpaperMatrixHook(void* unitMatrix, void*,
     if (!result || !unit || !unitMatrix || !aspect.valid ||
         !aspect.correctionRequired) return result;
     if (unitMatrix != static_cast<std::byte*>(unit) + 0xACu) return result;
+    if (!TitleLogoActive()) return result;
     const auto layer = LayerForUnit(unit).layer;
-    if (layer == TitleLayer::Count || !TitleLogoActive()) return result;
+    if (layer == TitleLayer::Count) return result;
     auto* const matrix = static_cast<float*>(unitMatrix);
-    if (layer == TitleLayer::Wallpaper && aspect.correctionRequired &&
+    if (layer == TitleLayer::Wallpaper &&
         aspect.safeScaleX > 0.0f && aspect.safeScaleY > 0.0f) {
         for (const std::size_t index : {0u, 4u, 8u}) {
             matrix[index] /= aspect.safeScaleX;
@@ -244,12 +239,14 @@ void* __fastcall TitleWallpaperMatrixHook(void* unitMatrix, void*,
 
 int __fastcall TitleDrawHook(void* drawControl, void*) {
     if (!drawControl ||
-        !display::CurrentAspectRatio().correctionRequired)
+        !display::CurrentAspectRatio().correctionRequired ||
+        !TitleLogoActive()) {
         return g_titleDrawCall(drawControl);
+    }
     void* const unit = Field<void*>(drawControl, 8u);
     const auto info = LayerForUnit(unit);
     const auto layer = info.layer;
-    if (layer == TitleLayer::Count || !TitleLogoActive()) {
+    if (layer == TitleLayer::Count) {
         return g_titleDrawCall(drawControl);
     }
     const auto previous = g_activeTitleDrawLayer;
@@ -315,11 +312,6 @@ int __fastcall TitleGeometryDrawHook(void* model, void*, void* renderState,
     return g_titleGeometryDraw(model, renderState, mesh, adjusted.data());
 }
 
-void* Target(const ImageView& image, std::uint32_t rva) {
-    const auto range = image.At(rva, 1u);
-    return range ? const_cast<std::byte*>(range->data()) : nullptr;
-}
-
 int __fastcall GuiMatrixHook(void* shader, void*, const float* matrix) {
     const auto aspect = display::CurrentAspectRatio();
     const bool safeArea = g_guiDrawDepth != 0u && matrix && aspect.valid &&
@@ -358,7 +350,7 @@ int __fastcall GuiDrawHook(void* task, void*) {
 double __cdecl MinimapAspectHook() {
     const auto aspect = display::CurrentAspectRatio();
     if (!aspect.valid || !aspect.correctionRequired) return g_guiAspect();
-    return ff13_ui::MinimapCameraInverseAspect(aspect, 0.0f);
+    return 1.0f / display::kAuthoredAspectRatio;
 }
 
 void* __fastcall MinimapDrawHook(void* product, void*, int pass) {
@@ -466,7 +458,7 @@ bool RegisterProjectionCalls(patch::Transaction& calls,
 }
 
 void Prepare(const ImageView& image) {
-    g_guiManagerPointer = reinterpret_cast<void**>(
+    g_guiManagerPointer = reinterpret_cast<GuiManager**>(
         Target(image, kGuiManagerPointerRva));
     g_titleLogoVtable = Target(image, kTitleLogoVtableRva);
     g_guiProjection =

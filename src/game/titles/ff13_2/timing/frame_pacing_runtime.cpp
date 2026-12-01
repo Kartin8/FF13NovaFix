@@ -2,16 +2,11 @@
 
 #include "diagnostics/hook_profiler.h"
 #include "diagnostics/log.h"
-#include "common/guarded_call.h"
 #include "game/core/game_profile.h"
 #include "game/core/image_view.h"
 #include "game/shared/timing/frame_pacing.h"
-#include "game/titles/ff13_2/timing/frame_timing_policy.h"
-#include "game/shared/timing/frame_pacing_state.h"
-#include "game/titles/ff13_2/timing/delta_guard.h"
 #include "overlay/overlay.h"
 #include "patch/detour32.h"
-#include "patch/memory_access.h"
 #include "patch/relative_branch.h"
 #include "patch/transaction.h"
 #include "performance/frame_limiter.h"
@@ -20,12 +15,15 @@
 
 #include <windows.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <bit>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -33,12 +31,13 @@
 namespace novafix::game::xiii2_frame_pacing_runtime {
 namespace {
 
-constexpr ULONGLONG kWaitPatchRetryIntervalMs = 30'000u;
 constexpr std::uint32_t kStatePointerRva = 0x4D67208u;
 constexpr std::uint32_t kSetterRva = 0x802610u;
 constexpr std::uint32_t kDeltaRva = 0x802660u;
 constexpr std::uint32_t kFrameSignalRva = 0x6417E0u;
-constexpr std::uint32_t kWaitTimeoutRva = 0x8027DAu;
+constexpr std::uint32_t kWaitSiteRva = 0x8027DAu;
+constexpr std::uint32_t kWaitCallOffset = 3u;
+constexpr std::uint32_t kWaitForSingleObjectIatRva = 0x9500E8u;
 constexpr std::uint32_t kGameMainPointerRva = 0x1FABAA8u;
 constexpr std::uint32_t kGameMainVtableRva = 0x9546F0u;
 constexpr std::uint32_t kFrameSourceVtableRva = 0x1ED86E8u;
@@ -56,37 +55,26 @@ constexpr std::array<std::uint8_t, 5> kFrameSignalPrefix{
     0xE9, 0x8B, 0xB4, 0x1D, 0x00,
 };
 
-struct DeltaCallSite {
-    std::uint32_t rva;
-    std::array<std::uint8_t, 5> expected;
-};
-
 // Redirect callers because C02660 retries into its own prologue.
-constexpr std::array<DeltaCallSite, 4> kDeltaCallSites{{
+constexpr std::array<patch::RelativeCallSite, 4> kDeltaCallSites{{
     {0x8043C2u, {0xE8, 0x99, 0xE2, 0xFF, 0xFF}},
     {0x804400u, {0xE8, 0x5B, 0xE2, 0xFF, 0xFF}},
     {0x804E8Au, {0xE8, 0xD1, 0xD7, 0xFF, 0xFF}},
     {0x8050EAu, {0xE8, 0x71, 0xD5, 0xFF, 0xFF}},
 }};
 
-struct FrameSignalCallSite {
-    std::uint32_t rva;
-    std::array<std::uint8_t, 5> expected;
-};
-
 // Wait between the render-ring drain and simulation-delta read.
-constexpr std::array<FrameSignalCallSite, 2> kFrameSignalCallSites{{
+constexpr std::array<patch::RelativeCallSite, 2> kFrameSignalCallSites{{
     {0x804E7Au, {0xE8, 0x61, 0xC9, 0xE3, 0xFF}},
     {0x8050DAu, {0xE8, 0x01, 0xC7, 0xE3, 0xFF}},
 }};
 
-constexpr std::array<std::uint8_t, 2> kWaitInfinite{
-    0x6A, 0xFF,
+// 6A FF (push INFINITE), 50 (push eax), FF 15 <WaitForSingleObject IAT>
+constexpr std::array<std::uint8_t, 5> kWaitSitePrefix{
+    0x6A, 0xFF, 0x50, 0xFF, 0x15,
 };
-// A 1-ms wait yields without restoring the native 29.97 Hz coupling.
-constexpr std::array<std::uint8_t, 2> kWaitYield{
-    0x6A, 0x01,
-};
+constexpr std::size_t kWaitSiteSize = 9u;
+constexpr std::size_t kWaitCallSize = 6u;
 constexpr std::array<std::uint8_t, 8> kMovieOpenPrefix{
     0x83, 0xEC, 0x20, 0x53, 0x56, 0x8B, 0xF1, 0x57,
 };
@@ -107,6 +95,7 @@ using MovieOpenFn = void (__thiscall*)(
     std::uint32_t rangeEndHigh);
 using VeffUpdateFn = int (__thiscall*)(void* effect,
                                       float deltaMilliseconds);
+using WaitForSingleObjectFn = DWORD (WINAPI*)(HANDLE, DWORD);
 
 INIT_ONCE g_initializeOnce = INIT_ONCE_STATIC_INIT;
 std::atomic_bool g_supported{};
@@ -115,6 +104,8 @@ float* g_frameState{};
 void** g_gameMainPointer{};
 void* g_gameMainVtable{};
 void* g_frameSourceVtable{};
+std::uintptr_t g_imageBegin{};
+std::uintptr_t g_imageEnd{};
 float* g_changedFrameSourceRate{};
 float g_originalFrameSourceRate{};
 float g_appliedFrameSourceRate{};
@@ -129,30 +120,45 @@ ReadDeltaFn g_originalReadDelta{};
 FrameSignalFn g_originalFrameSignal{};
 MovieOpenFn g_originalMovieOpen{};
 VeffUpdateFn g_originalVeffUpdate{};
+WaitForSingleObjectFn const* g_waitIatSlot{};
 std::atomic_bool g_movieOpenPending{};
 std::atomic<void*> g_pendingMoviePlayer{};
+std::atomic_bool g_movieOpenInFlight{false};
 std::atomic_uint32_t g_deltaGeneration{1u};
 thread_local std::uint32_t g_seenDeltaGeneration{};
 thread_local LARGE_INTEGER g_lastPresentationCounter{};
 LARGE_INTEGER g_counterFrequency{};
 SRWLOCK g_stateLock = SRWLOCK_INIT;
-ULONGLONG g_waitPatchRetryAt{};
-bool g_waitPatchApplyFailureLogged{};
-bool g_waitPatchRevertFailureLogged{};
 
-bool IsReadable(const void* address, std::size_t size) {
-    if (!address || size == 0u) return false;
-    MEMORY_BASIC_INFORMATION memory{};
-    if (VirtualQuery(address, &memory, sizeof(memory)) != sizeof(memory) ||
-        memory.State != MEM_COMMIT ||
-        (memory.Protect & (PAGE_GUARD | PAGE_NOACCESS))) {
-        return false;
+float AdjustedFrameSourceRate(float requestedRate, std::int32_t gameMode,
+                              bool enabled, std::uint32_t configuredLimit) {
+    constexpr float kSteamNormalRate = 59.94006f;
+    constexpr float kXboxNormalRate = 29.97003f;
+    constexpr float kRateTolerance = 0.001f;
+    const bool supportedProfile = configuredLimit == 0u || configuredLimit >= 30u;
+    if (!enabled || !supportedProfile || gameMode != 1 ||
+        !std::isfinite(requestedRate) ||
+        std::fabs(requestedRate - kSteamNormalRate) > kRateTolerance) {
+        return requestedRate;
     }
-    const auto begin = reinterpret_cast<std::uintptr_t>(address);
-    const auto regionEnd =
-        reinterpret_cast<std::uintptr_t>(memory.BaseAddress) +
-        memory.RegionSize;
-    return begin <= regionEnd && size <= regionEnd - begin;
+    return kXboxNormalRate;
+}
+
+bool CanDecouplePresentation(std::int32_t gameMode) {
+    return gameMode >= 0 && gameMode <= 2;
+}
+
+std::uint32_t WallDeltaTicks(std::uint64_t elapsedCounter,
+                             std::uint64_t counterFrequency) {
+    constexpr double kEngineTicksPerSecond = 300000.0;
+    if (!counterFrequency) return 1u;
+    const double ticks =
+        static_cast<double>(elapsedCounter) * kEngineTicksPerSecond /
+        static_cast<double>(counterFrequency);
+    const double bounded = std::clamp(
+        std::round(ticks), 1.0,
+        static_cast<double>((std::numeric_limits<std::uint32_t>::max)()));
+    return static_cast<std::uint32_t>(bounded);
 }
 
 void WriteFloat(float* address, float value) {
@@ -192,15 +198,11 @@ std::optional<FrameSourceView> CurrentFrameSource() {
         cache.gameMain = gameMain;
         if (!gameMain) return std::nullopt;
 
-        constexpr std::size_t kFrameSourceObjectEnd =
-            748u + sizeof(std::int32_t);
         auto* bytes = static_cast<std::byte*>(gameMain);
         void* source = bytes + 8u;
         auto* rate = reinterpret_cast<float*>(bytes + 12u);
         auto* mode = reinterpret_cast<std::int32_t*>(bytes + 748u);
-        if (!IsReadable(gameMain, kFrameSourceObjectEnd) ||
-            !patch::memory::IsWritable(rate, sizeof(*rate)) ||
-            *reinterpret_cast<void**>(gameMain) != g_gameMainVtable ||
+        if (*reinterpret_cast<void**>(gameMain) != g_gameMainVtable ||
             *reinterpret_cast<void**>(source) != g_frameSourceVtable) {
             return std::nullopt;
         }
@@ -228,8 +230,7 @@ void ForgetFrameSourceChange() {
 
 void RestoreFrameSource() {
     float* rate = g_changedFrameSourceRate;
-    if (rate && patch::memory::IsWritable(rate, sizeof(float)) &&
-        SameFloat(*rate, g_appliedFrameSourceRate)) {
+    if (rate && SameFloat(*rate, g_appliedFrameSourceRate)) {
         WriteFloat(rate, g_originalFrameSourceRate);
     }
     ForgetFrameSourceChange();
@@ -241,14 +242,13 @@ void ClearMovieOpenPending() {
 }
 
 bool IsMovieOpenPending() {
+    if (g_movieOpenInFlight.load(std::memory_order_acquire)) return true;
     if (!g_movieOpenPending.load(std::memory_order_acquire)) return false;
     const auto* player = static_cast<const std::byte*>(
         g_pendingMoviePlayer.load(std::memory_order_acquire));
     constexpr std::size_t kOpenAcceptedOffset = 205u;
     constexpr std::size_t kFirstFrameReadyOffset = 206u;
-    if (!player ||
-        !IsReadable(player + kOpenAcceptedOffset,
-                    sizeof(std::uint8_t) * 2u)) {
+    if (!player) {
         ClearMovieOpenPending();
         return false;
     }
@@ -267,13 +267,12 @@ void ApplyFrameSourcePolicy(
     presentationMode = false;
     const auto source = CurrentFrameSource();
     if (!source) return;
-    presentationMode = xiii2_frame_timing_policy::Xiii2CanDecouplePresentation(
-        source->mode);
+    presentationMode = CanDecouplePresentation(source->mode);
     const bool ownsCurrentSource =
         g_changedFrameSourceRate == source->rate;
     const float original = ownsCurrentSource
         ? g_originalFrameSourceRate : *source->rate;
-    const float adjusted = xiii2_frame_timing_policy::Xiii2FrameSourceRate(
+    const float adjusted = AdjustedFrameSourceRate(
         original, source->mode, settings.highFpsCorrectness,
         settings.frameRateLimit);
     if (ownsCurrentSource && SameFloat(adjusted, original)) {
@@ -307,7 +306,7 @@ void __fastcall SetFrameRateHook(
         const float requested = ownsCurrentSource && source->mode == 1 &&
             SameFloat(frameRate, g_appliedFrameSourceRate)
             ? g_originalFrameSourceRate : frameRate;
-        const float adjusted = xiii2_frame_timing_policy::Xiii2FrameSourceRate(
+        const float adjusted = AdjustedFrameSourceRate(
             requested, source->mode, settings.highFpsCorrectness,
             settings.frameRateLimit);
         if (!SameFloat(adjusted, requested)) {
@@ -335,46 +334,46 @@ void __fastcall MovieOpenHook(
 
     const auto* bytes = static_cast<const std::byte*>(player);
     constexpr std::size_t kPlayerActiveOffset = 204u;
-    if (bytes &&
-        IsReadable(bytes + kPlayerActiveOffset, sizeof(std::uint8_t)) &&
-        !*reinterpret_cast<const std::uint8_t*>(
-            bytes + kPlayerActiveOffset)) {
-        g_pendingMoviePlayer.store(player, std::memory_order_release);
-        g_movieOpenPending.store(true, std::memory_order_release);
+    constexpr std::size_t kOpenAcceptedOffset = 205u;
+    constexpr std::size_t kFirstFrameReadyOffset = 206u;
+    const bool wasInactive = bytes &&
+        !*reinterpret_cast<const std::uint8_t*>(bytes + kPlayerActiveOffset);
+    if (wasInactive) {
+        g_movieOpenInFlight.store(true, std::memory_order_release);
     }
     original(player, source, path, pathSize, memorySource, loop, audioTrack,
              rangeStartLow, rangeStartHigh, rangeEndLow, rangeEndHigh);
+    if (wasInactive) {
+        const auto* state =
+            reinterpret_cast<const volatile std::uint8_t*>(bytes);
+        if (state[kOpenAcceptedOffset] && !state[kFirstFrameReadyOffset]) {
+            g_pendingMoviePlayer.store(player, std::memory_order_release);
+            g_movieOpenPending.store(true, std::memory_order_release);
+        } else {
+            ClearMovieOpenPending();
+        }
+        g_movieOpenInFlight.store(false, std::memory_order_release);
+    }
 }
 
 bool IsMenuHighlightEffect(const void* effect) {
+    constexpr std::size_t kHandleOffset = 244u;
     constexpr std::size_t kResourceNameOffset = 252u;
     if (!effect) return false;
-
-    // The game keeps this effect alive for the whole call.
-    // Fault-guard the two pointer reads, but avoid two VirtualQuery calls for every effect on every frame.
-#if defined(_MSC_VER)
-    __try {
-        const auto* bytes = static_cast<const std::byte*>(effect);
-        const char* resourceName = *reinterpret_cast<const char* const*>(
-            bytes + kResourceNameOffset);
-        return resourceName &&
-            std::memcmp(resourceName, kMenuHighlightResource,
-                        sizeof(kMenuHighlightResource)) == 0;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    const auto* bytes = static_cast<const std::byte*>(effect);
+    // sub_8DE9A0 leaves +252 uninitialized until sub_8DEA60 binds +244.
+    if (*reinterpret_cast<const std::int32_t*>(bytes + kHandleOffset) == -1) {
         return false;
     }
-#else
-    bool match{};
-    const bool readable = guarded_call::Run([&] {
-        const auto* bytes = static_cast<const std::byte*>(effect);
-        const char* resourceName = *reinterpret_cast<const char* const*>(
-            bytes + kResourceNameOffset);
-        match = resourceName &&
-            std::memcmp(resourceName, kMenuHighlightResource,
-                        sizeof(kMenuHighlightResource)) == 0;
-    });
-    return readable && match;
-#endif
+    const auto resourceAddr = reinterpret_cast<std::uintptr_t>(
+        *reinterpret_cast<const char* const*>(bytes + kResourceNameOffset));
+    if (resourceAddr < g_imageBegin ||
+        resourceAddr + sizeof(kMenuHighlightResource) > g_imageEnd) {
+        return false;
+    }
+    return std::memcmp(reinterpret_cast<const char*>(resourceAddr),
+                       kMenuHighlightResource,
+                       sizeof(kMenuHighlightResource)) == 0;
 }
 
 int __fastcall VeffUpdateHook(
@@ -391,11 +390,23 @@ int __fastcall VeffUpdateHook(
             std::memory_order_acquire);
     if (highRefreshActive && wallTicks != 0u &&
         IsMenuHighlightEffect(effect)) {
+        constexpr float kEngineTicksPerMillisecond = 300.0f;
         deltaMilliseconds =
-            xiii2_frame_timing_policy::Xiii2VeffDeltaMilliseconds(
-                deltaMilliseconds, wallTicks, highRefreshActive);
+            static_cast<float>(wallTicks) / kEngineTicksPerMillisecond;
     }
     return original(effect, deltaMilliseconds);
+}
+
+DWORD WINAPI RenderWaitHook(HANDLE handle, DWORD milliseconds) {
+    // 0-ms poll consumes the 29.97 Hz event in high-refresh mode without
+    // modifying .text at runtime or sleeping 1 ms per frame.
+    const DWORD timeout =
+        frame_pacing::state::highRefreshPresentationActive.load(
+            std::memory_order_acquire)
+            ? 0u : milliseconds;
+    WaitForSingleObjectFn const wait =
+        g_waitIatSlot ? *g_waitIatSlot : &WaitForSingleObject;
+    return wait(handle, timeout);
 }
 
 void __cdecl FrameSignalWithPacingHook() {
@@ -419,12 +430,9 @@ std::uint32_t* __fastcall ReadDeltaHook(
     ReadDeltaFn original = g_originalReadDelta;
     if (!original) return output;
     std::uint32_t* result = original(state, output);
-    if (!result) return result;
+    if (!result || result != output) return result;
 
-    std::uint32_t rawTicks{};
-    if (!xiii2_delta_guard::TryRead(result, output, rawTicks)) {
-        return result;
-    }
+    const std::uint32_t rawTicks = *result;
     std::uint32_t appliedTicks = rawTicks;
     if (frame_pacing::state::ownershipActive.load(
             std::memory_order_acquire)) {
@@ -440,17 +448,13 @@ std::uint32_t* __fastcall ReadDeltaHook(
             if (QueryPerformanceCounter(&now)) {
                 if (g_lastPresentationCounter.QuadPart != 0 &&
                     now.QuadPart > g_lastPresentationCounter.QuadPart) {
-                    appliedTicks =
-                        xiii2_frame_timing_policy::Xiii2WallDeltaTicks(
+                    appliedTicks = WallDeltaTicks(
                         static_cast<std::uint64_t>(
                             now.QuadPart -
                             g_lastPresentationCounter.QuadPart),
                         static_cast<std::uint64_t>(
                             g_counterFrequency.QuadPart));
-                    if (!xiii2_delta_guard::TryWrite(
-                            result, output, appliedTicks)) {
-                        return result;
-                    }
+                    *result = appliedTicks;
                 }
                 g_lastPresentationCounter = now;
             }
@@ -463,88 +467,41 @@ std::uint32_t* __fastcall ReadDeltaHook(
     return result;
 }
 
-bool InstallDeltaCallRedirects(
-    const ImageView& image, std::byte* delta) {
-    const std::uint32_t firstRva = kDeltaCallSites.front().rva;
-    const std::uint32_t lastRva = kDeltaCallSites.back().rva;
+std::unique_ptr<patch::Transaction> InstallCallRedirects(
+    const ImageView& image, const char* name,
+    std::span<const patch::RelativeCallSite> sites, const void* hook) {
+    if (sites.empty()) return nullptr;
+    const std::uint32_t firstRva = sites.front().rva;
+    const std::uint32_t lastRva = sites.back().rva;
     const std::size_t regionSize =
         static_cast<std::size_t>(lastRva - firstRva) + 5u;
     const auto region = image.At(firstRva, regionSize);
-    if (!region) return false;
+    if (!region) return nullptr;
     std::byte* regionBase = const_cast<std::byte*>(region->data());
 
     auto transaction = std::make_unique<patch::Transaction>(
-        "ff13-2-stable-delta-call-sites",
-        std::span<std::byte>(regionBase, regionSize),
+        name, std::span<std::byte>(regionBase, regionSize),
         patch::registry::Kind::Detour);
-    for (const DeltaCallSite& site : kDeltaCallSites) {
+    for (const patch::RelativeCallSite& site : sites) {
         const auto callRange = image.At(site.rva, site.expected.size());
         if (!callRange ||
             std::memcmp(callRange->data(), site.expected.data(),
                         site.expected.size()) != 0) {
-            return false;
+            return nullptr;
         }
         std::byte* call = const_cast<std::byte*>(callRange->data());
         const auto replacement = patch::EncodeRelativeCall32(
             reinterpret_cast<std::uintptr_t>(call),
-            reinterpret_cast<std::uintptr_t>(&ReadDeltaHook));
+            reinterpret_cast<std::uintptr_t>(hook));
         if (!replacement ||
             !transaction->Add(
                 site.rva - firstRva,
                 std::as_bytes(std::span{site.expected}), *replacement)) {
-            return false;
+            return nullptr;
         }
     }
-
-    g_originalReadDelta = reinterpret_cast<ReadDeltaFn>(delta);
-    if (transaction->Apply() != patch::ApplyStatus::Applied) {
-        g_originalReadDelta = nullptr;
-        return false;
-    }
-    g_deltaCallsPatch = std::move(transaction);
-    return true;
-}
-
-bool InstallFrameSignalCallRedirects(
-    const ImageView& image, std::byte* frameSignal) {
-    const std::uint32_t firstRva = kFrameSignalCallSites.front().rva;
-    const std::uint32_t lastRva = kFrameSignalCallSites.back().rva;
-    const std::size_t regionSize =
-        static_cast<std::size_t>(lastRva - firstRva) + 5u;
-    const auto region = image.At(firstRva, regionSize);
-    if (!region) return false;
-    std::byte* regionBase = const_cast<std::byte*>(region->data());
-
-    auto transaction = std::make_unique<patch::Transaction>(
-        "ff13-2-store-style-game-boundary-pacing",
-        std::span<std::byte>(regionBase, regionSize),
-        patch::registry::Kind::Detour);
-    for (const FrameSignalCallSite& site : kFrameSignalCallSites) {
-        const auto callRange = image.At(site.rva, site.expected.size());
-        if (!callRange ||
-            std::memcmp(callRange->data(), site.expected.data(),
-                        site.expected.size()) != 0) {
-            return false;
-        }
-        std::byte* call = const_cast<std::byte*>(callRange->data());
-        const auto replacement = patch::EncodeRelativeCall32(
-            reinterpret_cast<std::uintptr_t>(call),
-            reinterpret_cast<std::uintptr_t>(&FrameSignalWithPacingHook));
-        if (!replacement ||
-            !transaction->Add(
-                site.rva - firstRva,
-                std::as_bytes(std::span{site.expected}), *replacement)) {
-            return false;
-        }
-    }
-
-    g_originalFrameSignal = reinterpret_cast<FrameSignalFn>(frameSignal);
-    if (transaction->Apply() != patch::ApplyStatus::Applied) {
-        g_originalFrameSignal = nullptr;
-        return false;
-    }
-    g_frameSignalCallsPatch = std::move(transaction);
-    return true;
+    if (transaction->Apply() != patch::ApplyStatus::Applied) return nullptr;
+    return transaction;
 }
 
 void RollBackInstallation() {
@@ -552,7 +509,11 @@ void RollBackInstallation() {
         false, std::memory_order_release);
     g_veffUpdateDetour.RevertAndClear(g_originalVeffUpdate);
     g_movieOpenDetour.RevertAndClear(g_originalMovieOpen);
-    g_waitPatch.reset();
+    if (g_waitPatch) {
+        g_waitPatch->Revert();
+        g_waitPatch.reset();
+        g_waitIatSlot = nullptr;
+    }
     if (g_frameSignalCallsPatch) {
         g_frameSignalCallsPatch->Revert();
         g_frameSignalCallsPatch.reset();
@@ -574,12 +535,18 @@ BOOL CALLBACK InitializeImpl(PINIT_ONCE, PVOID, PVOID*) {
         return TRUE;
     }
 
+    const auto imageBytes = image->Bytes();
+    g_imageBegin = reinterpret_cast<std::uintptr_t>(imageBytes.data());
+    g_imageEnd = g_imageBegin + imageBytes.size();
+
     const auto setter = image->At(kSetterRva, kSetterPrefix.size());
     const auto statePointer = image->At(kStatePointerRva, sizeof(float*));
     const auto delta = image->At(kDeltaRva, kDeltaPrefix.size());
     const auto frameSignal = image->At(
         kFrameSignalRva, kFrameSignalPrefix.size());
-    const auto wait = image->At(kWaitTimeoutRva, kWaitInfinite.size());
+    const auto waitSite = image->At(kWaitSiteRva, kWaitSiteSize);
+    const auto waitIatAddress = image->Address32(
+        kWaitForSingleObjectIatRva, sizeof(void*));
     const auto gameMainPointer = image->At(
         kGameMainPointerRva, sizeof(void*));
     const auto gameMainVtable = image->At(
@@ -588,7 +555,15 @@ BOOL CALLBACK InitializeImpl(PINIT_ONCE, PVOID, PVOID*) {
         kFrameSourceVtableRva, sizeof(void*));
     const auto movieOpen = image->At(kMovieOpenRva, kMovieOpenPrefix.size());
     const auto veffUpdate = image->At(kVeffUpdateRva, kVeffUpdatePrefix.size());
-    if (!setter || !statePointer || !delta || !frameSignal || !wait ||
+    std::array<std::byte, kWaitSiteSize> expectedWaitSite{};
+    if (waitIatAddress) {
+        std::memcpy(expectedWaitSite.data(), kWaitSitePrefix.data(),
+                    kWaitSitePrefix.size());
+        std::memcpy(expectedWaitSite.data() + kWaitSitePrefix.size(),
+                    &*waitIatAddress, sizeof(*waitIatAddress));
+    }
+    if (!setter || !statePointer || !delta || !frameSignal || !waitSite ||
+        !waitIatAddress ||
         !gameMainPointer || !gameMainVtable || !frameSourceVtable ||
         !movieOpen || !veffUpdate ||
         std::memcmp(setter->data(), kSetterPrefix.data(),
@@ -597,8 +572,8 @@ BOOL CALLBACK InitializeImpl(PINIT_ONCE, PVOID, PVOID*) {
                     kDeltaPrefix.size()) != 0 ||
         std::memcmp(frameSignal->data(), kFrameSignalPrefix.data(),
                     kFrameSignalPrefix.size()) != 0 ||
-        std::memcmp(wait->data(), kWaitInfinite.data(),
-                    kWaitInfinite.size()) != 0 ||
+        std::memcmp(waitSite->data(), expectedWaitSite.data(),
+                    expectedWaitSite.size()) != 0 ||
         std::memcmp(movieOpen->data(), kMovieOpenPrefix.data(),
                     kMovieOpenPrefix.size()) != 0 ||
         std::memcmp(veffUpdate->data(), kVeffUpdatePrefix.data(),
@@ -614,21 +589,51 @@ BOOL CALLBACK InitializeImpl(PINIT_ONCE, PVOID, PVOID*) {
         std::as_bytes(std::span{kSetterPrefix}),
         reinterpret_cast<void**>(&g_originalSetter));
     if (installed) {
-        installed = InstallDeltaCallRedirects(
-            *image, const_cast<std::byte*>(delta->data()));
+        g_originalReadDelta = reinterpret_cast<ReadDeltaFn>(
+            const_cast<std::byte*>(delta->data()));
+        g_deltaCallsPatch = InstallCallRedirects(
+            *image, "ff13-2-stable-delta-call-sites", kDeltaCallSites,
+            reinterpret_cast<const void*>(&ReadDeltaHook));
+        installed = g_deltaCallsPatch != nullptr;
+        if (!installed) g_originalReadDelta = nullptr;
     }
     if (installed) {
-        installed = InstallFrameSignalCallRedirects(
-            *image, const_cast<std::byte*>(frameSignal->data()));
+        g_originalFrameSignal = reinterpret_cast<FrameSignalFn>(
+            const_cast<std::byte*>(frameSignal->data()));
+        g_frameSignalCallsPatch = InstallCallRedirects(
+            *image, "ff13-2-store-style-game-boundary-pacing",
+            kFrameSignalCallSites,
+            reinterpret_cast<const void*>(&FrameSignalWithPacingHook));
+        installed = g_frameSignalCallsPatch != nullptr;
+        if (!installed) g_originalFrameSignal = nullptr;
     }
     if (installed) {
-        g_waitPatch = std::make_unique<patch::Transaction>(
-            "ff13-2-high-refresh-render-wait",
-            std::span<std::byte>(const_cast<std::byte*>(wait->data()),
-                                 kWaitInfinite.size()));
-        installed = g_waitPatch->Add(
-            0u, std::as_bytes(std::span{kWaitInfinite}),
-            std::as_bytes(std::span{kWaitYield}));
+        std::byte* const waitCall =
+            const_cast<std::byte*>(waitSite->data()) + kWaitCallOffset;
+        const auto relCall = patch::EncodeRelativeCall32(
+            reinterpret_cast<std::uintptr_t>(waitCall),
+            reinterpret_cast<std::uintptr_t>(&RenderWaitHook));
+        if (relCall) {
+            std::array<std::byte, kWaitCallSize> replacement{};
+            std::memcpy(replacement.data(), relCall->data(), relCall->size());
+            replacement[5] = std::byte{0x90}; // nop
+            g_waitIatSlot = reinterpret_cast<WaitForSingleObjectFn const*>(
+                static_cast<std::uintptr_t>(*waitIatAddress));
+            g_waitPatch = std::make_unique<patch::Transaction>(
+                "ff13-2-high-refresh-render-wait",
+                std::span<std::byte>(waitCall, kWaitCallSize),
+                patch::registry::Kind::Detour);
+            const std::span<const std::byte> expectedCall(
+                expectedWaitSite.data() + kWaitCallOffset, kWaitCallSize);
+            installed = g_waitPatch->Add(0u, expectedCall, replacement) &&
+                g_waitPatch->Apply() == patch::ApplyStatus::Applied;
+            if (!installed) {
+                g_waitPatch.reset();
+                g_waitIatSlot = nullptr;
+            }
+        } else {
+            installed = false;
+        }
     }
     if (installed) {
         installed = g_movieOpenDetour.Install(
@@ -670,7 +675,7 @@ bool Activate() {
         return false;
     }
     float* state = *g_frameStatePointer;
-    if (!patch::memory::IsWritable(state, sizeof(float) * 2u)) return false;
+    if (!state) return false;
 
     g_frameState = state;
     frame_pacing::state::ownershipActive.store(
@@ -686,9 +691,10 @@ void SetGameBoundaryPacingActive(bool active) {
 
 } // namespace
 
-void Initialize() {
+bool Initialize() {
     InitOnceExecuteOnce(
         &g_initializeOnce, &InitializeImpl, nullptr, nullptr);
+    return g_supported.load(std::memory_order_acquire);
 }
 
 void Pump() {
@@ -710,61 +716,6 @@ void Pump() {
             !IsMovieOpenPending();
     } else {
         RestoreFrameSource();
-    }
-    if (g_waitPatch) {
-        if (highRefreshActive) {
-            if (!g_waitPatch->IsApplied()) {
-                const ULONGLONG now = GetTickCount64();
-                if (now < g_waitPatchRetryAt) {
-                    highRefreshActive = false;
-                } else {
-                    const patch::ApplyStatus status = g_waitPatch->Apply();
-                    if (status != patch::ApplyStatus::Applied &&
-                        status != patch::ApplyStatus::AlreadyApplied) {
-                        if (!g_waitPatchApplyFailureLogged) {
-                            LogError("XIII-2 render-wait bypass rejected status=%s; retry-interval=%llums",
-                                patch::ApplyStatusName(status),
-                                static_cast<unsigned long long>(
-                                    kWaitPatchRetryIntervalMs));
-                            g_waitPatchApplyFailureLogged = true;
-                        }
-                        g_waitPatchRetryAt =
-                            now + kWaitPatchRetryIntervalMs;
-                        highRefreshActive = false;
-                    } else {
-                        g_waitPatchRetryAt = 0u;
-                        g_waitPatchApplyFailureLogged = false;
-                        g_waitPatchRevertFailureLogged = false;
-                    }
-                }
-            } else {
-                g_waitPatchRetryAt = 0u;
-                g_waitPatchApplyFailureLogged = false;
-                g_waitPatchRevertFailureLogged = false;
-            }
-        } else if (g_waitPatch->IsApplied()) {
-            const ULONGLONG now = GetTickCount64();
-            if (now >= g_waitPatchRetryAt) {
-                if (!g_waitPatch->Revert()) {
-                    if (!g_waitPatchRevertFailureLogged) {
-                        LogError("XIII-2 render-wait bypass could not be restored for native mode; retry-interval=%llums",
-                            static_cast<unsigned long long>(
-                                kWaitPatchRetryIntervalMs));
-                        g_waitPatchRevertFailureLogged = true;
-                    }
-                    g_waitPatchRetryAt =
-                        now + kWaitPatchRetryIntervalMs;
-                } else {
-                    g_waitPatchRetryAt = 0u;
-                    g_waitPatchApplyFailureLogged = false;
-                    g_waitPatchRevertFailureLogged = false;
-                }
-            }
-        } else {
-            g_waitPatchRetryAt = 0u;
-            g_waitPatchApplyFailureLogged = false;
-            g_waitPatchRevertFailureLogged = false;
-        }
     }
 
     const bool wasHighRefresh =
@@ -793,8 +744,7 @@ void Pump() {
     float* replacement = g_frameStatePointer
         ? *g_frameStatePointer : nullptr;
     if (replacement != g_frameState) {
-        if (!patch::memory::IsWritable(
-                replacement, sizeof(float) * 2u)) {
+        if (!replacement) {
             g_frameState = nullptr;
             frame_pacing::state::ownershipActive.store(
                 false, std::memory_order_release);

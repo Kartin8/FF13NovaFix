@@ -1,8 +1,7 @@
 #include "game/titles/ff13/camera/aspect_ratio.h"
-#include "game/titles/ff13/camera/aspect_ratio_internal.h"
 
 #include "diagnostics/log.h"
-#include "display/aspect_runtime.h"
+#include "display/aspect_ratio.h"
 #include "game/core/game_profile.h"
 #include "game/core/image_view.h"
 #include "game/titles/ff13/rendering/composition_aspect.h"
@@ -77,7 +76,6 @@ std::atomic_bool g_active{};
 patch::Detour32 g_perspectiveDetour;
 patch::Detour32 g_cameraDefaultsDetour;
 patch::Detour32 g_vfxProjectionDetour;
-std::unique_ptr<patch::Transaction> g_calls;
 PerspectiveFn g_perspective{};
 CameraDefaultsFn g_cameraDefaults{};
 VfxProjectionFn g_vfxProjection{};
@@ -136,48 +134,48 @@ BOOL CALLBACK InitializeOnce(PINIT_ONCE, PVOID, PVOID*) {
         g_perspectiveDetour.RevertAndClear(g_perspective);
     };
 
-    auto calls = std::make_unique<patch::Transaction>(
+    patch::Transaction calls(
         "ff13-aspect-presentation", std::span<std::byte>(
             const_cast<std::byte*>(image->Bytes().data()), image->Bytes().size()),
         patch::registry::Kind::Detour);
-    if (!ff13_ui::gui_aspect::RegisterMinimapAspectCalls(*calls, *image)) {
+    if (!ff13_ui::gui_aspect::RegisterMinimapAspectCalls(calls, *image)) {
         LogWarning("XIII aspect support disabled: invalid minimap camera contract");
         return TRUE;
     }
-    if (!ff13_ui::gui_aspect::RegisterMinimapCameraCalls(*calls, *image)) {
+    if (!ff13_ui::gui_aspect::RegisterMinimapCameraCalls(calls, *image)) {
         LogWarning("XIII aspect support disabled: invalid minimap matrix contract");
         return TRUE;
     }
     for (const auto& branch : kResolutionBranches) {
-        if (!calls->Add(branch.rva, branch.expected, kBranchNops)) {
+        if (!calls.Add(branch.rva, branch.expected, kBranchNops)) {
             LogWarning("XIII aspect support disabled: invalid resolution contract");
             return TRUE;
         }
     }
-    if (!calls->Add(0xEC1E7Au - 0x400000u,
-                    kResolutionPredicateBranch, kResolutionPredicateOr)) {
+    if (!calls.Add(0xEC1E7Au - 0x400000u,
+                   kResolutionPredicateBranch, kResolutionPredicateOr)) {
         LogWarning("XIII aspect support disabled: invalid resolution predicate");
         return TRUE;
     }
-    if (!ff13_ui::menu_aspect::RegisterProductUpdatePatch(*calls, *image)) {
+    if (!ff13_ui::menu_aspect::RegisterProductUpdatePatch(calls, *image)) {
         LogWarning("XIII aspect support disabled: invalid menu update dispatch");
         return TRUE;
     }
-    if (!ff13_ui::backdrop_capture::RegisterAllocationCalls(*calls, *image)) {
+    if (!ff13_ui::backdrop_capture::RegisterAllocationCalls(calls, *image)) {
         LogWarning("XIII aspect support disabled: invalid backdrop allocation contract");
         return TRUE;
     }
-    if (!ff13_ui::backdrop_capture::RegisterFlushCalls(*calls, *image)) {
+    if (!ff13_ui::backdrop_capture::RegisterFlushCalls(calls, *image)) {
         LogWarning("XIII aspect support disabled: invalid backdrop submission contract");
         return TRUE;
     }
-    if (!ff13_composition_aspect::RegisterCompositeCalls(*calls, *image) ||
-        !ff13_movie_aspect::RegisterPrimitiveCall(*calls, *image) ||
-        !ff13_ui::gui_aspect::RegisterProjectionCalls(*calls, *image) ||
-        !ff13_ui::backdrop_capture::RegisterCaptureCalls(*calls, *image) ||
-        !ff13_ui::menu_aspect::RegisterNodeTransformCall(*calls, *image) ||
-        !ff13_ui::menu_aspect::RegisterListScissorCalls(*calls, *image) ||
-        !ff13_composition_aspect::RegisterSnapshotCall(*calls, *image)) {
+    if (!ff13_composition_aspect::RegisterCompositeCalls(calls, *image) ||
+        !ff13_movie_aspect::RegisterPrimitiveCall(calls, *image) ||
+        !ff13_ui::gui_aspect::RegisterProjectionCalls(calls, *image) ||
+        !ff13_ui::backdrop_capture::RegisterCaptureCalls(calls, *image) ||
+        !ff13_ui::menu_aspect::RegisterNodeTransformCall(calls, *image) ||
+        !ff13_ui::menu_aspect::RegisterListScissorCalls(calls, *image) ||
+        !ff13_composition_aspect::RegisterSnapshotCall(calls, *image)) {
         LogWarning("XIII aspect support disabled: invalid presentation contract");
         return TRUE;
     }
@@ -206,7 +204,7 @@ BOOL CALLBACK InitializeOnce(PINIT_ONCE, PVOID, PVOID*) {
         LogWarning("XIII aspect support disabled: camera/UI contract mismatch");
         return TRUE;
     }
-    const auto status = calls->Apply();
+    const auto status = calls.Apply();
     if (status != patch::ApplyStatus::Applied &&
         status != patch::ApplyStatus::AlreadyApplied) {
         revert();
@@ -214,7 +212,6 @@ BOOL CALLBACK InitializeOnce(PINIT_ONCE, PVOID, PVOID*) {
                    patch::ApplyStatusName(status));
         return TRUE;
     }
-    g_calls = std::move(calls);
     g_active.store(true, std::memory_order_release);
     ff13_ui::map_alert_vfx::Install(*image);
     return TRUE;
@@ -222,8 +219,9 @@ BOOL CALLBACK InitializeOnce(PINIT_ONCE, PVOID, PVOID*) {
 
 }
 
-void Initialize() {
+bool Initialize() {
     InitOnceExecuteOnce(&g_initializeOnce, &InitializeOnce, nullptr, nullptr);
+    return g_active.load(std::memory_order_acquire);
 }
 
 bool IsActive() {

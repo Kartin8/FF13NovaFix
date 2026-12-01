@@ -1,15 +1,11 @@
 #include "game/titles/ff13/ui/menu/menu_layout.h"
 
-#include "display/aspect_runtime.h"
+#include "display/aspect_ratio.h"
 #include "game/core/image_view.h"
-#include "game/titles/ff13/ui/battle_header_layout.h"
 #include "game/titles/ff13/ui/battle_hud_layout.h"
-#include "game/titles/ff13/ui/gestalt_layout.h"
+#include "game/titles/ff13/ui/ff13_gui.h"
 #include "game/titles/ff13/ui/menu/menu_chrome.h"
-#include "game/titles/ff13/ui/menu/menu_column_layout.h"
-#include "game/titles/ff13/ui/menu/menu_contract.h"
-#include "game/titles/ff13/ui/minimap_tilt.h"
-#include "patch/memory_access.h"
+#include "game/titles/ff13/ui/minimap_layout.h"
 #include "patch/relative_branch.h"
 #include "patch/transaction.h"
 #include "settings/graphics_settings.h"
@@ -26,85 +22,44 @@
 namespace novafix::game::ff13_ui::menu_layout {
 namespace {
 
-using menu_contract::kMissionListProductVtableRva;
-using menu_contract::kMissionListVtableRva;
-using menu_contract::kBackdropVtableRva;
-using menu_contract::kNodeParentOffset;
-using menu_contract::kNodeFirstChildOffset;
-using menu_contract::kNodeNextSiblingOffset;
-using menu_contract::kNodeDirtyFlagsOffset;
-using menu_contract::kMissionListOffset;
-using menu_contract::kMissionListWidthOffset;
-using menu_contract::kMissionCollapsedWidth;
-using menu_contract::kMissionExpandedWidth;
+constexpr std::uint32_t kMinimapProductVtableRva          = Rva(0x11569D0u);
+constexpr std::uint32_t kFieldMapProductVtableRva         = Rva(0x11550D0u);
+constexpr std::uint32_t kFieldMapLegendVtableRva          = Rva(0x119ED78u);
+constexpr std::uint32_t kMissionRowVtableRva              = Rva(0x11528A8u);
+constexpr std::uint32_t kMissionScrollbarVtableRva        = Rva(0x119DE00u);
+constexpr std::uint32_t kDatalogArticleProductVtableRva   = Rva(0x11990E8u);
+constexpr std::uint32_t kSettingsProductVtableRva         = Rva(0x114D4D0u);
+constexpr std::uint32_t kSettingsChoiceProductVtableRva   = Rva(0x114D000u);
+constexpr std::uint32_t kParadigmDeckProductVtableRva     = Rva(0x1153138u);
+constexpr std::uint32_t kParadigmRolesProductVtableRva    = Rva(0x1153568u);
+constexpr std::uint32_t kParadigmSelectionEffectVtableRva = Rva(0x119F9E0u);
+constexpr std::uint32_t kSaveLoadProductVtableRva         = Rva(0x11984C8u);
+constexpr std::uint32_t kHelpProductVtableRva             = Rva(0x114A190u);
+constexpr std::uint32_t kLoadingScreenProductVtableRva    = Rva(0x1198AB0u);
+constexpr std::uint32_t kNowLoadingProductVtableRva       = Rva(0x11570F8u);
+constexpr std::uint32_t kPauseGuideProductVtableRva       = Rva(0x114A438u);
+constexpr std::uint32_t kSubLocationProductVtableRva      = Rva(0x1198D40u);
+constexpr std::uint32_t kLowHpFilterProductVtableRva      = Rva(0x11438C8u);
+constexpr std::uint32_t kShopSelectionProductVtableRva    = Rva(0x1153D90u);
+constexpr std::uint32_t kShopItemsProductVtableRva        = Rva(0x1153920u);
+constexpr std::uint32_t kShopChromeProductVtableRva       = Rva(0x1151E00u);
+constexpr std::uint32_t kSettingsHeaderTextVtableRva      = Rva(0x119C2E8u);
+constexpr std::uint32_t kTitleLogoVtableRva               = Rva(0x11997B0u);
+constexpr std::uint32_t kTitleMenuVtableRva               = Rva(0x1199A20u);
 
-constexpr std::uint32_t kMinimapProductVtableRva =
-    0x11569D0u - 0x400000u;
-constexpr std::uint32_t kMainMenuProductVtableRva =
-    0x11549A8u - 0x400000u;
-constexpr std::uint32_t kFieldMapProductVtableRva =
-    0x11550D0u - 0x400000u;
-constexpr std::uint32_t kFieldMapLegendVtableRva =
-    0x119ED78u - 0x400000u;
-constexpr std::uint32_t kMissionRowVtableRva =
-    0x11528A8u - 0x400000u;
-constexpr std::uint32_t kMissionScrollbarVtableRva =
-    0x119DE00u - 0x400000u;
-constexpr std::uint32_t kDatalogArticleProductVtableRva =
-    0x11990E8u - 0x400000u;
-constexpr std::uint32_t kSettingsProductVtableRva =
-    0x114D4D0u - 0x400000u;
-constexpr std::uint32_t kSettingsChoiceProductVtableRva =
-    0x114D000u - 0x400000u;
-constexpr std::uint32_t kParadigmDeckProductVtableRva =
-    0x1153138u - 0x400000u;
-constexpr std::uint32_t kParadigmRolesProductVtableRva =
-    0x1153568u - 0x400000u;
-constexpr std::uint32_t kParadigmSelectionEffectVtableRva =
-    0x119F9E0u - 0x400000u;
-constexpr std::uint32_t kSharedOverlayVtableRva =
-    0x119F010u - 0x400000u;
-constexpr std::uint32_t kSaveLoadProductVtableRva =
-    0x11984C8u - 0x400000u;
-constexpr std::uint32_t kHelpProductVtableRva =
-    0x114A190u - 0x400000u;
-constexpr std::uint32_t kLoadingScreenProductVtableRva =
-    0x1198AB0u - 0x400000u;
-constexpr std::uint32_t kNowLoadingProductVtableRva =
-    0x11570F8u - 0x400000u;
-constexpr std::uint32_t kPauseGuideProductVtableRva =
-    0x114A438u - 0x400000u;
-constexpr std::uint32_t kSubLocationProductVtableRva =
-    0x1198D40u - 0x400000u;
-constexpr std::size_t kSubLocationResourceOffset = 2288u;
-constexpr std::uint32_t kLowHpFilterProductVtableRva =
-    0x11438C8u - 0x400000u;
-constexpr std::size_t kBattleResourceOffset = 2252u;
+constexpr std::uint32_t kProductUpdateDispatchRva         = Rva(0x8EB0BBu);
+constexpr std::uint32_t kNodeTransformRva                 = Rva(0x8D6990u);
+constexpr std::uint32_t kNodeTransformCallRva             = Rva(0x8D86E3u);
+
+constexpr std::size_t kPartyStatusRootOffset   = 0x90u;
+constexpr std::size_t kFieldMapLegendOffset    = 0x138u;
+constexpr std::size_t kMissionScrollbarOffset  = 0x9Cu;
+constexpr std::size_t kProductUpdateVtableSlot = 0xF8u / sizeof(void*);
+static_assert(kProductUpdateVtableSlot * sizeof(void*) == 0xF8u);
+
 constexpr int kLowHpFilterResourceId = 1401;
-constexpr std::uint32_t kShopSelectionProductVtableRva = 0x1153D90u - 0x400000u;
-constexpr std::uint32_t kShopItemsProductVtableRva = 0x1153920u - 0x400000u;
-constexpr std::uint32_t kShopChromeProductVtableRva = 0x1151E00u - 0x400000u;
 constexpr int kSharedOverlayResourceId = 1031;
 constexpr float kParadigmSelectionEffectWidth = 420.0f;
-constexpr std::uint32_t kSettingsHeaderTextVtableRva =
-    0x119C2E8u - 0x400000u;
-constexpr std::uint32_t kPartyStatusGroupVtableRva =
-    0x119C470u - 0x400000u;
-constexpr std::uint32_t kPartyStatusBackingVtableRva =
-    0x119FBB0u - 0x400000u;
-constexpr std::uint32_t kTitleLogoVtableRva = 0x11997B0u - 0x400000u;
-constexpr std::uint32_t kTitleMenuVtableRva = 0x1199A20u - 0x400000u;
-constexpr std::uint32_t kTitleVisualRootVtableRva = 0x119C470u - 0x400000u;
-constexpr std::uint32_t kProductUpdateDispatchRva = 0x8EB0BBu - 0x400000u;
-constexpr std::uint32_t kGuiManagerPointerRva = 0x2826A4Cu - 0x400000u;
-constexpr std::uint32_t kNodeTransformRva = 0x8D6990u - 0x400000u;
-constexpr std::uint32_t kNodeTransformCallRva = 0x8D86E3u - 0x400000u;
-constexpr std::size_t kNodeWorldYOffset = 0x4Cu;
-constexpr std::size_t kPartyStatusRootOffset = 0x90u;
-constexpr std::size_t kFieldMapLegendOffset = 0x138u;
-constexpr std::size_t kMissionScrollbarOffset = 0x9Cu;
-constexpr std::size_t kResourceIdOffset = 0xC0u;
-constexpr std::size_t kNodeOwnerOffset = 0xC8u;
 constexpr std::array<int, 3> kPartyStatusBackingIds{{902, 903, 906}};
 constexpr std::array<std::byte, 5> kNodeTransformCall{
     std::byte{0xE8}, std::byte{0xA8}, std::byte{0xE2}, std::byte{0xFF},
@@ -113,32 +68,122 @@ constexpr std::array<std::byte, 5> kNodeTransformCall{
 using MainMenuUpdateFn = int (__thiscall*)(void*, float);
 using NodeTransformFn = void* (__thiscall*)(void*, float);
 
-NodeTransformFn g_nodeTransform{};
-void* g_backdropVtable{};
-std::uintptr_t g_imageBase{};
-void** g_guiManagerPointer{};
+enum class ColumnSelector { Field, Root, RootChildContaining, RootChildResource };
+
+struct ColumnRule {
+    ColumnSelector selector{};
+    std::size_t value{};
+    ColumnSide side{};
+};
+
+struct MenuColumnProfile {
+    std::uint32_t vtableRva{};
+    std::array<ColumnRule, 4> rules{};
+};
+
+constexpr std::array<MenuColumnProfile, 15> kMenuColumnProfiles{{
+    {Rva(0x1153D90u), {{{ColumnSelector::Field, 0x80, ColumnSide::Left},
+                        {ColumnSelector::Field, 0x90, ColumnSide::Left}}}},
+    {Rva(0x1153920u), {{{ColumnSelector::Root, 0, ColumnSide::Right}}}},
+    {Rva(0x11549A8u), {{{ColumnSelector::RootChildContaining, 0x80, ColumnSide::Left}}}},
+    {Rva(0x1152578u), {{{ColumnSelector::Field, 0x70, ColumnSide::Left}}}},
+    {Rva(0x11544F0u), {{{ColumnSelector::Field, 0xF8, ColumnSide::Left},
+                        {ColumnSelector::Field, 0xFC, ColumnSide::Right}}}},
+    {Rva(0x114AF78u), {{{ColumnSelector::Field, 0x70, ColumnSide::Left},
+                        {ColumnSelector::Field, 0x74, ColumnSide::Right}}}},
+    {Rva(0x11509E8u), {{{ColumnSelector::Field, 0x94, ColumnSide::Left},
+                        {ColumnSelector::Field, 0x98, ColumnSide::Right}}}},
+    {Rva(0x114FCB0u), {{{ColumnSelector::Field, 0x7C, ColumnSide::Left}}}},
+    {Rva(0x11515C0u), {{{ColumnSelector::Field, 0x70, ColumnSide::Left},
+                        {ColumnSelector::Field, 0x74, ColumnSide::Right}}}},
+    {Rva(0x114BA60u), {{{ColumnSelector::Field, 0x7C, ColumnSide::Left}}}},
+    {Rva(0x114B618u), {{{ColumnSelector::Root, 0, ColumnSide::Right}}}},
+    {Rva(0x114BFD0u), {{{ColumnSelector::Root, 0, ColumnSide::Left}}}},
+    {Rva(0x114C158u), {{{ColumnSelector::Root, 0, ColumnSide::Left}}}},
+    {Rva(0x114C2D8u), {{{ColumnSelector::Root, 0, ColumnSide::Left}}}},
+    {Rva(0x114E730u), {{{ColumnSelector::Field, 4405u * 4u, ColumnSide::Left},
+                        {ColumnSelector::Field, 4418u * 4u, ColumnSide::Left},
+                        {ColumnSelector::Field, 4402u * 4u, ColumnSide::Left},
+                        {ColumnSelector::RootChildResource, 740, ColumnSide::Left}}}},
+}};
+
+const MenuColumnProfile* FindMenuColumnProfile(std::uintptr_t rva) {
+    for (const auto& profile : kMenuColumnProfiles) {
+        if (profile.vtableRva == rva) return &profile;
+    }
+    return nullptr;
+}
+
+ColumnSide NodeColumnSide(const MenuColumnProfile& profile,
+                          GuiProduct* product,
+                          const GuiNode* node) {
+    GuiNode* const root = product->root;
+    if (!root || !node) return ColumnSide::Center;
+    for (const auto& rule : profile.rules) {
+        if (rule.side == ColumnSide::Center) continue;
+        const GuiNode* target = nullptr;
+        switch (rule.selector) {
+        case ColumnSelector::Field:
+            target = Field<GuiNode*>(product, rule.value);
+            if (target && target->parent != root) target = nullptr;
+            break;
+        case ColumnSelector::Root:
+            target = root;
+            break;
+        case ColumnSelector::RootChildContaining:
+            target = Field<GuiNode*>(product, rule.value);
+            for (unsigned depth = 0; target && target != root && depth != 64; ++depth) {
+                if (target->parent == root) break;
+                target = target->parent;
+            }
+            if (!target || target == root || target->parent != root) {
+                target = nullptr;
+            }
+            break;
+        case ColumnSelector::RootChildResource:
+            if (node->parent == root &&
+                node->resourceId == static_cast<int>(rule.value)) {
+                target = node;
+            }
+            break;
+        }
+        if (target == node) return rule.side;
+    }
+    return ColumnSide::Center;
+}
+
+ColumnSide InheritedColumnSide(const MenuColumnProfile& profile,
+                               GuiProduct* product,
+                               const GuiNode* node) {
+    for (unsigned depth = 0; node && depth != 64; ++depth) {
+        const auto side = NodeColumnSide(profile, product, node);
+        if (side != ColumnSide::Center) return side;
+        node = node->parent;
+    }
+    return ColumnSide::Center;
+}
 
 struct MenuColumnUpdateContext {
-    void* product{};
-    const ff13_ui::MenuColumnProfile* profile{};
+    GuiProduct* product{};
+    const MenuColumnProfile* profile{};
     display::AspectRatio aspect{};
-    void* titleLogoModel{};
-    void* titleCopyrightGroup{};
+    GuiNode* titleLogoModel{};
+    GuiNode* titleCopyrightGroup{};
     float titleCopyrightBottomOffset{};
-    void* partyStatusRoot{};
+    GuiNode* partyStatusRoot{};
     float partyStatusBottomOffset{};
-    std::array<void*, 3> partyStatusBackings{};
+    std::array<GuiNode*, 3> partyStatusBackings{};
     float partyWidthScale{1.0f};
-    void* fieldMapBacking{};
-    std::array<void*, 2> fieldMapFilterBackings{};
-    std::array<void*, 2> fieldMapLeftGroups{};
+    GuiNode* fieldMapBacking{};
+    std::array<GuiNode*, 2> fieldMapFilterBackings{};
+    std::array<GuiNode*, 2> fieldMapLeftGroups{};
     float fieldMapWidthScale{1.0f};
     float fieldMapHeightScale{1.0f};
     float fieldMapLeftOffset{};
-    void* missionList{};
-    void* missionHeader{};
-    void* missionScrollbar{};
-    std::array<void*, 4> missionHeaderTexts{};
+    GuiNode* missionList{};
+    GuiNode* missionHeader{};
+    GuiNode* missionScrollbar{};
+    std::array<GuiNode*, 4> missionHeaderTexts{};
     float missionGutter{};
     float missionExpansion{};
     float articleGutter{};
@@ -146,40 +191,42 @@ struct MenuColumnUpdateContext {
     float settingsChoiceGutter{};
     float paradigmDeckGutter{};
     float paradigmRolesGutter{};
-    void* saveLoadHeader{};
-    std::array<void*, 2> saveLoadFooter{};
+    GuiNode* saveLoadHeader{};
+    std::array<GuiNode*, 2> saveLoadFooter{};
     float saveLoadVerticalGutter{};
     bool loadingScreen{};
-    void* loadingIndicatorRoot{};
-    void* pauseGuideRoot{};
+    GuiNode* loadingIndicatorRoot{};
+    GuiNode* pauseGuideRoot{};
     float pauseGuideBottomOffset{};
-    void* subLocationRoot{};
+    GuiNode* subLocationRoot{};
     float subLocationRightOffset{};
     float subLocationBottomOffset{};
-    void* lowHpFilterRoot{};
-    bool shopScreen{};
-    void* shopDescription{};
-    void* shopHelpRoot{};
+    GuiNode* lowHpFilterRoot{};
+    GuiNode* shopDescription{};
+    GuiNode* shopHelpRoot{};
     bool shopChrome{};
-    void* shopTheme{};
-    void* shopVisuals{};
+    GuiNode* shopTheme{};
+    GuiNode* shopVisuals{};
     bool shopLandscapeTheme{};
     int shopIndex{-1};
+    bool hasProductRules{};
 };
-thread_local MenuColumnUpdateContext g_menuColumnUpdate{};
+
 struct MissionListCache {
-    void* product{};
-    void* root{};
-    void* list{};
-    void* header{};
-    void* scrollbar{};
-    std::array<void*, 4> labels{};
+    GuiProduct* product{};
+    GuiNode* root{};
+    GuiNode* list{};
+    GuiNode* header{};
+    GuiNode* scrollbar{};
+    std::array<GuiNode*, 4> labels{};
 };
+
+NodeTransformFn g_nodeTransform{};
+void* g_backdropVtable{};
+std::uintptr_t g_imageBase{};
+GuiManager** g_guiManagerPointer{};
+thread_local MenuColumnUpdateContext g_menuColumnUpdate{};
 thread_local MissionListCache g_missionListCache{};
-template <typename T>
-T& Field(void* object, std::size_t offset) {
-    return *reinterpret_cast<T*>(static_cast<std::byte*>(object) + offset);
-}
 
 enum class PanelEdge {
     None, Both, LeftFill, RightFill, LeftCap, RightCap
@@ -206,25 +253,7 @@ PanelEdge ArticlePanelRole(int resourceId) {
     }
 }
 
-PanelEdge SettingsPanelRole(int resourceId) {
-    switch (resourceId) {
-    case 929: case 930: case 932:
-    case 883: case 884: case 897:
-        return PanelEdge::Both;
-    case 888: case 889: case 892:
-        return PanelEdge::LeftFill;
-    case 885: case 887: case 890: case 891:
-        return PanelEdge::LeftCap;
-    default:
-        return PanelEdge::None;
-    }
-}
-
-bool SettingsChoiceBacking(int resourceId) {
-    return resourceId == 1420 || resourceId == 1421 || resourceId == 1422;
-}
-
-PanelEdge ParadigmDeckPanelRole(int resourceId) {
+PanelEdge SettingsOrDeckPanelRole(int resourceId, bool includeRightFill) {
     switch (resourceId) {
     case 929: case 930: case 932:
     case 883: case 884: case 897:
@@ -234,10 +263,14 @@ PanelEdge ParadigmDeckPanelRole(int resourceId) {
     case 885: case 887: case 890: case 891:
         return PanelEdge::LeftCap;
     case 896:
-        return PanelEdge::RightFill;
+        return includeRightFill ? PanelEdge::RightFill : PanelEdge::None;
     default:
         return PanelEdge::None;
     }
+}
+
+bool SettingsChoiceBacking(int resourceId) {
+    return resourceId == 1420 || resourceId == 1421 || resourceId == 1422;
 }
 
 PanelEdge ParadigmRolesPanelRole(int resourceId) {
@@ -256,901 +289,769 @@ PanelEdge ParadigmRolesPanelRole(int resourceId) {
     }
 }
 
-void ExtendPanelNode(void* node, PanelEdge edge, float gutter) {
+void ExtendPanelNode(GuiNode* node, PanelEdge edge, float gutter) {
     if (edge == PanelEdge::None || gutter <= 0.0f) return;
-    float& x = Field<float>(node, 0x48u);
     if (edge == PanelEdge::LeftCap) {
-        x -= gutter;
+        node->WorldX() -= gutter;
         return;
     }
     if (edge == PanelEdge::RightCap) {
-        x += gutter;
+        node->WorldX() += gutter;
         return;
     }
-    const float width = Field<float>(node, 0x18u);
+    const float width = node->worldMatrix[0];
     if (!std::isfinite(width) || width <= 0.0f) return;
-    const float extension = edge == PanelEdge::Both
-        ? 2.0f * gutter : gutter;
+    const float extension = edge == PanelEdge::Both ? 2.0f * gutter : gutter;
     const float scale = (width + extension) / width;
     if (!std::isfinite(scale)) return;
-    for (const std::size_t index : {0u, 4u, 8u}) {
-        Field<float>(node, 0x18u + index * sizeof(float)) *= scale;
-    }
-    if (edge != PanelEdge::RightFill) x -= gutter;
+    node->worldMatrix[0] *= scale;
+    node->worldMatrix[4] *= scale;
+    node->worldMatrix[8] *= scale;
+    if (edge != PanelEdge::RightFill) node->WorldX() -= gutter;
 }
 
-struct NativeColumnReader {
-    void* ProductNode(void* product, std::size_t offset) const {
-        return Field<void*>(product, offset);
-    }
-    void* Parent(void* node) const { return Field<void*>(node, kNodeParentOffset); }
-    int ResourceId(void* node) const { return Field<int>(node, 0xC0u); }
-};
-
-const ff13_ui::MenuColumnProfile* ColumnProfile(void* product) {
-    if (!product || g_imageBase == 0u) return nullptr;
-    const auto vtable = reinterpret_cast<std::uintptr_t>(Field<void*>(product, 0u));
-    return vtable >= g_imageBase
-        ? ff13_ui::FindMenuColumnProfile(vtable - g_imageBase) : nullptr;
+const MenuColumnProfile* ColumnProfile(const void* product) {
+    const std::uintptr_t rva = VtableRva(product, g_imageBase);
+    return rva ? FindMenuColumnProfile(rva) : nullptr;
 }
 
-bool BelongsToProduct(void* node, void* product) {
+bool BelongsToProduct(const GuiNode* node, const GuiProduct* product) {
     if (!product) return false;
-    void* root = Field<void*>(product, 0x34u);
+    const GuiNode* const root = product->root;
     for (unsigned depth = 0; node && depth != 64; ++depth) {
         if (node == root) return true;
-        node = Field<void*>(node, kNodeParentOffset);
+        node = node->parent;
     }
     return false;
 }
 
-void CapturePartyStatus(void* product, MenuColumnUpdateContext& context) {
-    if (!product || !context.aspect.valid ||
-        !context.aspect.correctionRequired || g_imageBase == 0u ||
-        reinterpret_cast<std::uintptr_t>(Field<void*>(product, 0u)) !=
-            g_imageBase + kMainMenuProductVtableRva) return;
+template <std::size_t N>
+bool ContainsNode(const std::array<GuiNode*, N>& nodes, const GuiNode* node) {
+    return std::find(nodes.begin(), nodes.end(), node) != nodes.end();
+}
 
-    void* root = Field<void*>(product, 0x34u);
-    void* statusRoot = Field<void*>(product, kPartyStatusRootOffset);
-    if (!root || !statusRoot ||
-        !patch::memory::IsReadable(statusRoot, kNodeNextSiblingOffset +
-                                       sizeof(void*)) ||
-        Field<void*>(statusRoot, kNodeParentOffset) != root) return;
+void CapturePartyStatus(GuiProduct* product, MenuColumnUpdateContext& context) {
+    GuiNode* const root = product->root;
+    GuiNode* const statusRoot = Field<GuiNode*>(product, kPartyStatusRootOffset);
+    if (!root || !statusRoot || statusRoot->parent != root) {
+        return;
+    }
 
-    if (context.aspect.safeScaleY < 1.0f) {
-        const float offset = 360.0f *
-            (1.0f / context.aspect.safeScaleY - 1.0f);
-        if (std::isfinite(offset)) {
-            context.partyStatusRoot = statusRoot;
-            context.partyStatusBottomOffset = offset;
-        }
+    const float gutterY = VerticalGutter(context.aspect);
+    if (gutterY > 0.0f) {
+        context.partyStatusRoot = statusRoot;
+        context.partyStatusBottomOffset = gutterY;
     }
     if (context.aspect.safeScaleX >= 1.0f) return;
 
-    void* statusGroup = nullptr;
-    void* child = Field<void*>(statusRoot, kNodeFirstChildOffset);
+    GuiNode* statusGroup = nullptr;
+    GuiNode* child = statusRoot->firstChild;
     for (unsigned index = 0; child && index < 8; ++index) {
-        if (!patch::memory::IsReadable(
-                child, kNodeDirtyFlagsOffset + sizeof(std::uint32_t)) ||
-            Field<void*>(child, kNodeParentOffset) != statusRoot) return;
-        if (Field<int>(child, kResourceIdOffset) == 900 &&
-            reinterpret_cast<std::uintptr_t>(Field<void*>(child, 0u)) ==
-                g_imageBase + kPartyStatusGroupVtableRva) {
+        if (child->parent != statusRoot) return;
+        if (child->resourceId == 900 &&
+            VtableRva(child, g_imageBase) == kNodeGroupVtableRva) {
             statusGroup = child;
             break;
         }
-        child = Field<void*>(child, kNodeNextSiblingOffset);
+        child = child->nextSibling;
     }
     if (!statusGroup) return;
 
-    std::array<void*, 3> backings{};
-    child = Field<void*>(statusGroup, kNodeFirstChildOffset);
+    std::array<GuiNode*, 3> backings{};
+    child = statusGroup->firstChild;
     for (std::size_t index = 0; index < backings.size(); ++index) {
-        if (!child || !patch::memory::IsWritable(
-                child, kNodeDirtyFlagsOffset + sizeof(std::uint32_t)) ||
-            Field<void*>(child, kNodeParentOffset) != statusGroup ||
-            Field<int>(child, kResourceIdOffset) !=
-                kPartyStatusBackingIds[index] ||
-            reinterpret_cast<std::uintptr_t>(Field<void*>(child, 0u)) !=
-                g_imageBase + kPartyStatusBackingVtableRva) return;
+        if (!child || child->parent != statusGroup ||
+            child->resourceId != kPartyStatusBackingIds[index] ||
+            VtableRva(child, g_imageBase) != kNodeBackingVtableRva) {
+            return;
+        }
         backings[index] = child;
-        child = Field<void*>(child, kNodeNextSiblingOffset);
+        child = child->nextSibling;
     }
 
     context.partyStatusBackings = backings;
     context.partyWidthScale = 1.0f / context.aspect.safeScaleX;
 }
 
-void CaptureFieldMapLayout(void* product, MenuColumnUpdateContext& context) {
-    if (!product || !context.aspect.valid ||
-        !context.aspect.correctionRequired || g_imageBase == 0u ||
-        reinterpret_cast<std::uintptr_t>(Field<void*>(product, 0u)) !=
-            g_imageBase + kFieldMapProductVtableRva) return;
+void CaptureFieldMapLayout(GuiProduct* product, MenuColumnUpdateContext& context) {
+    GuiNode* const root = product->root;
+    if (!root || VtableRva(root, g_imageBase) != kNodeGroupVtableRva) {
+        return;
+    }
 
-    void* root = Field<void*>(product, 0x34u);
-    if (!root || !patch::memory::IsReadable(
-            root, kNodeDirtyFlagsOffset + sizeof(std::uint32_t)) ||
-        reinterpret_cast<std::uintptr_t>(Field<void*>(root, 0u)) !=
-            g_imageBase + kPartyStatusGroupVtableRva) return;
-
-    void* background = nullptr;
-    void* sidebar = nullptr;
-    void* group = Field<void*>(root, kNodeFirstChildOffset);
+    GuiNode* background = nullptr;
+    GuiNode* sidebar = nullptr;
+    GuiNode* group = root->firstChild;
     for (unsigned index = 0; group && index < 32; ++index) {
-        if (!patch::memory::IsReadable(
-                group, kNodeDirtyFlagsOffset + sizeof(std::uint32_t)) ||
-            Field<void*>(group, kNodeParentOffset) != root) return;
-        const int groupId = Field<int>(group, kResourceIdOffset);
-        if (groupId == 1054 || groupId == 1380) {
-            void* backing = Field<void*>(group, kNodeFirstChildOffset);
-            const int expectedId = groupId == 1054 ? 1055 : 1056;
-            if (!backing || !patch::memory::IsWritable(
-                    backing, kNodeDirtyFlagsOffset + sizeof(std::uint32_t)) ||
-                Field<void*>(backing, kNodeParentOffset) != group ||
-                Field<int>(backing, kResourceIdOffset) != expectedId ||
-                reinterpret_cast<std::uintptr_t>(Field<void*>(backing, 0u)) !=
-                    g_imageBase + kPartyStatusBackingVtableRva) return;
-            if (groupId == 1054) background = backing;
+        if (group->parent != root) return;
+        if (group->resourceId == 1054 || group->resourceId == 1380) {
+            GuiNode* const backing = group->firstChild;
+            const int expectedId = group->resourceId == 1054 ? 1055 : 1056;
+            if (!backing || backing->parent != group ||
+                backing->resourceId != expectedId ||
+                VtableRva(backing, g_imageBase) != kNodeBackingVtableRva) {
+                return;
+            }
+            if (group->resourceId == 1054) background = backing;
             else sidebar = group;
         }
-        group = Field<void*>(group, kNodeNextSiblingOffset);
+        group = group->nextSibling;
     }
     if (!background || !sidebar) return;
+
     context.fieldMapBacking = background;
     context.fieldMapWidthScale = 1.0f / context.aspect.safeScaleX;
     context.fieldMapHeightScale = 1.0f / context.aspect.safeScaleY;
     if (context.aspect.safeScaleY < 1.0f) {
         // The map's tint/fog is split into two texture strips under the
         // sidebar group. Stretch those strips, never the legend or map mesh.
-        void* strip = Field<void*>(sidebar, kNodeFirstChildOffset);
+        GuiNode* strip = sidebar->firstChild;
         for (unsigned count = 0; strip && count < 8u; ++count) {
-            if (!patch::memory::IsWritable(
-                    strip, kNodeDirtyFlagsOffset + sizeof(std::uint32_t)) ||
-                Field<void*>(strip, kNodeParentOffset) != sidebar) break;
-            const int id = Field<int>(strip, kResourceIdOffset);
-            if ((id == 1056 || id == 1399) &&
-                reinterpret_cast<std::uintptr_t>(Field<void*>(strip, 0u)) ==
-                    g_imageBase + kPartyStatusBackingVtableRva) {
-                context.fieldMapFilterBackings[id == 1056 ? 0u : 1u] = strip;
+            if (strip->parent != sidebar) break;
+            if ((strip->resourceId == 1056 || strip->resourceId == 1399) &&
+                VtableRva(strip, g_imageBase) == kNodeBackingVtableRva) {
+                context.fieldMapFilterBackings[
+                    strip->resourceId == 1056 ? 0u : 1u] = strip;
             }
-            strip = Field<void*>(strip, kNodeNextSiblingOffset);
+            strip = strip->nextSibling;
         }
     }
     if (context.aspect.safeScaleX >= 1.0f) return;
 
-    void* legend = Field<void*>(product, kFieldMapLegendOffset);
-    if (!legend || !patch::memory::IsReadable(
-            legend, kNodeDirtyFlagsOffset + sizeof(std::uint32_t)) ||
-        Field<void*>(legend, kNodeParentOffset) != root ||
-        reinterpret_cast<std::uintptr_t>(Field<void*>(legend, 0u)) !=
-            g_imageBase + kFieldMapLegendVtableRva) return;
+    GuiNode* const legend = Field<GuiNode*>(product, kFieldMapLegendOffset);
+    if (!legend || legend->parent != root ||
+        VtableRva(legend, g_imageBase) != kFieldMapLegendVtableRva) {
+        return;
+    }
     context.fieldMapLeftGroups = {sidebar, legend};
-    context.fieldMapLeftOffset = ff13_ui::HorizontalColumnOffset(
-        context.aspect, ff13_ui::ColumnSide::Left);
+    context.fieldMapLeftOffset = HorizontalColumnOffset(
+        context.aspect, ColumnSide::Left);
 }
 
-void CaptureMissionListLayout(void* product, MenuColumnUpdateContext& context) {
-    if (!product || !context.aspect.valid ||
-        context.aspect.safeScaleX >= 1.0f || g_imageBase == 0u ||
-        reinterpret_cast<std::uintptr_t>(Field<void*>(product, 0u)) !=
-            g_imageBase + kMissionListProductVtableRva) return;
-
-    void* root = Field<void*>(product, 0x34u);
-    void* list = Field<void*>(product, kMissionListOffset);
+void CaptureMissionListLayout(GuiProduct* product,
+                              MenuColumnUpdateContext& context) {
+    GuiNode* const root = product->root;
+    GuiNode* const list = Field<GuiNode*>(product, kMissionListOffset);
     if (!root || !list) return;
-    const bool cachedRootAndList = g_missionListCache.product == product &&
-        g_missionListCache.root == root &&
-        g_missionListCache.list == list;
-    if (!cachedRootAndList &&
-        (!patch::memory::IsReadable(
-            root, kNodeDirtyFlagsOffset + sizeof(std::uint32_t)) ||
-         !patch::memory::IsReadable(
-            list, kMissionListWidthOffset + sizeof(int)))) return;
-    if (
-        reinterpret_cast<std::uintptr_t>(Field<void*>(root, 0u)) !=
-            g_imageBase + kMissionRowVtableRva ||
-        reinterpret_cast<std::uintptr_t>(Field<void*>(list, 0u)) !=
-            g_imageBase + kMissionListVtableRva ||
-        Field<void*>(list, kNodeParentOffset) != root) return;
 
-    void* header = Field<void*>(root, kNodeFirstChildOffset);
-    if (!header) return;
-    if ((!cachedRootAndList || g_missionListCache.header != header) &&
-        !patch::memory::IsReadable(
-            header, kNodeDirtyFlagsOffset + sizeof(std::uint32_t))) return;
-    if (
-        Field<void*>(header, kNodeParentOffset) != root ||
-        Field<int>(header, kResourceIdOffset) != 927 ||
-        reinterpret_cast<std::uintptr_t>(Field<void*>(header, 0u)) !=
-            g_imageBase + kPartyStatusGroupVtableRva) return;
+    if (VtableRva(root, g_imageBase) != kMissionRowVtableRva ||
+        VtableRva(list, g_imageBase) != kMissionListVtableRva ||
+        list->parent != root) {
+        return;
+    }
 
+    GuiNode* const header = root->firstChild;
+    if (!header || header->parent != root || header->resourceId != 927 ||
+        VtableRva(header, g_imageBase) != kNodeGroupVtableRva) {
+        return;
+    }
+
+    GuiNode* const scrollbar = Field<GuiNode*>(product, kMissionScrollbarOffset);
     const bool cacheValid = g_missionListCache.product == product &&
         g_missionListCache.root == root &&
         g_missionListCache.list == list &&
         g_missionListCache.header == header &&
-        g_missionListCache.scrollbar ==
-            Field<void*>(product, kMissionScrollbarOffset);
+        g_missionListCache.scrollbar == scrollbar;
     if (!cacheValid) {
-        std::array<void*, 4> labels{};
+        std::array<GuiNode*, 4> labels{};
         std::size_t labelCount = 0;
-        void* child = Field<void*>(header, kNodeFirstChildOffset);
+        GuiNode* child = header->firstChild;
         for (unsigned index = 0; child && index < 16; ++index) {
-            if (!patch::memory::IsReadable(
-                    child, kNodeDirtyFlagsOffset + sizeof(std::uint32_t)) ||
-                Field<void*>(child, kNodeParentOffset) != header) return;
-            if (reinterpret_cast<std::uintptr_t>(Field<void*>(child, 0u)) ==
-                    g_imageBase + kSettingsHeaderTextVtableRva &&
+            if (child->parent != header) return;
+            if (VtableRva(child, g_imageBase) == kSettingsHeaderTextVtableRva &&
                 labelCount < labels.size()) {
                 labels[labelCount++] = child;
             }
-            child = Field<void*>(child, kNodeNextSiblingOffset);
+            child = child->nextSibling;
         }
         if (labelCount != labels.size()) return;
-
-        void* scrollbar = Field<void*>(product, kMissionScrollbarOffset);
-        if (!scrollbar || !patch::memory::IsReadable(
-                scrollbar, kNodeDirtyFlagsOffset + sizeof(std::uint32_t)) ||
-            Field<void*>(scrollbar, kNodeParentOffset) != list ||
-            reinterpret_cast<std::uintptr_t>(Field<void*>(scrollbar, 0u)) !=
-                g_imageBase + kMissionScrollbarVtableRva) return;
+        if (!scrollbar || scrollbar->parent != list ||
+            VtableRva(scrollbar, g_imageBase) != kMissionScrollbarVtableRva) {
+            return;
+        }
         g_missionListCache = {product, root, list, header, scrollbar, labels};
     }
 
     const int width = Field<int>(list, kMissionListWidthOffset);
-    if (width < kMissionCollapsedWidth ||
-        width > kMissionExpandedWidth) return;
+    if (width < kMissionCollapsedWidth || width > kMissionExpandedWidth) return;
 
     context.missionList = list;
     context.missionHeader = header;
     context.missionHeaderTexts = g_missionListCache.labels;
-    context.missionGutter = ff13_ui::HorizontalColumnOffset(
-        context.aspect, ff13_ui::ColumnSide::Right);
+    context.missionGutter = HorizontalGutter(context.aspect);
     context.missionExpansion =
         static_cast<float>(width - kMissionCollapsedWidth) /
         static_cast<float>(kMissionExpandedWidth - kMissionCollapsedWidth);
-
     context.missionScrollbar = g_missionListCache.scrollbar;
 }
 
-int __fastcall MenuProductUpdateHook(void* product, void*, float delta) {
+void CaptureShopSelection(GuiProduct* product, MenuColumnUpdateContext& context) {
+    context.shopDescription = Field<GuiNode*>(product, 0x90u);
+    context.shopVisuals = Field<GuiNode*>(product, 0x94u);
+    context.shopTheme = Field<GuiNode*>(product, 0x98u);
+    void* const shopList = Field<void*>(product, 0x84u);
+    if (shopList) {
+        const int selected = Field<int>(shopList, 0x224u);
+        if (selected >= 0 && selected < 13) context.shopIndex = selected;
+    }
+
+    // Creature Comforts uses 27 for the landscape, not its logo.
+    // Identify the template by all three distinct sibling roots.
+    unsigned themeSignature = 0u;
+    GuiNode* const theme = context.shopTheme;
+    GuiNode* child = theme ? theme->firstChild : nullptr;
+    for (unsigned count = 0; child && count < 32u; ++count) {
+        if (child->parent == theme &&
+            VtableRva(child, g_imageBase) == kNodeGroupVtableRva) {
+            if (child->resourceId == 11) themeSignature |= 1u;
+            if (child->resourceId == 13) themeSignature |= 2u;
+            if (child->resourceId == 37) themeSignature |= 4u;
+        }
+        child = child->nextSibling;
+    }
+    context.shopLandscapeTheme = themeSignature == 7u;
+}
+
+void CaptureSaveLoadLayout(GuiProduct* product, float gutterY,
+                           MenuColumnUpdateContext& context) {
+    GuiNode* const root = product->root;
+    GuiNode* node = root ? root->firstChild : nullptr;
+    for (unsigned count = 0; node && count < 16; ++count) {
+        if (node->resourceId == 740) context.saveLoadHeader = node;
+        if (node->resourceId == 60) context.saveLoadFooter[0] = node;
+        if (VtableRva(node, g_imageBase) == kPartyStatusValueVtableRva &&
+            std::fabs(node->posY - 642.0f) < 0.001f) {
+            context.saveLoadFooter[1] = node;
+        }
+        node = node->nextSibling;
+    }
+    context.saveLoadVerticalGutter = gutterY;
+}
+
+void CaptureTitleMenu(GuiProduct* product, float gutterY,
+                      MenuColumnUpdateContext& context) {
+    GuiNode* const root = product->root;
+    GuiNode* child = root ? root->firstChild : nullptr;
+    for (unsigned count = 0; child && count < 64u; ++count) {
+        // Authored copyright block: move the group, not its text strips,
+        // so language-specific rows and the menu keep their own layout.
+        if (child->resourceId == 94 &&
+            VtableRva(child, g_imageBase) == kNodeGroupVtableRva &&
+            child->parent == root) {
+            context.titleCopyrightGroup = child;
+            context.titleCopyrightBottomOffset = gutterY;
+            break;
+        }
+        child = child->nextSibling;
+    }
+}
+
+void CaptureTitleLogo(GuiProduct* product, MenuColumnUpdateContext& context) {
+    const int mode = Field<int>(product, 0x184u);
+    GuiNode* const root = product->root;
+    if ((mode != 2 && mode != 4 && mode != 5) || !root ||
+        VtableRva(root, g_imageBase) != kNodeGroupVtableRva) {
+        return;
+    }
+    // The title art is the root's 3D child; menu rows are a separate
+    // product. A69B40 publishes this child's world matrix to VFX.
+    GuiNode* const model = root->firstChild;
+    if (model && model->vtable == g_backdropVtable && model->parent == root) {
+        context.titleLogoModel = model;
+    }
+}
+
+int __fastcall MenuProductUpdateHook(void* productPtr, void*, float delta) {
     struct RestoreContext {
         MenuColumnUpdateContext previous{g_menuColumnUpdate};
         ~RestoreContext() { g_menuColumnUpdate = previous; }
     } restore;
+
+    auto* const product = static_cast<GuiProduct*>(productPtr);
     const auto aspect = display::CurrentAspectRatio();
-    const battle_header_layout::ScopedProduct battleLayout(
-        product, aspect, g_imageBase);
-    void* const guiManager = g_guiManagerPointer ? *g_guiManagerPointer : nullptr;
+    GuiManager* const guiManager = g_guiManagerPointer ? *g_guiManagerPointer : nullptr;
     const battle_hud_layout::ScopedProduct battleHudLayout(
         product, aspect, g_imageBase,
-        guiManager ? Field<void*>(guiManager, 563u * sizeof(void*)) : nullptr);
-    const gestalt_layout::ScopedProduct gestaltLayout(
-        product, aspect, g_imageBase);
-    g_menuColumnUpdate = {product, ColumnProfile(product), aspect};
-    if (product && guiManager && aspect.valid && aspect.correctionRequired &&
-        g_imageBase != 0u) {
-        // 91D5F0 enables this product when a party member is critical or KO.
-        // 91DA80 creates resource 1401: the upper/lower red gradient strips.
-        if (reinterpret_cast<std::uintptr_t>(Field<void*>(product, 0u)) ==
-                g_imageBase + kLowHpFilterProductVtableRva &&
-            Field<void*>(product, 0x4Cu) &&
-            Field<void*>(product, 0x4Cu) ==
-                Field<void*>(guiManager, kBattleResourceOffset)) {
-            void* const root = Field<void*>(product, 0x34u);
-            if (root && !Field<void*>(root, kNodeParentOffset) &&
-                reinterpret_cast<std::uintptr_t>(Field<void*>(root, 0u)) ==
-                    g_imageBase + kSharedOverlayVtableRva &&
-                Field<int>(root, kResourceIdOffset) == kLowHpFilterResourceId) {
-                g_menuColumnUpdate.lowHpFilterRoot = root;
-            }
-        }
-        // A18D60 instantiates gr_sublocation from this resource slot. Anchor
-        // the common root; its animated line and localized labels inherit it.
-        if (reinterpret_cast<std::uintptr_t>(Field<void*>(product, 0u)) ==
-                g_imageBase + kSubLocationProductVtableRva &&
-            Field<void*>(product, 0x4Cu) &&
-            Field<void*>(product, 0x4Cu) ==
-                Field<void*>(guiManager, kSubLocationResourceOffset)) {
-            void* const root = Field<void*>(product, 0x34u);
-            if (root && !Field<void*>(root, kNodeParentOffset) &&
-                reinterpret_cast<std::uintptr_t>(Field<void*>(root, 0u)) ==
-                    g_imageBase + kPartyStatusGroupVtableRva) {
-                g_menuColumnUpdate.subLocationRoot = root;
-                g_menuColumnUpdate.subLocationRightOffset =
-                    ff13_ui::HorizontalColumnOffset(
-                        aspect, ff13_ui::ColumnSide::Right);
-                if (aspect.safeScaleY > 0.0f && aspect.safeScaleY < 1.0f) {
-                    g_menuColumnUpdate.subLocationBottomOffset =
-                        360.0f * (1.0f / aspect.safeScaleY - 1.0f);
+        guiManager ? guiManager->battleResource : nullptr);
+
+    const std::uintptr_t vtableRva = VtableRva(product, g_imageBase);
+    g_menuColumnUpdate = {product, FindMenuColumnProfile(vtableRva), aspect};
+
+    if (product && aspect.valid && aspect.correctionRequired && vtableRva != 0u) {
+        const GuiProduct* const active = guiManager ? guiManager->focusedProduct : nullptr;
+        const std::uintptr_t activeRva = VtableRva(active, g_imageBase);
+        const bool shopScreen =
+            activeRva == kShopSelectionProductVtableRva ||
+            activeRva == kShopItemsProductVtableRva;
+        const float gutterX = HorizontalGutter(aspect);
+        const float gutterY = VerticalGutter(aspect);
+        bool matchedProduct = true;
+
+        switch (vtableRva) {
+        case kLowHpFilterProductVtableRva:
+            // 91D5F0 enables this product when a party member is critical or KO.
+            // 91DA80 creates resource 1401: the upper/lower red gradient strips.
+            if (guiManager && product->resource &&
+                product->resource == guiManager->battleResource) {
+                GuiNode* const root = product->root;
+                if (root && !root->parent &&
+                    VtableRva(root, g_imageBase) == kSharedOverlayVtableRva &&
+                    root->resourceId == kLowHpFilterResourceId) {
+                    g_menuColumnUpdate.lowHpFilterRoot = root;
                 }
             }
-        }
-        void* active = Field<void*>(guiManager, 724u);
-        const auto activeVtable = active
-            ? reinterpret_cast<std::uintptr_t>(Field<void*>(active, 0u)) : 0u;
-        g_menuColumnUpdate.shopScreen =
-            activeVtable == g_imageBase + kShopSelectionProductVtableRva ||
-            activeVtable == g_imageBase + kShopItemsProductVtableRva;
-        if (g_menuColumnUpdate.shopScreen) {
-            const auto vtable = reinterpret_cast<std::uintptr_t>(Field<void*>(product, 0u));
-            g_menuColumnUpdate.shopChrome = vtable == g_imageBase + kShopChromeProductVtableRva;
-            if (vtable == g_imageBase + kShopSelectionProductVtableRva) {
-                g_menuColumnUpdate.shopDescription = Field<void*>(product, 0x90u);
-                g_menuColumnUpdate.shopVisuals = Field<void*>(product, 0x94u);
-                g_menuColumnUpdate.shopTheme = Field<void*>(product, 0x98u);
-                void* const shopList = Field<void*>(product, 0x84u);
-                if (shopList && patch::memory::IsReadable(shopList, 0x228u)) {
-                    const int selected = Field<int>(shopList, 0x224u);
-                    if (selected >= 0 && selected < 13)
-                        g_menuColumnUpdate.shopIndex = selected;
+            break;
+
+        case kSubLocationProductVtableRva:
+            // A18D60 instantiates gr_sublocation from this resource slot.
+            // Anchor the common root; its line and localized labels inherit it.
+            if (guiManager && product->resource &&
+                product->resource == guiManager->subLocationResource) {
+                GuiNode* const root = product->root;
+                if (root && !root->parent &&
+                    VtableRva(root, g_imageBase) == kNodeGroupVtableRva) {
+                    g_menuColumnUpdate.subLocationRoot = root;
+                    g_menuColumnUpdate.subLocationRightOffset = gutterX;
+                    g_menuColumnUpdate.subLocationBottomOffset = gutterY;
                 }
-                // Creature Comforts uses 27 for the landscape, not its logo.
-                // Identify the template by all three distinct sibling roots.
-                unsigned themeSignature = 0u;
-                void* theme = g_menuColumnUpdate.shopTheme;
-                void* child = theme ? Field<void*>(theme, kNodeFirstChildOffset) : nullptr;
-                for (unsigned count = 0; child && count < 32u; ++count) {
-                    if (Field<void*>(child, kNodeParentOffset) == theme &&
-                        reinterpret_cast<std::uintptr_t>(Field<void*>(child, 0u)) ==
-                            g_imageBase + kPartyStatusGroupVtableRva) {
-                        const int id = Field<int>(child, kResourceIdOffset);
-                        if (id == 11) themeSignature |= 1u;
-                        if (id == 13) themeSignature |= 2u;
-                        if (id == 37) themeSignature |= 4u;
-                    }
-                    child = Field<void*>(child, kNodeNextSiblingOffset);
+            }
+            break;
+
+        case kShopChromeProductVtableRva:
+            g_menuColumnUpdate.shopChrome = shopScreen;
+            break;
+
+        case kShopSelectionProductVtableRva:
+            if (shopScreen) CaptureShopSelection(product, g_menuColumnUpdate);
+            break;
+
+        case kHelpProductVtableRva:
+            if (shopScreen) {
+                g_menuColumnUpdate.shopHelpRoot = product->root;
+            }
+            if (gutterY > 0.0f && activeRva == kSaveLoadProductVtableRva) {
+                g_menuColumnUpdate.saveLoadHeader = product->root;
+                g_menuColumnUpdate.saveLoadVerticalGutter = gutterY;
+            }
+            break;
+
+        case kLoadingScreenProductVtableRva:
+            g_menuColumnUpdate.loadingScreen = true;
+            break;
+
+        case kNowLoadingProductVtableRva:
+            if (Field<int>(product, 0x70u) == 0 &&
+                activeRva == kLoadingScreenProductVtableRva) {
+                g_menuColumnUpdate.loadingIndicatorRoot = product->root;
+            }
+            break;
+
+        case kPauseGuideProductVtableRva:
+            // Retry/Resume share this root (9460B0); the PAUSED filter is separate.
+            if (gutterY > 0.0f) {
+                GuiNode* const root = product->root;
+                if (root && VtableRva(root, g_imageBase) == kNodeGroupVtableRva) {
+                    g_menuColumnUpdate.pauseGuideRoot = root;
+                    g_menuColumnUpdate.pauseGuideBottomOffset = gutterY;
                 }
-                g_menuColumnUpdate.shopLandscapeTheme = themeSignature == 7u;
             }
-            if (vtable == g_imageBase + kHelpProductVtableRva)
-                g_menuColumnUpdate.shopHelpRoot = Field<void*>(product, 0x34u);
+            break;
+
+        case kSaveLoadProductVtableRva:
+            if (gutterY > 0.0f) {
+                CaptureSaveLoadLayout(product, gutterY, g_menuColumnUpdate);
+            }
+            break;
+
+        case kMainMenuProductVtableRva:
+            CapturePartyStatus(product, g_menuColumnUpdate);
+            break;
+
+        case kFieldMapProductVtableRva:
+            CaptureFieldMapLayout(product, g_menuColumnUpdate);
+            break;
+
+        case kMissionListProductVtableRva:
+            if (gutterX > 0.0f) {
+                CaptureMissionListLayout(product, g_menuColumnUpdate);
+            }
+            break;
+
+        case kDatalogArticleProductVtableRva:
+            if (gutterX > 0.0f) g_menuColumnUpdate.articleGutter = gutterX;
+            break;
+
+        case kSettingsProductVtableRva:
+            if (gutterX > 0.0f) g_menuColumnUpdate.settingsGutter = gutterX;
+            break;
+
+        case kSettingsChoiceProductVtableRva:
+            if (gutterX > 0.0f) g_menuColumnUpdate.settingsChoiceGutter = gutterX;
+            break;
+
+        case kParadigmDeckProductVtableRva:
+            if (gutterX > 0.0f) g_menuColumnUpdate.paradigmDeckGutter = gutterX;
+            break;
+
+        case kParadigmRolesProductVtableRva:
+            if (gutterX > 0.0f) g_menuColumnUpdate.paradigmRolesGutter = gutterX;
+            break;
+
+        case kTitleMenuVtableRva:
+            if (gutterY > 0.0f) {
+                CaptureTitleMenu(product, gutterY, g_menuColumnUpdate);
+            }
+            break;
+
+        case kTitleLogoVtableRva:
+            CaptureTitleLogo(product, g_menuColumnUpdate);
+            break;
+
+        default:
+            matchedProduct = false;
+            break;
         }
+        g_menuColumnUpdate.hasProductRules =
+            g_menuColumnUpdate.profile != nullptr || matchedProduct;
     }
-    if (product && aspect.valid && aspect.correctionRequired &&
-        g_imageBase != 0u) {
-        const auto vtable = reinterpret_cast<std::uintptr_t>(Field<void*>(product, 0u));
-        g_menuColumnUpdate.loadingScreen =
-            vtable == g_imageBase + kLoadingScreenProductVtableRva;
-        if (vtable == g_imageBase + kNowLoadingProductVtableRva &&
-            Field<int>(product, 0x70u) == 0) {
-            void* manager = g_guiManagerPointer ? *g_guiManagerPointer : nullptr;
-            void* active = manager ? Field<void*>(manager, 724u) : nullptr;
-            if (active && reinterpret_cast<std::uintptr_t>(Field<void*>(active, 0u)) ==
-                    g_imageBase + kLoadingScreenProductVtableRva) {
-                g_menuColumnUpdate.loadingIndicatorRoot = Field<void*>(product, 0x34u);
-            }
-        }
-    }
-    if (product && aspect.valid && aspect.safeScaleY < 1.0f &&
-        g_imageBase != 0u) {
-        const auto vtable = reinterpret_cast<std::uintptr_t>(
-            Field<void*>(product, 0u));
-        const float gutter = 360.0f * (1.0f / aspect.safeScaleY - 1.0f);
-        if (vtable == g_imageBase + kPauseGuideProductVtableRva) {
-            // Retry/Resume share this root (9460B0); the PAUSED filter is
-            // separate. Keep both localized text/button runs together.
-            void* root = Field<void*>(product, 0x34u);
-            if (root && patch::memory::IsReadable(
-                    root, kNodeDirtyFlagsOffset + sizeof(std::uint32_t)) &&
-                reinterpret_cast<std::uintptr_t>(Field<void*>(root, 0u)) ==
-                    g_imageBase + kPartyStatusGroupVtableRva) {
-                g_menuColumnUpdate.pauseGuideRoot = root;
-                g_menuColumnUpdate.pauseGuideBottomOffset = gutter;
-            }
-        } else if (vtable == g_imageBase + kSaveLoadProductVtableRva) {
-            void* root = Field<void*>(product, 0x34u);
-            void* node = root ? Field<void*>(root, kNodeFirstChildOffset) : nullptr;
-            for (unsigned count = 0; node && count < 16; ++count) {
-                const int id = Field<int>(node, kResourceIdOffset);
-                if (id == 740) g_menuColumnUpdate.saveLoadHeader = node;
-                if (id == 60) g_menuColumnUpdate.saveLoadFooter[0] = node;
-                if (reinterpret_cast<std::uintptr_t>(Field<void*>(node, 0u)) ==
-                        g_imageBase + menu_contract::kPartyStatusValueVtableRva &&
-                    std::fabs(Field<float>(node, 0xACu) - 642.0f) < 0.001f) {
-                    g_menuColumnUpdate.saveLoadFooter[1] = node;
-                }
-                node = Field<void*>(node, kNodeNextSiblingOffset);
-            }
-            g_menuColumnUpdate.saveLoadVerticalGutter = gutter;
-        } else if (vtable == g_imageBase + kHelpProductVtableRva) {
-            void* manager = g_guiManagerPointer ? *g_guiManagerPointer : nullptr;
-            void* active = manager ? Field<void*>(manager, 724u) : nullptr;
-            if (active && reinterpret_cast<std::uintptr_t>(Field<void*>(active, 0u)) ==
-                    g_imageBase + kSaveLoadProductVtableRva) {
-                g_menuColumnUpdate.saveLoadHeader = Field<void*>(product, 0x34u);
-                g_menuColumnUpdate.saveLoadVerticalGutter = gutter;
-            }
-        }
-    }
-    CapturePartyStatus(product, g_menuColumnUpdate);
-    CaptureFieldMapLayout(product, g_menuColumnUpdate);
-    CaptureMissionListLayout(product, g_menuColumnUpdate);
-    if (product && aspect.valid && aspect.safeScaleX < 1.0f &&
-        g_imageBase != 0u &&
-        reinterpret_cast<std::uintptr_t>(Field<void*>(product, 0u)) ==
-            g_imageBase + kDatalogArticleProductVtableRva) {
-        g_menuColumnUpdate.articleGutter =
-            ff13_ui::HorizontalColumnOffset(aspect,
-                ff13_ui::ColumnSide::Right);
-    }
-    if (product && aspect.valid && aspect.safeScaleX < 1.0f &&
-        g_imageBase != 0u) {
-        const auto vtable = reinterpret_cast<std::uintptr_t>(
-            Field<void*>(product, 0u));
-        const float gutter = ff13_ui::HorizontalColumnOffset(
-            aspect, ff13_ui::ColumnSide::Right);
-        if (vtable == g_imageBase + kSettingsProductVtableRva) {
-            g_menuColumnUpdate.settingsGutter = gutter;
-        } else if (vtable ==
-                   g_imageBase + kSettingsChoiceProductVtableRva) {
-            g_menuColumnUpdate.settingsChoiceGutter = gutter;
-        } else if (vtable ==
-                   g_imageBase + kParadigmDeckProductVtableRva) {
-            g_menuColumnUpdate.paradigmDeckGutter = gutter;
-        } else if (vtable ==
-                   g_imageBase + kParadigmRolesProductVtableRva) {
-            g_menuColumnUpdate.paradigmRolesGutter = gutter;
-        }
-    }
-    if (product && aspect.valid && aspect.safeScaleY < 1.0f &&
-        g_imageBase != 0u &&
-        reinterpret_cast<std::uintptr_t>(Field<void*>(product, 0u)) ==
-            g_imageBase + kTitleMenuVtableRva) {
-        void* const root = Field<void*>(product, 0x34u);
-        void* child = root ? Field<void*>(root, kNodeFirstChildOffset) : nullptr;
-        for (unsigned count = 0; child && count < 64u; ++count) {
-            // Authored copyright block: move the group, not its text strips,
-            // so language-specific rows and the menu keep their own layout.
-            if (Field<int>(child, kResourceIdOffset) == 94 &&
-                reinterpret_cast<std::uintptr_t>(Field<void*>(child, 0u)) ==
-                    g_imageBase + kTitleVisualRootVtableRva &&
-                Field<void*>(child, kNodeParentOffset) == root) {
-                g_menuColumnUpdate.titleCopyrightGroup = child;
-                g_menuColumnUpdate.titleCopyrightBottomOffset =
-                    360.0f * (1.0f / aspect.safeScaleY - 1.0f);
-                break;
-            }
-            child = Field<void*>(child, kNodeNextSiblingOffset);
-        }
-    }
-    if (product && aspect.valid && aspect.correctionRequired &&
-        g_imageBase != 0u &&
-        reinterpret_cast<std::uintptr_t>(Field<void*>(product, 0u)) ==
-            g_imageBase + kTitleLogoVtableRva) {
-        const int mode = Field<int>(product, 0x184u);
-        void* root = Field<void*>(product, 0x34u);
-        if ((mode == 2 || mode == 4 || mode == 5) && root &&
-            reinterpret_cast<std::uintptr_t>(Field<void*>(root, 0u)) ==
-                g_imageBase + kTitleVisualRootVtableRva) {
-            // The title art is the root's 3D child; menu rows are a separate
-            // product. A69B40 publishes this child's world matrix to VFX.
-            void* model = Field<void*>(root, kNodeFirstChildOffset);
-            if (model && Field<void*>(model, 0u) == g_backdropVtable &&
-                Field<void*>(model, kNodeParentOffset) == root) {
-                g_menuColumnUpdate.titleLogoModel = model;
-            }
-        }
-    }
-    const auto update = Field<MainMenuUpdateFn>(Field<void*>(product, 0u), 0xF8u);
-    const bool roundMinimap = product && g_imageBase != 0u &&
-        reinterpret_cast<std::uintptr_t>(Field<void*>(product, 0u)) ==
-            g_imageBase + kMinimapProductVtableRva &&
-        settings::RoundMinimapEnabled();
+
+    const auto update = reinterpret_cast<MainMenuUpdateFn>(
+        product->vtable[kProductUpdateVtableSlot]);
+    const bool roundMinimap =
+        vtableRva == kMinimapProductVtableRva && settings::RoundMinimapEnabled();
     const ScopedMinimapTilt tilt(product, roundMinimap);
     return update(product, delta);
 }
 
-float NodeColumnOffset(void* node) {
+float NodeColumnOffset(const GuiNode* node) {
     const auto& context = g_menuColumnUpdate;
-    if (!node || !context.profile || context.aspect.safeScaleX >= 1.0f)
+    if (!node || !context.profile || context.aspect.safeScaleX >= 1.0f) {
         return 0.0f;
-    return ff13_ui::HorizontalColumnOffset(context.aspect,
-        ff13_ui::NodeColumnSide(*context.profile, context.product, node,
-                                NativeColumnReader{}));
+    }
+    return HorizontalColumnOffset(
+        context.aspect,
+        NodeColumnSide(*context.profile, context.product, node));
 }
 
-void CorrectLocalCursorImpl(void* widget, float* position) {
-    if (!widget || !position || position[3] == 0.0f) return;
+void CorrectLocalCursorImpl(void* widgetPtr, float* position) {
+    if (!widgetPtr || !position || position[3] == 0.0f) return;
     const auto aspect = display::CurrentAspectRatio();
     if (!aspect.valid || aspect.safeScaleX >= 1.0f) return;
-    void* product = Field<void*>(widget, 0xC8u);
+
+    const auto* const widget = static_cast<const GuiNode*>(widgetPtr);
+    auto* product = static_cast<GuiProduct*>(widget->owner);
     if (!ColumnProfile(product) || !BelongsToProduct(widget, product)) {
         product = g_menuColumnUpdate.product;
         if (!ColumnProfile(product) || !BelongsToProduct(widget, product)) {
-            void* manager = g_guiManagerPointer ? *g_guiManagerPointer : nullptr;
-            product = manager ? Field<void*>(manager, 724u) : nullptr;
+            GuiManager* const manager =
+                g_guiManagerPointer ? *g_guiManagerPointer : nullptr;
+            product = manager ? manager->focusedProduct : nullptr;
         }
     }
-    const auto* profile = ColumnProfile(product);
+    const auto* const profile = ColumnProfile(product);
     if (!profile || !BelongsToProduct(widget, product)) return;
-    position[0] += ff13_ui::HorizontalColumnOffset(aspect,
-        ff13_ui::InheritedColumnSide(*profile, product, widget,
-                                     NativeColumnReader{}));
+
+    position[0] += HorizontalColumnOffset(
+        aspect, InheritedColumnSide(*profile, product, widget));
 }
 
-void* __fastcall NodeTransformHook(void* node, void*, float delta) {
-    const auto& aspect = g_menuColumnUpdate.aspect;
-    const bool loadingNode = node && g_menuColumnUpdate.loadingScreen &&
-        BelongsToProduct(node, g_menuColumnUpdate.product);
-    const auto loadingVtable = loadingNode
-        ? reinterpret_cast<std::uintptr_t>(Field<void*>(node, 0u)) : 0u;
-    const int loadingId = loadingNode ? Field<int>(node, kResourceIdOffset) : -1;
-    const bool loadingImage = loadingNode &&
-        loadingVtable == g_imageBase + kSharedOverlayVtableRva &&
-        (loadingId == 41 || loadingId == 60);
-    const bool loadingGrid = loadingNode &&
-        loadingVtable == g_imageBase + kPartyStatusGroupVtableRva &&
-        loadingId == 0;
-    // The upper/lower dimming rectangles are separate from the grid and
-    // text. Their groups contain authored 1280-wide strips (resources 20/21).
-    const bool loadingDimming = loadingNode &&
-        loadingVtable == g_imageBase + kPartyStatusGroupVtableRva &&
-        (loadingId == 1 || loadingId == 2);
-    const bool loadingLowerDimmingStrip = loadingNode &&
-        loadingVtable == g_imageBase + kPartyStatusBackingVtableRva &&
-        loadingId == 21 && aspect.safeScaleY < 1.0f;
-    const bool loadingIndicator = node && node == g_menuColumnUpdate.loadingIndicatorRoot;
-    const bool loadingStart = loadingNode &&
-        loadingVtable == g_imageBase + menu_contract::kPartyStatusValueVtableRva &&
-        std::fabs(Field<float>(node, 0xACu) - 641.0f) < 0.001f;
-    const float loadingVerticalOffset = aspect.valid
-        ? 360.0f * (1.0f / aspect.safeScaleY - 1.0f) : 0.0f;
-    const bool shopChromeNode = node && g_menuColumnUpdate.shopChrome &&
-        BelongsToProduct(node, g_menuColumnUpdate.product);
-    const int shopId = shopChromeNode ? Field<int>(node, kResourceIdOffset) : -1;
-    const auto shopVtable = shopChromeNode
-        ? reinterpret_cast<std::uintptr_t>(Field<void*>(node, 0u)) : 0u;
-    const bool shopBackground = shopChromeNode && shopId == 1369 &&
-        shopVtable == g_imageBase + kPartyStatusGroupVtableRva;
-    const bool shopHeader = shopChromeNode && shopId == 60 &&
-        shopVtable == g_imageBase + kPartyStatusGroupVtableRva;
-    // Loaded gr_shop separates background art from logos/characters. Cover
-    // these layers uniformly; never scale the common theme owner. IDs depend
-    // on the template: landscape 27 is distinct from the logo 27 elsewhere.
-    const bool shopThemeBackground = (node && g_menuColumnUpdate.shopTheme &&
-        Field<void*>(node, kNodeParentOffset) == g_menuColumnUpdate.shopTheme &&
-        ((reinterpret_cast<std::uintptr_t>(Field<void*>(node, 0u)) ==
-              g_imageBase + kPartyStatusGroupVtableRva &&
-          (Field<int>(node, kResourceIdOffset) == 1 ||
-           ((g_menuColumnUpdate.shopIndex == 1 ||
-             g_menuColumnUpdate.shopIndex == 2 ||
-             g_menuColumnUpdate.shopIndex == 3) &&
-            Field<int>(node, kResourceIdOffset) == 194) ||
-           (g_menuColumnUpdate.shopIndex == 11 &&
-            (Field<int>(node, kResourceIdOffset) == 11 ||
-             Field<int>(node, kResourceIdOffset) == 12)) ||
-           (g_menuColumnUpdate.shopIndex == 8 &&
-            Field<int>(node, kResourceIdOffset) == 242) ||
-           (g_menuColumnUpdate.shopIndex == 12 &&
-            Field<int>(node, kResourceIdOffset) == 27) ||
-           (g_menuColumnUpdate.shopIndex == 4 &&
-            (Field<int>(node, kResourceIdOffset) == 170 ||
-             Field<int>(node, kResourceIdOffset) == 171)) ||
-           (g_menuColumnUpdate.shopLandscapeTheme &&
-            (Field<int>(node, kResourceIdOffset) == 11 ||
-             Field<int>(node, kResourceIdOffset) == 27 ||
-             Field<int>(node, kResourceIdOffset) == 37)) ||
-           Field<int>(node, kResourceIdOffset) == 108 ||
-           Field<int>(node, kResourceIdOffset) == 111 ||
-           Field<int>(node, kResourceIdOffset) == 172)) ||
-         (reinterpret_cast<std::uintptr_t>(Field<void*>(node, 0u)) ==
-              g_imageBase + kSharedOverlayVtableRva &&
-          (Field<int>(node, kResourceIdOffset) == 164 ||
-           (g_menuColumnUpdate.shopIndex == 3 &&
-            Field<int>(node, kResourceIdOffset) == 220) ||
-           (g_menuColumnUpdate.shopIndex == 8 &&
-            Field<int>(node, kResourceIdOffset) == 194) ||
-           (g_menuColumnUpdate.shopIndex == 4 &&
-            Field<int>(node, kResourceIdOffset) == 1))))) ||
-        (node && g_menuColumnUpdate.shopTheme && [&] {
-            if (g_menuColumnUpdate.shopIndex != 0 &&
-                g_menuColumnUpdate.shopIndex != 3) return false;
-            if (reinterpret_cast<std::uintptr_t>(Field<void*>(node, 0u)) !=
-                g_imageBase + kPartyStatusBackingVtableRva) return false;
-            const int expectedId = g_menuColumnUpdate.shopIndex == 0 ? 42 : 229;
-            if (Field<int>(node, kResourceIdOffset) != expectedId) return false;
-            void* const parent = Field<void*>(node, kNodeParentOffset);
-            return parent && Field<void*>(parent, kNodeParentOffset) ==
-                    g_menuColumnUpdate.shopTheme &&
-                reinterpret_cast<std::uintptr_t>(Field<void*>(parent, 0u)) ==
-                    g_imageBase + kPartyStatusGroupVtableRva &&
-                Field<int>(parent, kResourceIdOffset) == 27;
-        }());
-    const bool shopSelectionBackground = node && g_menuColumnUpdate.shopVisuals &&
-        Field<void*>(node, kNodeParentOffset) == g_menuColumnUpdate.shopVisuals &&
-        reinterpret_cast<std::uintptr_t>(Field<void*>(node, 0u)) ==
-            g_imageBase + kPartyStatusGroupVtableRva &&
-        (Field<int>(node, kResourceIdOffset) == 1599 ||
-         Field<int>(node, kResourceIdOffset) == 1463);
-    const bool shopFill = shopBackground || shopSelectionBackground;
-    const bool shopFooterLine = shopChromeNode && shopId == 1477 &&
-        shopVtable == g_imageBase + kSharedOverlayVtableRva;
-    const bool shopHelpLine = node && (g_menuColumnUpdate.shopHelpRoot || shopChromeNode) &&
-        BelongsToProduct(node, g_menuColumnUpdate.product) &&
-        Field<int>(node, kResourceIdOffset) == 61 &&
-        reinterpret_cast<std::uintptr_t>(Field<void*>(node, 0u)) ==
-            g_imageBase + kPartyStatusBackingVtableRva;
-    const bool shopFooter = shopChromeNode &&
-        ((shopId == 1473 && shopVtable == g_imageBase + kPartyStatusGroupVtableRva) ||
-         (shopVtable == g_imageBase + 0x1148098u - 0x400000u &&
-          std::fabs(Field<float>(node, 0xACu) - 641.0f) < 0.001f));
-    const auto& chrome = menu_chrome::Current();
-    const bool battleNode = battle_header_layout::Affects(node);
-    const bool battleHudNode = battle_hud_layout::Affects(node);
-    const bool gestaltNode = gestalt_layout::Affects(node);
-    const bool partyStatusRoot = node &&
-        node == g_menuColumnUpdate.partyStatusRoot;
-    const bool subLocationRoot = node &&
-        node == g_menuColumnUpdate.subLocationRoot;
-    const float offset = node == chrome.header
-        ? -chrome.offset
-        : node == chrome.footer ? chrome.offset
-        : node && node == g_menuColumnUpdate.saveLoadHeader
-            ? -g_menuColumnUpdate.saveLoadVerticalGutter
-        : node && (node == g_menuColumnUpdate.saveLoadFooter[0] ||
-                   node == g_menuColumnUpdate.saveLoadFooter[1])
-            ? g_menuColumnUpdate.saveLoadVerticalGutter
-        : loadingIndicator || loadingStart ? loadingVerticalOffset
-        : node && node == g_menuColumnUpdate.pauseGuideRoot
-            ? g_menuColumnUpdate.pauseGuideBottomOffset
-        : shopHeader || (node && node == g_menuColumnUpdate.shopHelpRoot) ? -loadingVerticalOffset
-        : shopFooter || (node && node == g_menuColumnUpdate.shopDescription)
-            ? loadingVerticalOffset
-        : node && node == g_menuColumnUpdate.titleCopyrightGroup
-            ? g_menuColumnUpdate.titleCopyrightBottomOffset
-        : subLocationRoot ? g_menuColumnUpdate.subLocationBottomOffset
-        : partyStatusRoot ? g_menuColumnUpdate.partyStatusBottomOffset : 0.0f;
-    const bool partyStatusBacking = node && std::find(
-        g_menuColumnUpdate.partyStatusBackings.begin(),
-        g_menuColumnUpdate.partyStatusBackings.end(), node) !=
-        g_menuColumnUpdate.partyStatusBackings.end();
-    const bool fieldMapBacking = node &&
-        node == g_menuColumnUpdate.fieldMapBacking;
-    const bool fieldMapFilterBacking = node && std::find(
-        g_menuColumnUpdate.fieldMapFilterBackings.begin(),
-        g_menuColumnUpdate.fieldMapFilterBackings.end(), node) !=
-        g_menuColumnUpdate.fieldMapFilterBackings.end();
-    const bool fieldMapLeftGroup = node && std::find(
-        g_menuColumnUpdate.fieldMapLeftGroups.begin(),
-        g_menuColumnUpdate.fieldMapLeftGroups.end(), node) !=
-        g_menuColumnUpdate.fieldMapLeftGroups.end();
-    const bool missionNode = node && g_menuColumnUpdate.missionList;
-    void* const missionParent = missionNode
-        ? Field<void*>(node, kNodeParentOffset) : nullptr;
-    const auto missionVtable = missionNode
-        ? reinterpret_cast<std::uintptr_t>(Field<void*>(node, 0u)) : 0u;
-    const int missionResourceId = missionNode
-        ? Field<int>(node, kResourceIdOffset) : -1;
-    const bool missionHeaderPanel = missionNode && missionParent ==
-            g_menuColumnUpdate.missionHeader &&
-        missionVtable ==
-            g_imageBase + kPartyStatusBackingVtableRva &&
-        (missionResourceId == 929 || missionResourceId == 930 ||
-         missionResourceId == 932);
-    const bool missionRowBacking = missionNode && missionParent &&
-        g_menuColumnUpdate.missionExpansion > 0.0f &&
-        missionVtable == g_imageBase + kPartyStatusBackingVtableRva &&
-        (missionResourceId == 883 || missionResourceId == 884 ||
-         missionResourceId == 897) &&
-        Field<int>(missionParent, kResourceIdOffset) == 879;
-    const bool missionRatingCandidate = missionNode &&
-        missionVtable == g_imageBase + kMissionRowVtableRva;
-    const bool missionRatingGroup = missionRatingCandidate &&
-        missionParent &&
-        Field<int>(missionParent, kResourceIdOffset) == 878;
-    const bool sharedOverlay = node &&
-        g_menuColumnUpdate.aspect.valid &&
-        g_menuColumnUpdate.aspect.correctionRequired &&
-        reinterpret_cast<std::uintptr_t>(Field<void*>(node, 0u)) ==
-            g_imageBase + kSharedOverlayVtableRva &&
-        ((Field<int>(node, kResourceIdOffset) == kSharedOverlayResourceId &&
-          BelongsToProduct(node, g_menuColumnUpdate.product)) ||
-         node == g_menuColumnUpdate.lowHpFilterRoot);
-    const bool backdrop = node && (node == chrome.backdrop || sharedOverlay || loadingGrid || shopFill);
-    const bool titleLogoModel = node &&
-        node == g_menuColumnUpdate.titleLogoModel;
-    const PanelEdge articlePanel = node &&
-        g_menuColumnUpdate.articleGutter > 0.0f &&
-        Field<void*>(node, kNodeOwnerOffset) == g_menuColumnUpdate.product &&
-        reinterpret_cast<std::uintptr_t>(Field<void*>(node, 0u)) ==
-            g_imageBase + kPartyStatusBackingVtableRva
-        ? ArticlePanelRole(Field<int>(node, kResourceIdOffset))
-        : PanelEdge::None;
-    const bool settingsNode = node &&
-        g_menuColumnUpdate.settingsGutter > 0.0f &&
-        Field<void*>(node, kNodeOwnerOffset) == g_menuColumnUpdate.product;
-    const auto nodeVtable = settingsNode
-        ? reinterpret_cast<std::uintptr_t>(Field<void*>(node, 0u)) : 0u;
-    const int resourceId = settingsNode
-        ? Field<int>(node, kResourceIdOffset) : -1;
-    const PanelEdge settingsPanel = settingsNode &&
-        nodeVtable == g_imageBase + kPartyStatusBackingVtableRva
-        ? SettingsPanelRole(resourceId) : PanelEdge::None;
-    const bool settingsChoicePanel = node &&
-        g_menuColumnUpdate.settingsChoiceGutter > 0.0f &&
-        Field<void*>(node, kNodeOwnerOffset) == g_menuColumnUpdate.product &&
-        reinterpret_cast<std::uintptr_t>(Field<void*>(node, 0u)) ==
-            g_imageBase + kPartyStatusBackingVtableRva &&
-        SettingsChoiceBacking(Field<int>(node, kResourceIdOffset));
-    const PanelEdge paradigmDeckPanel = node &&
-        g_menuColumnUpdate.paradigmDeckGutter > 0.0f &&
-        reinterpret_cast<std::uintptr_t>(Field<void*>(node, 0u)) ==
-            g_imageBase + kPartyStatusBackingVtableRva &&
-        BelongsToProduct(node, g_menuColumnUpdate.product)
-        ? ParadigmDeckPanelRole(Field<int>(node, kResourceIdOffset))
-        : PanelEdge::None;
-    const PanelEdge paradigmRolesPanel = node &&
-        g_menuColumnUpdate.paradigmRolesGutter > 0.0f &&
-        reinterpret_cast<std::uintptr_t>(Field<void*>(node, 0u)) ==
-            g_imageBase + kPartyStatusBackingVtableRva &&
-        BelongsToProduct(node, g_menuColumnUpdate.product)
-        ? ParadigmRolesPanelRole(Field<int>(node, kResourceIdOffset))
-        : PanelEdge::None;
-    const bool paradigmSelectionEffect = node &&
-        g_menuColumnUpdate.paradigmDeckGutter > 0.0f &&
-        reinterpret_cast<std::uintptr_t>(Field<void*>(node, 0u)) ==
-            g_imageBase + kParadigmSelectionEffectVtableRva &&
-        BelongsToProduct(node, g_menuColumnUpdate.product);
-    const bool widen = node && (node == chrome.headerBacking ||
-        node == chrome.footerBacking || partyStatusBacking ||
-        fieldMapBacking || sharedOverlay || loadingGrid || loadingDimming || shopFill || shopFooterLine || shopHelpLine);
-    const float footerValueOffset = node &&
-        (node == chrome.footerTime ||
-         node == chrome.footerGil)
-        ? chrome.footerValueOffset
-        : 0.0f;
-    const float footerGuideOffset = node == chrome.footerGuide
-        ? chrome.footerGuideOffset
-        : 0.0f;
-    const auto headerText = std::find(
-        g_menuColumnUpdate.missionHeaderTexts.begin(),
-        g_menuColumnUpdate.missionHeaderTexts.end(), node);
-    const float missionTextOffset = node && headerText !=
-            g_menuColumnUpdate.missionHeaderTexts.end()
-        ? (headerText - g_menuColumnUpdate.missionHeaderTexts.begin() < 2
-            ? -g_menuColumnUpdate.missionGutter
-            : g_menuColumnUpdate.missionGutter *
-                g_menuColumnUpdate.missionExpansion)
-        : missionRatingGroup
-            ? 2.0f * g_menuColumnUpdate.missionGutter *
-                g_menuColumnUpdate.missionExpansion
-        : node == g_menuColumnUpdate.missionScrollbar
-            ? 2.0f * g_menuColumnUpdate.missionGutter *
-                g_menuColumnUpdate.missionExpansion
-            : 0.0f;
-    const float columnOffset = NodeColumnOffset(node) +
-        footerValueOffset + footerGuideOffset +
-        (fieldMapLeftGroup ? g_menuColumnUpdate.fieldMapLeftOffset : 0.0f) +
-        (subLocationRoot ? g_menuColumnUpdate.subLocationRightOffset : 0.0f) +
-        missionTextOffset;
-    if ((offset == 0.0f && !battleNode && !battleHudNode && !gestaltNode && !widen && !backdrop && !titleLogoModel &&
-         !fieldMapFilterBacking &&
-         !loadingLowerDimmingStrip &&
-         !shopThemeBackground &&
-         !paradigmSelectionEffect && !loadingImage && !loadingIndicator &&
-         articlePanel == PanelEdge::None &&
-         settingsPanel == PanelEdge::None &&
-         !settingsChoicePanel &&
-         paradigmDeckPanel == PanelEdge::None &&
-         paradigmRolesPanel == PanelEdge::None &&
-         !missionHeaderPanel && !missionRowBacking &&
-         columnOffset == 0.0f) ||
-        (Field<std::uint32_t>(node, kNodeDirtyFlagsOffset) & 1u) != 0u) {
-        return g_nodeTransform(node, delta);
+// Loaded gr_shop separates background art from logos/characters. Cover
+// these layers uniformly; never scale the common theme owner. IDs depend
+// on the template: landscape 27 is distinct from the logo 27 elsewhere.
+bool IsShopThemeBackground(const GuiNode* node, std::uintptr_t vtableRva,
+                           const MenuColumnUpdateContext& ctx) {
+    if (!ctx.shopTheme) return false;
+
+    const int id = node->resourceId;
+    if (node->parent == ctx.shopTheme) {
+        if (vtableRva == kNodeGroupVtableRva) {
+            if (id == 1 || id == 108 || id == 111 || id == 172) return true;
+            if (ctx.shopLandscapeTheme && (id == 11 || id == 27 || id == 37)) {
+                return true;
+            }
+            switch (ctx.shopIndex) {
+            case 1:
+            case 2:
+            case 3:  return id == 194;
+            case 4:  return id == 170 || id == 171;
+            case 8:  return id == 242;
+            case 11: return id == 11 || id == 12;
+            case 12: return id == 27;
+            default: return false;
+            }
+        }
+        if (vtableRva == kSharedOverlayVtableRva) {
+            if (id == 164) return true;
+            switch (ctx.shopIndex) {
+            case 3:  return id == 220;
+            case 4:  return id == 1;
+            case 8:  return id == 194;
+            default: return false;
+            }
+        }
+        return false;
     }
-    Field<std::uint32_t>(node, kNodeDirtyFlagsOffset) |= 4u;
-    void* result = g_nodeTransform(node, delta);
-    Field<float>(node, kNodeWorldYOffset) += offset;
+
+    if ((ctx.shopIndex == 0 || ctx.shopIndex == 3) &&
+        vtableRva == kNodeBackingVtableRva) {
+        const int expectedId = ctx.shopIndex == 0 ? 42 : 229;
+        const GuiNode* const parent = node->parent;
+        return id == expectedId && parent &&
+            parent->parent == ctx.shopTheme &&
+            VtableRva(parent, g_imageBase) == kNodeGroupVtableRva &&
+            parent->resourceId == 27;
+    }
+    return false;
+}
+
+float ResolveVerticalOffset(const GuiNode* node,
+                            const MenuColumnUpdateContext& ctx,
+                            const menu_chrome::Context& chrome,
+                            bool loadingIndicator, bool loadingStart,
+                            bool shopHeader, bool shopFooter,
+                            float loadingVerticalOffset) {
+    if (node == chrome.header) return -chrome.offset;
+    if (node == chrome.footer) return chrome.offset;
+    if (node == ctx.saveLoadHeader) return -ctx.saveLoadVerticalGutter;
+    if (ContainsNode(ctx.saveLoadFooter, node)) return ctx.saveLoadVerticalGutter;
+    if (loadingIndicator || loadingStart) return loadingVerticalOffset;
+    if (node == ctx.pauseGuideRoot) return ctx.pauseGuideBottomOffset;
+    if (shopHeader || node == ctx.shopHelpRoot) return -loadingVerticalOffset;
+    if (shopFooter || node == ctx.shopDescription) return loadingVerticalOffset;
+    if (node == ctx.titleCopyrightGroup) return ctx.titleCopyrightBottomOffset;
+    if (node == ctx.subLocationRoot) return ctx.subLocationBottomOffset;
+    if (node == ctx.partyStatusRoot) return ctx.partyStatusBottomOffset;
+    return 0.0f;
+}
+
+float ResolveMissionTextOffset(const GuiNode* node,
+                               const MenuColumnUpdateContext& ctx,
+                               bool missionRatingGroup) {
+    const auto headerText = std::find(
+        ctx.missionHeaderTexts.begin(), ctx.missionHeaderTexts.end(), node);
+    if (headerText != ctx.missionHeaderTexts.end()) {
+        return (headerText - ctx.missionHeaderTexts.begin() < 2)
+            ? -ctx.missionGutter
+            : ctx.missionGutter * ctx.missionExpansion;
+    }
+    if (missionRatingGroup || node == ctx.missionScrollbar) {
+        return 2.0f * ctx.missionGutter * ctx.missionExpansion;
+    }
+    return 0.0f;
+}
+
+void* __fastcall NodeTransformHook(void* nodePtr, void*, float delta) {
+    auto* const node = static_cast<GuiNode*>(nodePtr);
+    if (!node || (node->dirtyFlags & kNodeFlagSkip) != 0u) {
+        return g_nodeTransform(nodePtr, delta);
+    }
+
+    const auto& ctx = g_menuColumnUpdate;
+    const auto& aspect = ctx.aspect;
+    const auto& chrome = menu_chrome::Current();
+    const bool battleHudNode = battle_hud_layout::Affects(node);
+    if ((!aspect.valid || !aspect.correctionRequired) &&
+        !chrome.header && !battleHudNode) {
+        return g_nodeTransform(nodePtr, delta);
+    }
+    if (!ctx.hasProductRules && !chrome.header && !battleHudNode) {
+        if (node->resourceId != kSharedOverlayResourceId ||
+            VtableRva(node, g_imageBase) != kSharedOverlayVtableRva ||
+            !BelongsToProduct(node, ctx.product)) {
+            return g_nodeTransform(nodePtr, delta);
+        }
+    }
+
+    const std::uintptr_t vtableRva = VtableRva(node, g_imageBase);
+    const int nodeId = node->resourceId;
+    const bool isBacking = vtableRva == kNodeBackingVtableRva;
+    const bool isGroup = vtableRva == kNodeGroupVtableRva;
+    const bool isSharedOverlay = vtableRva == kSharedOverlayVtableRva;
+    const float loadingVerticalOffset = VerticalGutter(aspect);
+
+    // Loading screen layers.
+    const bool loadingNode = ctx.loadingScreen && BelongsToProduct(node, ctx.product);
+    const bool loadingImage = loadingNode && isSharedOverlay &&
+        (nodeId == 41 || nodeId == 60);
+    const bool loadingGrid = loadingNode && isGroup && nodeId == 0;
+    // The upper/lower dimming rectangles are separate from the grid and text.
+    const bool loadingDimming = loadingNode && isGroup &&
+        (nodeId == 1 || nodeId == 2);
+    const bool loadingLowerDimmingStrip = loadingNode && isBacking &&
+        nodeId == 21 && aspect.safeScaleY < 1.0f;
+    const bool loadingIndicator = node == ctx.loadingIndicatorRoot;
+    const bool loadingStart = loadingNode &&
+        vtableRva == kPartyStatusValueVtableRva &&
+        std::fabs(node->posY - 641.0f) < 0.001f;
+
+    // Shop layers.
+    const bool shopChromeNode = ctx.shopChrome && BelongsToProduct(node, ctx.product);
+    const bool shopBackground = shopChromeNode && isGroup && nodeId == 1369;
+    const bool shopHeader = shopChromeNode && isGroup && nodeId == 60;
+    const bool shopThemeBackground = IsShopThemeBackground(node, vtableRva, ctx);
+    const bool shopSelectionBackground = ctx.shopVisuals &&
+        node->parent == ctx.shopVisuals && isGroup &&
+        (nodeId == 1599 || nodeId == 1463);
+    const bool shopFill = shopBackground || shopSelectionBackground;
+    const bool shopFooterLine = shopChromeNode && isSharedOverlay && nodeId == 1477;
+    const bool shopHelpLine = (ctx.shopHelpRoot || shopChromeNode) &&
+        isBacking && nodeId == 61 && BelongsToProduct(node, ctx.product);
+    const bool shopFooter = shopChromeNode &&
+        ((isGroup && nodeId == 1473) ||
+         (vtableRva == kPartyStatusValueVtableRva &&
+          std::fabs(node->posY - 641.0f) < 0.001f));
+
+    // Party status, field map, and mission list layers.
+    const bool partyStatusBacking = ContainsNode(ctx.partyStatusBackings, node);
+    const bool fieldMapBacking = node == ctx.fieldMapBacking;
+    const bool fieldMapFilterBacking =
+        ContainsNode(ctx.fieldMapFilterBackings, node);
+    const bool fieldMapLeftGroup = ContainsNode(ctx.fieldMapLeftGroups, node);
+
+    const bool missionNode = ctx.missionList != nullptr;
+    const bool missionHeaderPanel = missionNode &&
+        node->parent == ctx.missionHeader && isBacking &&
+        (nodeId == 929 || nodeId == 930 || nodeId == 932);
+    const bool missionRowBacking = missionNode && node->parent &&
+        ctx.missionExpansion > 0.0f && isBacking &&
+        (nodeId == 883 || nodeId == 884 || nodeId == 897) &&
+        node->parent->resourceId == 879;
+    const bool missionRatingGroup = missionNode && node->parent &&
+        vtableRva == kMissionRowVtableRva && node->parent->resourceId == 878;
+
+    // Overlays, backdrops, and extensible menu panels.
+    const bool sharedOverlay = aspect.valid && aspect.correctionRequired &&
+        isSharedOverlay &&
+        ((nodeId == kSharedOverlayResourceId &&
+          BelongsToProduct(node, ctx.product)) ||
+         node == ctx.lowHpFilterRoot);
+    const bool backdrop =
+        node == chrome.backdrop || sharedOverlay || loadingGrid || shopFill;
+    const bool titleLogoModel = node == ctx.titleLogoModel;
+
+    const bool ownedByProduct = node->owner == ctx.product;
+    const PanelEdge articlePanel =
+        ctx.articleGutter > 0.0f && ownedByProduct && isBacking
+            ? ArticlePanelRole(nodeId) : PanelEdge::None;
+    const PanelEdge settingsPanel =
+        ctx.settingsGutter > 0.0f && ownedByProduct && isBacking
+            ? SettingsOrDeckPanelRole(nodeId, false) : PanelEdge::None;
+    const bool settingsChoicePanel =
+        ctx.settingsChoiceGutter > 0.0f && ownedByProduct && isBacking &&
+        SettingsChoiceBacking(nodeId);
+    const PanelEdge paradigmDeckPanel =
+        ctx.paradigmDeckGutter > 0.0f && isBacking &&
+        BelongsToProduct(node, ctx.product)
+            ? SettingsOrDeckPanelRole(nodeId, true) : PanelEdge::None;
+    const PanelEdge paradigmRolesPanel =
+        ctx.paradigmRolesGutter > 0.0f && isBacking &&
+        BelongsToProduct(node, ctx.product)
+            ? ParadigmRolesPanelRole(nodeId) : PanelEdge::None;
+    const bool paradigmSelectionEffect =
+        ctx.paradigmDeckGutter > 0.0f &&
+        vtableRva == kParadigmSelectionEffectVtableRva &&
+        BelongsToProduct(node, ctx.product);
+
+    const bool widen =
+        node == chrome.headerBacking || node == chrome.footerBacking ||
+        partyStatusBacking || fieldMapBacking || sharedOverlay ||
+        loadingGrid || loadingDimming || shopFill ||
+        shopFooterLine || shopHelpLine;
+
+    const float offset = ResolveVerticalOffset(
+        node, ctx, chrome, loadingIndicator, loadingStart,
+        shopHeader, shopFooter, loadingVerticalOffset);
+    const float footerValueOffset =
+        (node == chrome.footerTime || node == chrome.footerGil)
+            ? chrome.footerValueOffset : 0.0f;
+    const float footerGuideOffset =
+        node == chrome.footerGuide ? chrome.footerGuideOffset : 0.0f;
+    const float columnOffset =
+        NodeColumnOffset(node) + footerValueOffset + footerGuideOffset +
+        (fieldMapLeftGroup ? ctx.fieldMapLeftOffset : 0.0f) +
+        (node == ctx.subLocationRoot ? ctx.subLocationRightOffset : 0.0f) +
+        ResolveMissionTextOffset(node, ctx, missionRatingGroup);
+
+    const bool needsAdjustment =
+        offset != 0.0f || columnOffset != 0.0f || battleHudNode ||
+        widen || backdrop || titleLogoModel || fieldMapFilterBacking ||
+        loadingLowerDimmingStrip || shopThemeBackground ||
+        paradigmSelectionEffect || loadingImage || loadingIndicator ||
+        articlePanel != PanelEdge::None || settingsPanel != PanelEdge::None ||
+        settingsChoicePanel || paradigmDeckPanel != PanelEdge::None ||
+        paradigmRolesPanel != PanelEdge::None ||
+        missionHeaderPanel || missionRowBacking;
+    if (!needsAdjustment) {
+        return g_nodeTransform(nodePtr, delta);
+    }
+
+    node->dirtyFlags |= kNodeFlagDirty;
+    void* const result = g_nodeTransform(nodePtr, delta);
+    node->WorldY() += offset;
+
     if (loadingLowerDimmingStrip) {
         // Keep the animated top edge unchanged; extend the authored 600-high
         // rectangle down by the extra viewport height to hide its lower edge.
         const float heightScale = 1.0f + 2.0f * loadingVerticalOffset / 600.0f;
-        for (const std::size_t index : {1u, 5u, 9u}) {
-            Field<float>(node, 0x18u + index * sizeof(float)) *= heightScale;
-        }
+        node->worldMatrix[1] *= heightScale;
+        node->worldMatrix[5] *= heightScale;
+        node->worldMatrix[9] *= heightScale;
     }
     if (loadingImage || shopThemeBackground) {
-        const float cover = std::max(1.0f / aspect.safeScaleX, 1.0f / aspect.safeScaleY);
-        for (const std::size_t index : {0u, 1u, 4u, 5u, 8u, 9u}) {
-            Field<float>(node, 0x18u + index * sizeof(float)) *= cover;
-        }
-        float& x = Field<float>(node, 0x48u);
-        float& y = Field<float>(node, kNodeWorldYOffset);
-        x = 640.0f + (x - 640.0f) * cover;
-        y = 360.0f + (y - 360.0f) * cover;
+        const float cover = std::max(1.0f / aspect.safeScaleX,
+                                     1.0f / aspect.safeScaleY);
+        ScaleNodeXY(node, cover, cover);
     }
     if (widen || backdrop) {
         const float widthScale = partyStatusBacking
-            ? g_menuColumnUpdate.partyWidthScale
-            : fieldMapBacking ? g_menuColumnUpdate.fieldMapWidthScale
-            : sharedOverlay || loadingGrid || loadingDimming || shopFill || shopFooterLine || shopHelpLine
-                ? 1.0f / g_menuColumnUpdate.aspect.safeScaleX
+            ? ctx.partyWidthScale
+            : fieldMapBacking ? ctx.fieldMapWidthScale
+            : (sharedOverlay || loadingGrid || loadingDimming ||
+               shopFill || shopFooterLine || shopHelpLine)
+                ? 1.0f / aspect.safeScaleX
             : chrome.widthScale;
-        for (const std::size_t index : {0u, 4u, 8u}) {
-            Field<float>(node, 0x18u + index * sizeof(float)) *=
-                widthScale;
-        }
-        float& x = Field<float>(node, 0x48u);
-        x = 640.0f + (x - 640.0f) * widthScale;
+        ScaleNodeX(node, widthScale);
     }
     if (backdrop) {
-        const float heightScale = sharedOverlay || loadingGrid || shopFill
-            ? 1.0f / g_menuColumnUpdate.aspect.safeScaleY
+        const float heightScale = (sharedOverlay || loadingGrid || shopFill)
+            ? 1.0f / aspect.safeScaleY
             : chrome.heightScale;
-        for (const std::size_t index : {1u, 5u, 9u}) {
-            Field<float>(node, 0x18u + index * sizeof(float)) *=
-                heightScale;
-        }
-        float& y = Field<float>(node, kNodeWorldYOffset);
-        y = 360.0f + (y - 360.0f) * heightScale;
+        ScaleNodeY(node, heightScale);
     }
     if (fieldMapBacking || fieldMapFilterBacking) {
-        for (const std::size_t index : {1u, 5u, 9u}) {
-            Field<float>(node, 0x18u + index * sizeof(float)) *=
-                g_menuColumnUpdate.fieldMapHeightScale;
-        }
-        float& y = Field<float>(node, kNodeWorldYOffset);
-        y = 360.0f + (y - 360.0f) *
-            g_menuColumnUpdate.fieldMapHeightScale;
+        ScaleNodeY(node, ctx.fieldMapHeightScale);
     }
     if (titleLogoModel) {
-        const float safeX = g_menuColumnUpdate.aspect.safeScaleX;
-        const float safeY = g_menuColumnUpdate.aspect.safeScaleY;
-        for (const std::size_t index : {0u, 4u, 8u}) {
-            Field<float>(node, 0x18u + index * sizeof(float)) *=
-                safeX;
-        }
-        for (const std::size_t index : {1u, 5u, 9u}) {
-            Field<float>(node, 0x18u + index * sizeof(float)) *=
-                safeY;
-        }
-        float& x = Field<float>(node, 0x48u);
-        float& y = Field<float>(node, kNodeWorldYOffset);
-        x = 640.0f +
-            (x - 640.0f) * safeX;
-        y = 360.0f +
-            (y - 360.0f) * safeY;
+        ScaleNodeXY(node, aspect.safeScaleX, aspect.safeScaleY);
     }
-    ExtendPanelNode(node, articlePanel,
-                    g_menuColumnUpdate.articleGutter);
-    ExtendPanelNode(node, settingsPanel,
-                    g_menuColumnUpdate.settingsGutter);
+
+    ExtendPanelNode(node, articlePanel, ctx.articleGutter);
+    ExtendPanelNode(node, settingsPanel, ctx.settingsGutter);
     if (missionHeaderPanel) {
-        ExtendPanelNode(node, PanelEdge::Both,
-                        g_menuColumnUpdate.missionGutter);
+        ExtendPanelNode(node, PanelEdge::Both, ctx.missionGutter);
     }
     if (missionRowBacking) {
         ExtendPanelNode(node, PanelEdge::RightFill,
-            2.0f * g_menuColumnUpdate.missionGutter *
-                g_menuColumnUpdate.missionExpansion);
+                        2.0f * ctx.missionGutter * ctx.missionExpansion);
     }
     if (settingsChoicePanel) {
-        ExtendPanelNode(node, PanelEdge::Both,
-                        g_menuColumnUpdate.settingsChoiceGutter);
+        ExtendPanelNode(node, PanelEdge::Both, ctx.settingsChoiceGutter);
     }
     if (paradigmSelectionEffect) {
-        const float gutter = g_menuColumnUpdate.paradigmDeckGutter;
+        const float gutter = ctx.paradigmDeckGutter;
         const float scale = 1.0f + gutter / kParadigmSelectionEffectWidth;
-        for (const std::size_t index : {0u, 4u, 8u}) {
-            Field<float>(node, 0x18u + index * sizeof(float)) *= scale;
-        }
-        Field<float>(node, 0x48u) -= gutter;
+        node->worldMatrix[0] *= scale;
+        node->worldMatrix[4] *= scale;
+        node->worldMatrix[8] *= scale;
+        node->WorldX() -= gutter;
     }
-    ExtendPanelNode(node, paradigmDeckPanel,
-                    g_menuColumnUpdate.paradigmDeckGutter);
-    ExtendPanelNode(node, paradigmRolesPanel,
-                    g_menuColumnUpdate.paradigmRolesGutter);
-    Field<float>(node, 0x48u) += columnOffset;
-    if (battleNode) battle_header_layout::Apply(node);
-    if (battleHudNode) battle_hud_layout::Apply(node);
-    if (gestaltNode) gestalt_layout::Apply(node);
-    Field<std::uint32_t>(node, kNodeDirtyFlagsOffset) |= 8u;
-    return result;
-}
+    ExtendPanelNode(node, paradigmDeckPanel, ctx.paradigmDeckGutter);
+    ExtendPanelNode(node, paradigmRolesPanel, ctx.paradigmRolesGutter);
 
-void* Target(const ImageView& image, std::uint32_t rva) {
-    const auto range = image.At(rva, 1u);
-    return range ? const_cast<std::byte*>(range->data()) : nullptr;
+    node->WorldX() += columnOffset;
+    if (battleHudNode) battle_hud_layout::Apply(node);
+    node->dirtyFlags |= kNodeFlagPropagate;
+    return result;
 }
 
 } // namespace
@@ -1186,8 +1087,8 @@ void Prepare(const ImageView& image) {
         reinterpret_cast<NodeTransformFn>(Target(image, kNodeTransformRva));
     g_backdropVtable = Target(image, kBackdropVtableRva);
     g_imageBase = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));
-    g_guiManagerPointer =
-        reinterpret_cast<void**>(Target(image, kGuiManagerPointerRva));
+    g_guiManagerPointer = reinterpret_cast<GuiManager**>(
+        Target(image, kGuiManagerPointerRva));
 }
 
 void CorrectLocalCursor(void* widget, float* position) {

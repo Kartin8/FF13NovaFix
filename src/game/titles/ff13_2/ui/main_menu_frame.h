@@ -2,6 +2,6 @@
 
 namespace novafix::game::xiii2_main_menu_frame {
 
-void Initialize();
+bool Initialize();
 
 } // namespace novafix::game::xiii2_main_menu_frame

@@ -1,7 +1,6 @@
 #pragma once
 
-#include "game/titles/lightning_returns/ui/text_editor/native_api.h"
-#include "game/titles/lightning_returns/ui/text_editor/session_context.h"
+#include "game/titles/lightning_returns/ui/text_editor/editor.h"
 
 namespace novafix::game::lr_text_editor::detail {
 

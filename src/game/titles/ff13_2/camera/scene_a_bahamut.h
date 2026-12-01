@@ -2,7 +2,7 @@
 
 namespace novafix::game::xiii2_scene_a_bahamut {
 
-void Initialize();
+bool Initialize();
 void Pump();
 
 } // namespace novafix::game::xiii2_scene_a_bahamut

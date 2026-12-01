@@ -6,7 +6,6 @@
 #include "game/core/image_view.h"
 #include "game/titles/lightning_returns/ui/text_editor/editor.h"
 #include "patch/detour32.h"
-#include "patch/memory_access.h"
 
 #include <windows.h>
 
@@ -59,7 +58,6 @@ constexpr std::array<std::uint8_t, 16> kMaximumNameCharactersPrefix{
 constexpr std::array<std::uint8_t, 6> kPlayGuiSoundPrefix{
     0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x2C};
 
-constexpr std::size_t kStyleMenuMinimumSize = 712u;
 constexpr std::size_t kButtonEventSubobjectOffset = 128u;
 constexpr std::size_t kNameWidgetOffset = 404u;
 constexpr std::size_t kOptionalBottomWidgetOffset = 412u;
@@ -104,7 +102,6 @@ void** g_guiManagerSlot{};
 struct RenameSession {
     void* menu{};
     int style{-1};
-    std::array<char, 64> originalName{};
     bool active{};
 };
 
@@ -144,25 +141,17 @@ void ResetSession() {
 }
 
 void PlayNavigationSound(char guideInput) {
-    if (!g_playGuiSound || !g_guiManagerSlot ||
-        !patch::memory::IsReadable(g_guiManagerSlot, sizeof(void*))) {
-        return;
-    }
+    if (!g_playGuiSound || !g_guiManagerSlot) return;
     void* const manager = *g_guiManagerSlot;
-    if (manager && patch::memory::IsReadable(manager, sizeof(void*))) {
+    if (manager) {
         g_playGuiSound(manager, guideInput ? 29 : 5);
     }
 }
 
 bool SelectNameField(void* menu, char guideInput) {
-    if (!menu || !g_setListSelection || !g_refreshItemSelection ||
-        !patch::memory::IsReadable(menu, kStyleMenuMinimumSize)) {
-        return false;
-    }
+    if (!menu || !g_setListSelection || !g_refreshItemSelection) return false;
     void* const nameWidget = Field<void*>(menu, kNameWidgetOffset);
-    if (!nameWidget || !patch::memory::IsReadable(nameWidget, sizeof(void*))) {
-        return false;
-    }
+    if (!nameWidget) return false;
 
     // Match Xbox's selectNameField: select name-widget index 0
     // PC's 0x491C30 clears a different list and leaves this row unfocused
@@ -174,39 +163,38 @@ bool SelectNameField(void* menu, char guideInput) {
 }
 
 bool BeginRename(void* menu) {
-    if (!menu || g_session.active || lr_text_editor::IsOpen() ||
-        !patch::memory::IsReadable(menu, kStyleMenuMinimumSize)) {
-        return false;
-    }
+    if (!menu || g_session.active || lr_text_editor::IsOpen()) return false;
     const int style = Field<int>(menu, kSelectedStyleOffset);
     if (style < 0 || style >= kMaximumStyleCount) return false;
 
-    RenameSession pending;
-    pending.menu = menu;
-    pending.style = style;
-    pending.active = true;
-    ReadStyleName(style, pending.originalName);
+    std::array<char, 64> originalName{};
+    ReadStyleName(style, originalName);
     const int maximumCharacters = g_maximumNameCharacters
         ? g_maximumNameCharacters() : 18;
     if (maximumCharacters <= 0 || maximumCharacters > 36 ||
         !lr_text_editor::OpenFromGameText(
-            pending.originalName.data(),
+            originalName.data(),
             static_cast<std::size_t>(maximumCharacters))) {
         return false;
     }
 
-    g_session = pending;
+    g_session = {menu, style, true};
     return true;
 }
 
 void FinishRenameIfReady(void* menu) {
-    if (!g_session.active || g_session.menu != menu ||
-        !lr_text_editor::ResultReady()) {
+    if (!g_session.active) return;
+    if (g_session.menu != menu) {
+        // The previous StyleMenu was destroyed while a rename was pending.
+        if (!lr_text_editor::IsOpen()) {
+            std::string discarded;
+            bool ignored = false;
+            (void)lr_text_editor::TakeResult(discarded, ignored);
+            ResetSession();
+        }
         return;
     }
-    if (!patch::memory::IsReadable(menu, kStyleMenuMinimumSize)) {
-        return;
-    }
+    if (!lr_text_editor::ResultReady() || !menu) return;
 
     std::string utf8;
     bool submitted = false;
@@ -248,9 +236,7 @@ void __fastcall StyleMenuConfirmHook(void* eventSubobject, void*) {
         hook_profiler::Point::LrSchemataConfirmOwn);
     const StyleMenuConfirmFn original = g_originalStyleMenuConfirm;
     if (!original) return;
-    if (!eventSubobject || !patch::memory::IsReadable(
-            eventSubobject, kStyleMenuMinimumSize -
-                kButtonEventSubobjectOffset)) {
+    if (!eventSubobject) {
         hook_profiler::Scope originalTiming(
             hook_profiler::Point::LrSchemataConfirmOriginal);
         original(eventSubobject);
@@ -273,9 +259,7 @@ void __fastcall StyleMenuNavigateHook(
         hook_profiler::Point::LrSchemataNavigateOwn);
     const StyleMenuNavigateFn original = g_originalStyleMenuNavigate;
     if (!original) return;
-    if (!menu || !patch::memory::IsReadable(
-            menu, kStyleMenuMinimumSize) ||
-        Field<int>(menu, kStateOffset) != kSchemaEditorState) {
+    if (!menu || Field<int>(menu, kStateOffset) != kSchemaEditorState) {
         hook_profiler::Scope originalTiming(
             hook_profiler::Point::LrSchemataNavigateOriginal);
         original(menu, direction, guideInput);
@@ -283,8 +267,7 @@ void __fastcall StyleMenuNavigateHook(
     }
 
     void* const list = Field<void*>(menu, kEquipmentListOffset);
-    if (!list || !patch::memory::IsReadable(
-            list, kEquipmentListSelectionOffset + sizeof(int))) {
+    if (!list) {
         hook_profiler::Scope originalTiming(
             hook_profiler::Point::LrSchemataNavigateOriginal);
         original(menu, direction, guideInput);
@@ -410,9 +393,10 @@ BOOL CALLBACK InitializeFeature(PINIT_ONCE, PVOID, PVOID*) {
 
 } // namespace
 
-void Initialize() {
+bool Initialize() {
     InitOnceExecuteOnce(
         &g_initializeOnce, &InitializeFeature, nullptr, nullptr);
+    return g_styleMenuUpdateDetour.IsInstalled();
 }
 
 } // namespace novafix::game::lr_schemata_rename

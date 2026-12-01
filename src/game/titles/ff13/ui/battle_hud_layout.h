@@ -20,7 +20,8 @@ public:
 
 private:
     void* previousRoot_{};
-    float previousOffset_{};
+    float previousOffsetX_{};
+    float previousOffsetY_{};
 };
 
 bool Affects(void* node);

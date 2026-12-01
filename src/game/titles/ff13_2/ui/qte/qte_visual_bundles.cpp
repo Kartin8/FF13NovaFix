@@ -4,7 +4,6 @@
 #include "diagnostics/log.h"
 #include "game/core/image_view.h"
 #include "patch/detour32.h"
-#include "patch/memory_access.h"
 
 #include <windows.h>
 
@@ -96,12 +95,6 @@ struct OwnerRecord {
     bool switchable{};
 };
 
-enum class PrepareResult {
-    Ignored,
-    Ready,
-    Unsupported,
-};
-
 constexpr std::size_t kMaximumOwners = 32u;
 
 patch::Detour32 g_payloadDispatchDetour;
@@ -135,27 +128,23 @@ void WriteAt(void* object, std::size_t offset, const T& value) {
                 sizeof(value));
 }
 
-std::size_t ModeIndex(NativeMode mode) {
-    return mode == NativeMode::Keyboard ? 1u : 0u;
-}
-
 Bundle& BundleFor(OwnerRecord& record, NativeMode mode) {
-    return ModeIndex(mode) ? record.keyboard : record.controller;
+    return mode == NativeMode::Keyboard ? record.keyboard : record.controller;
 }
 
 const Bundle& BundleFor(const OwnerRecord& record, NativeMode mode) {
-    return ModeIndex(mode) ? record.keyboard : record.controller;
+    return mode == NativeMode::Keyboard ? record.keyboard : record.controller;
 }
 
-OwnerRecord* FindOwner(void* owner) {
+OwnerRecord* FindOwnerLocked(void* owner) {
     for (auto& record : g_owners) {
         if (record.owner == owner) return &record;
     }
     return nullptr;
 }
 
-OwnerRecord* ReserveOwner(void* owner) {
-    if (OwnerRecord* existing = FindOwner(owner)) return existing;
+OwnerRecord* ReserveOwnerLocked(void* owner) {
+    if (OwnerRecord* existing = FindOwnerLocked(owner)) return existing;
     for (auto& record : g_owners) {
         if (!record.owner) {
             record = {};
@@ -167,42 +156,24 @@ OwnerRecord* ReserveOwner(void* owner) {
 }
 
 bool CallSetVisible(void* node, bool visible) {
-    if (!node || !patch::memory::IsReadable(node, sizeof(void*))) return false;
-    void** table = ReadAt<void**>(node, 0u);
-    if (!table || !patch::memory::IsReadable(table + 6, sizeof(void*))) {
-        return false;
-    }
-    const auto function = reinterpret_cast<SetVisibleFn>(table[6]);
-    if (!function || !patch::memory::IsExecutable(
-            reinterpret_cast<void*>(function), 1u)) {
-        return false;
-    }
-    function(node, visible ? 1 : 0);
+    if (!node) return false;
+    void** const table = ReadAt<void**>(node, 0u);
+    if (!table || !table[6]) return false;
+    reinterpret_cast<SetVisibleFn>(table[6])(node, visible ? 1 : 0);
     return true;
 }
 
 bool HasVisibilitySlot(void* node) {
-    if (!node || !patch::memory::IsReadable(
-            node, kNodeFlagsOffset + sizeof(std::uint32_t))) {
-        return false;
-    }
-    void** table = ReadAt<void**>(node, 0u);
-    return table && patch::memory::IsReadable(table + 6, sizeof(void*)) &&
-        table[6] && patch::memory::IsExecutable(table[6], 1u);
+    if (!node) return false;
+    void** const table = ReadAt<void**>(node, 0u);
+    return table && table[6] != nullptr;
 }
 
 bool CallStartAction(void* node, int action) {
-    if (!node || !patch::memory::IsReadable(node, sizeof(void*))) return false;
-    void** table = ReadAt<void**>(node, 0u);
-    if (!table || !patch::memory::IsReadable(table + 10, sizeof(void*))) {
-        return false;
-    }
-    const auto function = reinterpret_cast<StartActionFn>(table[10]);
-    if (!function || !patch::memory::IsExecutable(
-            reinterpret_cast<void*>(function), 1u)) {
-        return false;
-    }
-    function(node, action);
+    if (!node) return false;
+    void** const table = ReadAt<void**>(node, 0u);
+    if (!table || !table[10]) return false;
+    reinterpret_cast<StartActionFn>(table[10])(node, action);
     return true;
 }
 
@@ -211,21 +182,15 @@ void AppendTo(void* parent, void* child) {
 }
 
 void Unlink(void* node) {
-    void* parent = ReadAt<void*>(node, kNodeParentOffset);
-    void* previous = ReadAt<void*>(node, kNodePreviousOffset);
-    void* next = ReadAt<void*>(node, kNodeNextOffset);
+    void* const parent = ReadAt<void*>(node, kNodeParentOffset);
+    void* const previous = ReadAt<void*>(node, kNodePreviousOffset);
+    void* const next = ReadAt<void*>(node, kNodeNextOffset);
     if (!parent) return;
 
-    if (previous) {
-        WriteAt(previous, kNodeNextOffset, next);
-    } else {
-        WriteAt(parent, kNodeFirstChildOffset, next);
-    }
-    if (next) {
-        WriteAt(next, kNodePreviousOffset, previous);
-    } else {
-        WriteAt(parent, kNodeLastChildOffset, previous);
-    }
+    WriteAt(previous ? previous : parent,
+            previous ? kNodeNextOffset : kNodeFirstChildOffset, next);
+    WriteAt(next ? next : parent,
+            next ? kNodePreviousOffset : kNodeLastChildOffset, previous);
     WriteAt<void*>(node, kNodeParentOffset, nullptr);
     WriteAt<void*>(node, kNodePreviousOffset, nullptr);
     WriteAt<void*>(node, kNodeNextOffset, nullptr);
@@ -235,35 +200,24 @@ void InsertBetween(void* parent, void* node, void* previous, void* next) {
     WriteAt(node, kNodeParentOffset, parent);
     WriteAt(node, kNodePreviousOffset, previous);
     WriteAt(node, kNodeNextOffset, next);
-    if (previous) {
-        WriteAt(previous, kNodeNextOffset, node);
-    } else {
-        WriteAt(parent, kNodeFirstChildOffset, node);
-    }
-    if (next) {
-        WriteAt(next, kNodePreviousOffset, node);
-    } else {
-        WriteAt(parent, kNodeLastChildOffset, node);
-    }
+    WriteAt(previous ? previous : parent,
+            previous ? kNodeNextOffset : kNodeFirstChildOffset, node);
+    WriteAt(next ? next : parent,
+            next ? kNodePreviousOffset : kNodeLastChildOffset, node);
 }
 
 Bundle CaptureBundle(void* owner) {
     Bundle bundle{};
-    for (std::size_t index = 0; index < kBundleFieldOffsets.size(); ++index) {
-        bundle.nodes[index] = ReadAt<void*>(owner, kBundleFieldOffsets[index]);
+    for (std::size_t i = 0; i < kBundleFieldOffsets.size(); ++i) {
+        bundle.nodes[i] = ReadAt<void*>(owner, kBundleFieldOffsets[i]);
     }
     return bundle;
 }
 
 void WriteBundle(void* owner, const Bundle& bundle) {
-    for (std::size_t index = 0; index < kBundleFieldOffsets.size(); ++index) {
-        WriteAt(owner, kBundleFieldOffsets[index], bundle.nodes[index]);
+    for (std::size_t i = 0; i < kBundleFieldOffsets.size(); ++i) {
+        WriteAt(owner, kBundleFieldOffsets[i], bundle.nodes[i]);
     }
-}
-
-void ClearBundleFields(void* owner) {
-    const Bundle empty{};
-    WriteBundle(owner, empty);
 }
 
 bool ContainsNode(const Bundle& bundle, void* node) {
@@ -276,11 +230,11 @@ bool ContainsNode(const Bundle& bundle, void* node) {
 
 std::size_t UniqueNodeCount(const Bundle& bundle) {
     std::size_t count = 0;
-    for (std::size_t index = 0; index < bundle.nodes.size(); ++index) {
-        if (!bundle.nodes[index]) continue;
+    for (std::size_t i = 0; i < bundle.nodes.size(); ++i) {
+        if (!bundle.nodes[i]) continue;
         bool duplicate = false;
-        for (std::size_t prior = 0; prior < index; ++prior) {
-            duplicate |= bundle.nodes[prior] == bundle.nodes[index];
+        for (std::size_t prior = 0; prior < i; ++prior) {
+            duplicate |= bundle.nodes[prior] == bundle.nodes[i];
         }
         if (!duplicate) ++count;
     }
@@ -288,11 +242,11 @@ std::size_t UniqueNodeCount(const Bundle& bundle) {
 }
 
 void HideDistinctNodes(const Bundle& bundle, const Bundle& preserve) {
-    for (std::size_t index = 0; index < bundle.nodes.size(); ++index) {
-        void* node = bundle.nodes[index];
+    for (std::size_t i = 0; i < bundle.nodes.size(); ++i) {
+        void* const node = bundle.nodes[i];
         if (!node || ContainsNode(preserve, node)) continue;
         bool duplicate = false;
-        for (std::size_t prior = 0; prior < index; ++prior) {
+        for (std::size_t prior = 0; prior < i; ++prior) {
             duplicate |= bundle.nodes[prior] == node;
         }
         if (!duplicate) CallSetVisible(node, false);
@@ -307,17 +261,15 @@ bool ShapeMatches(const Bundle& controller, const Bundle& keyboard,
             keyboard.nodes[0] || keyboard.nodes[2]) {
             return false;
         }
-        for (std::size_t index = 3; index < controller.nodes.size(); ++index) {
-            if (!!controller.nodes[index] != !!keyboard.nodes[index]) {
-                return false;
-            }
+        for (std::size_t i = 3; i < controller.nodes.size(); ++i) {
+            if (!!controller.nodes[i] != !!keyboard.nodes[i]) return false;
         }
         return true;
     }
     // Resource 118 at +0x80 exists only in the controller bundle.
     if (!controller.nodes[0] || keyboard.nodes[0]) return false;
-    for (std::size_t index = 2; index < controller.nodes.size(); ++index) {
-        if (!!controller.nodes[index] != !!keyboard.nodes[index]) return false;
+    for (std::size_t i = 2; i < controller.nodes.size(); ++i) {
+        if (!!controller.nodes[i] != !!keyboard.nodes[i]) return false;
     }
     return true;
 }
@@ -331,67 +283,60 @@ int HighResourceId(std::uint32_t mask) {
 }
 
 bool BuildType2HighCopies(void* owner, NativeMode mode) {
-    void* productManager = g_productManagerGlobal
+    void* const productManager = g_productManagerGlobal
         ? *g_productManagerGlobal : nullptr;
-    void* factory = productManager
+    void* const factory = productManager
         ? ReadAt<void*>(productManager, kProductFactoryOffset) : nullptr;
-    void* root = ReadAt<void*>(owner, kOwnerRootOffset);
+    void* const root = ReadAt<void*>(owner, kOwnerRootOffset);
     if (!factory || !root) return false;
+
+    // Exact native Type-2 transform vectors (34, 34, -200, 1), (0.785..), (-34, -34, -0.0, -1).
+    constexpr std::uint32_t kInitialPos[4]{
+        0x42080000u, 0x42080000u, 0xC3480000u, 0x3F800000u};
+    constexpr std::uint32_t kSecondaryScale[4]{
+        0x3F48F5C3u, 0x3F48F5C3u, 0x3F48F5C3u, 0x3F800000u};
+    constexpr std::uint32_t kPivot[4]{
+        0xC2080000u, 0xC2080000u, 0x80000000u, 0xBF800000u};
 
     const std::uint32_t previousSelector =
         ReadAt<std::uint32_t>(factory, kFactorySelectorOffset);
-    const std::uint32_t selector =
-        mode == NativeMode::Keyboard ? 1u : 0u;
+    const std::uint32_t selector = mode == NativeMode::Keyboard ? 1u : 0u;
     const int resource = HighResourceId(
         ReadAt<std::uint32_t>(owner, kOwnerCommandMaskOffset));
     bool complete = true;
 
-    for (std::size_t index = 0; index < 4u; ++index) {
+    for (std::size_t i = 0; i < 4u; ++i) {
         WriteAt(factory, kFactorySelectorOffset, selector);
-        void* child = g_createResource(factory, resource);
+        void* const child = g_createResource(factory, resource);
         WriteAt(factory, kFactorySelectorOffset, previousSelector);
         if (!child) {
             complete = false;
             continue;
         }
 
-        WriteAt(owner, kBundleFieldOffsets[5u + index], child);
+        WriteAt(owner, kBundleFieldOffsets[5u + i], child);
         AppendTo(root, child);
-
-        WriteAt<std::uint32_t>(child, 0x98u, 0x42080000u);
-        WriteAt<std::uint32_t>(child, 0x9Cu, 0x42080000u);
-        WriteAt<std::uint32_t>(child, 0xA0u, 0xC3480000u);
-        WriteAt<std::uint32_t>(child, 0xA4u, 0x3F800000u);
-        if (index > 1u) {
-            WriteAt<std::uint32_t>(child, 0x68u, 0x3F48F5C3u);
-            WriteAt<std::uint32_t>(child, 0x6Cu, 0x3F48F5C3u);
-            WriteAt<std::uint32_t>(child, 0x70u, 0x3F48F5C3u);
-            WriteAt<std::uint32_t>(child, 0x74u, 0x3F800000u);
-        }
+        WriteAt(child, 0x98u, kInitialPos);
+        if (i > 1u) WriteAt(child, 0x68u, kSecondaryScale);
         complete &= CallSetVisible(child, true);
-        WriteAt<std::uint32_t>(child, 0xA8u, 0xC2080000u);
-        WriteAt<std::uint32_t>(child, 0xACu, 0xC2080000u);
-        WriteAt<std::uint32_t>(child, 0xB0u, 0x80000000u);
-        WriteAt<std::uint32_t>(child, 0xB4u, 0xBF800000u);
-        const std::uint32_t flags =
-            ReadAt<std::uint32_t>(child, kNodeFlagsOffset);
-        WriteAt(child, kNodeFlagsOffset, flags | kNodeTransformDirty);
+        WriteAt(child, 0xA8u, kPivot);
+        WriteAt(child, kNodeFlagsOffset,
+                ReadAt<std::uint32_t>(child, kNodeFlagsOffset) |
+                    kNodeTransformDirty);
     }
-    WriteAt(factory, kFactorySelectorOffset, previousSelector);
     return complete;
 }
 
 bool ApplyAlternatePostInit(void* owner, bool highFamily) {
-    const std::uint32_t state =
-        ReadAt<std::uint32_t>(owner, kOwnerStateOffset);
+    const std::uint32_t state = ReadAt<std::uint32_t>(owner, kOwnerStateOffset);
     bool ok = true;
     if (state == 1u) {
-        for (std::size_t index = 0; index < 3u; ++index) {
-            void* child = ReadAt<void*>(owner, kBundleFieldOffsets[index]);
+        for (std::size_t i = 0; i < 3u; ++i) {
+            void* const child = ReadAt<void*>(owner, kBundleFieldOffsets[i]);
             if (child) ok &= CallStartAction(child, 5);
         }
     } else if (state == 3u && highFamily) {
-        void* child = ReadAt<void*>(owner, 0x88u);
+        void* const child = ReadAt<void*>(owner, 0x88u);
         if (child) {
             g_removeAction(child, 1);
             ok &= CallStartAction(child, 86);
@@ -403,8 +348,7 @@ bool ApplyAlternatePostInit(void* owner, bool highFamily) {
 
 bool BuildAlternateBranch(void* owner, NativeMode alternateMode,
                           bool highFamily) {
-    const std::uint32_t state =
-        ReadAt<std::uint32_t>(owner, kOwnerStateOffset);
+    const std::uint32_t state = ReadAt<std::uint32_t>(owner, kOwnerStateOffset);
     if (highFamily) {
         g_buildHighFamily(owner, state == 2u ? 1 : 0);
         g_buildControllerTail(owner);
@@ -420,35 +364,27 @@ bool BuildAlternateBranch(void* owner, NativeMode alternateMode,
     return ApplyAlternatePostInit(owner, highFamily);
 }
 
-bool CaptureNodeRun(void* root, Bundle& bundle,
-                    void*& previous, void*& next) {
+bool CaptureNodeRun(void* root, Bundle& bundle) {
     bundle.count = 0u;
     bundle.order = {};
     bundle.visible = {};
-    previous = nullptr;
-    next = nullptr;
     bool inside = false;
     bool finished = false;
 
     for (void* child = ReadAt<void*>(root, kNodeFirstChildOffset); child;
          child = ReadAt<void*>(child, kNodeNextOffset)) {
-        const bool selected = ContainsNode(bundle, child);
-        if (selected) {
+        if (ContainsNode(bundle, child)) {
             if (finished || ReadAt<void*>(child, kNodeParentOffset) != root ||
                 bundle.count >= bundle.order.size()) {
                 return false;
             }
-            if (!inside) {
-                inside = true;
-                previous = ReadAt<void*>(child, kNodePreviousOffset);
-            }
+            inside = true;
             bundle.order[bundle.count] = child;
             bundle.visible[bundle.count] =
                 (ReadAt<std::uint32_t>(child, kNodeFlagsOffset) & 0x2u) != 0u;
             ++bundle.count;
         } else if (inside) {
             finished = true;
-            next = child;
         }
     }
     return bundle.count != 0u && bundle.count == UniqueNodeCount(bundle);
@@ -456,42 +392,36 @@ bool CaptureNodeRun(void* root, Bundle& bundle,
 
 bool ParkBundle(Bundle& bundle) {
     if (bundle.count == 0u) return false;
-    for (std::size_t index = 0; index < bundle.count; ++index) {
-        if (!HasVisibilitySlot(bundle.order[index])) return false;
+    for (std::size_t i = 0; i < bundle.count; ++i) {
+        if (!HasVisibilitySlot(bundle.order[i])) return false;
     }
-    for (std::size_t index = 0; index < bundle.count; ++index) {
-        void* node = bundle.order[index];
+    for (std::size_t i = 0; i < bundle.count; ++i) {
+        void* const node = bundle.order[i];
         CallSetVisible(node, false);
         Unlink(node);
     }
     return true;
 }
 
-PrepareResult PrepareOwner(void* owner) {
-    OwnerRecord* record = FindOwner(owner);
-    if (!record || record->buildAttempted) return PrepareResult::Ignored;
-    record->buildAttempted = true;
-
-    const NativeMode primaryMode = record->activeMode;
+// Runs completely outside g_ownerLock so engine builder calls can never deadlock.
+bool BuildAndParkOwnerBundles(void* owner, NativeMode primaryMode,
+                              Bundle& outController, Bundle& outKeyboard) {
     const NativeMode alternateMode = primaryMode == NativeMode::Keyboard
         ? NativeMode::Controller : NativeMode::Keyboard;
     const std::uint32_t capturedMode =
         ReadAt<std::uint32_t>(owner, kOwnerModeOffset);
     if ((capturedMode != 0u) != (primaryMode == NativeMode::Keyboard)) {
-        return PrepareResult::Unsupported;
+        return false;
     }
-    void* root = ReadAt<void*>(owner, kOwnerRootOffset);
-    if (!root) {
-        return PrepareResult::Unsupported;
-    }
+    void* const root = ReadAt<void*>(owner, kOwnerRootOffset);
+    if (!root) return false;
 
     Bundle primary = CaptureBundle(owner);
-
     const std::uint32_t commandMask =
         ReadAt<std::uint32_t>(owner, kOwnerCommandMaskOffset);
     const bool highFamily = (commandMask & 0xF0u) != 0u;
 
-    ClearBundleFields(owner);
+    WriteBundle(owner, Bundle{});
     WriteAt<std::uint32_t>(owner, kOwnerModeOffset,
                            alternateMode == NativeMode::Keyboard ? 1u : 0u);
     const bool built = BuildAlternateBranch(owner, alternateMode, highFamily);
@@ -500,41 +430,25 @@ PrepareResult PrepareOwner(void* owner) {
     WriteAt<std::uint32_t>(owner, kOwnerModeOffset,
                            primaryMode == NativeMode::Keyboard ? 1u : 0u);
 
-    Bundle controller = primaryMode == NativeMode::Controller
-        ? primary : alternate;
-    Bundle keyboard = primaryMode == NativeMode::Keyboard
-        ? primary : alternate;
-    const bool shapeMatches = ShapeMatches(controller, keyboard, highFamily);
-    if (!built || !shapeMatches) {
+    const Bundle& controllerCheck =
+        primaryMode == NativeMode::Controller ? primary : alternate;
+    const Bundle& keyboardCheck =
+        primaryMode == NativeMode::Keyboard ? primary : alternate;
+    if (!built || !ShapeMatches(controllerCheck, keyboardCheck, highFamily) ||
+        !CaptureNodeRun(root, primary) || !CaptureNodeRun(root, alternate) ||
+        !ParkBundle(alternate)) {
         HideDistinctNodes(alternate, primary);
-        return PrepareResult::Unsupported;
-    }
-    void* primaryPrevious = nullptr;
-    void* primaryNext = nullptr;
-    void* alternatePrevious = nullptr;
-    void* alternateNext = nullptr;
-    const bool primaryRun = CaptureNodeRun(
-        root, primary, primaryPrevious, primaryNext);
-    const bool alternateRun = CaptureNodeRun(
-        root, alternate, alternatePrevious, alternateNext);
-    if (!primaryRun || !alternateRun) {
-        HideDistinctNodes(alternate, primary);
-        return PrepareResult::Unsupported;
-    }
-    if (!ParkBundle(alternate)) {
-        HideDistinctNodes(alternate, primary);
-        return PrepareResult::Unsupported;
+        return false;
     }
 
     if (primaryMode == NativeMode::Controller) {
-        record->controller = primary;
-        record->keyboard = alternate;
+        outController = primary;
+        outKeyboard = alternate;
     } else {
-        record->keyboard = primary;
-        record->controller = alternate;
+        outKeyboard = primary;
+        outController = alternate;
     }
-    record->switchable = true;
-    return PrepareResult::Ready;
+    return true;
 }
 
 void CopyTransformRange(void* source, void* destination,
@@ -542,22 +456,21 @@ void CopyTransformRange(void* source, void* destination,
     if (!source || !destination) return;
     std::memcpy(static_cast<std::byte*>(destination) + offset,
                 static_cast<const std::byte*>(source) + offset, bytes);
-    const std::uint32_t flags =
-        ReadAt<std::uint32_t>(destination, kNodeFlagsOffset);
-    WriteAt(destination, kNodeFlagsOffset, flags | kNodeTransformDirty);
+    WriteAt(destination, kNodeFlagsOffset,
+            ReadAt<std::uint32_t>(destination, kNodeFlagsOffset) |
+                kNodeTransformDirty);
 }
 
 void SynchronizeDirectTransforms(void* owner, const Bundle& source,
                                  const Bundle& destination) {
-    const std::uint32_t state =
-        ReadAt<std::uint32_t>(owner, kOwnerStateOffset);
+    const std::uint32_t state = ReadAt<std::uint32_t>(owner, kOwnerStateOffset);
     if (state == 6u) {
         CopyTransformRange(source.nodes[1], destination.nodes[1], 0x98u, 16u);
     }
     if (state == 2u &&
         (ReadAt<std::uint32_t>(owner, kOwnerCommandMaskOffset) & 0xF0u) != 0u) {
-        for (std::size_t index = 5u; index < 9u; ++index) {
-            CopyTransformRange(source.nodes[index], destination.nodes[index],
+        for (std::size_t i = 5u; i < 9u; ++i) {
+            CopyTransformRange(source.nodes[i], destination.nodes[i],
                                0x88u, 16u);
         }
     }
@@ -565,20 +478,14 @@ void SynchronizeDirectTransforms(void* owner, const Bundle& source,
 
 bool BundleIsActive(const Bundle& bundle, void* root) {
     if (!root || bundle.count == 0u) return false;
-    for (std::size_t index = 0; index < bundle.count; ++index) {
-        void* node = bundle.order[index];
-        void* expectedPrevious = index == 0u
-            ? ReadAt<void*>(node, kNodePreviousOffset)
-            : bundle.order[index - 1u];
-        void* expectedNext = index + 1u == bundle.count
-            ? ReadAt<void*>(node, kNodeNextOffset)
-            : bundle.order[index + 1u];
+    for (std::size_t i = 0; i < bundle.count; ++i) {
+        void* const node = bundle.order[i];
         if (!HasVisibilitySlot(node) ||
             ReadAt<void*>(node, kNodeParentOffset) != root ||
-            (index != 0u && ReadAt<void*>(node, kNodePreviousOffset) !=
-                expectedPrevious) ||
-            (index + 1u != bundle.count &&
-             ReadAt<void*>(node, kNodeNextOffset) != expectedNext)) {
+            (i != 0u &&
+             ReadAt<void*>(node, kNodePreviousOffset) != bundle.order[i - 1u]) ||
+            (i + 1u != bundle.count &&
+             ReadAt<void*>(node, kNodeNextOffset) != bundle.order[i + 1u])) {
             return false;
         }
     }
@@ -587,8 +494,8 @@ bool BundleIsActive(const Bundle& bundle, void* root) {
 
 bool BundleIsParked(const Bundle& bundle) {
     if (bundle.count == 0u) return false;
-    for (std::size_t index = 0; index < bundle.count; ++index) {
-        void* node = bundle.order[index];
+    for (std::size_t i = 0; i < bundle.count; ++i) {
+        void* const node = bundle.order[i];
         if (!HasVisibilitySlot(node) ||
             ReadAt<void*>(node, kNodeParentOffset) ||
             ReadAt<void*>(node, kNodePreviousOffset) ||
@@ -600,9 +507,9 @@ bool BundleIsParked(const Bundle& bundle) {
 }
 
 bool OwnerFieldsMatch(const OwnerRecord& record, const Bundle& bundle) {
-    for (std::size_t index = 0; index < bundle.nodes.size(); ++index) {
-        if (ReadAt<void*>(record.owner, kBundleFieldOffsets[index]) !=
-            bundle.nodes[index]) {
+    for (std::size_t i = 0; i < bundle.nodes.size(); ++i) {
+        if (ReadAt<void*>(record.owner, kBundleFieldOffsets[i]) !=
+            bundle.nodes[i]) {
             return false;
         }
     }
@@ -619,11 +526,9 @@ bool OwnerIsTerminal(const OwnerRecord& record) {
 
 bool BundleIsHidden(const Bundle& bundle) {
     if (bundle.count == 0u) return false;
-    for (std::size_t index = 0; index < bundle.count; ++index) {
-        void* node = bundle.order[index];
-        if (!patch::memory::IsReadable(
-                node, kNodeFlagsOffset + sizeof(std::uint32_t)) ||
-            (ReadAt<std::uint32_t>(node, kNodeFlagsOffset) & 0x2u) != 0u) {
+    for (std::size_t i = 0; i < bundle.count; ++i) {
+        void* const node = bundle.order[i];
+        if (!node || (ReadAt<std::uint32_t>(node, kNodeFlagsOffset) & 0x2u) != 0u) {
             return false;
         }
     }
@@ -636,11 +541,10 @@ bool OwnerCanBeIgnored(const OwnerRecord& record) {
 }
 
 bool OwnerCanSwitch(const OwnerRecord& record, NativeMode target) {
-    if (!record.owner || !record.buildAttempted || !record.switchable ||
-        !patch::memory::IsReadable(record.owner, kOwnerModeOffset + 4u)) {
+    if (!record.owner || !record.buildAttempted || !record.switchable) {
         return false;
     }
-    void* root = ReadAt<void*>(record.owner, kOwnerRootOffset);
+    void* const root = ReadAt<void*>(record.owner, kOwnerRootOffset);
     const Bundle& active = BundleFor(record, record.activeMode);
     const Bundle& destination = BundleFor(record, target);
     if (!BundleIsActive(active, root) || !BundleIsParked(destination) ||
@@ -652,26 +556,25 @@ bool OwnerCanSwitch(const OwnerRecord& record, NativeMode target) {
     return !OwnerIsTerminal(record);
 }
 
-void SwitchOwner(OwnerRecord& record, NativeMode target) {
+void SwitchOwnerUnlocked(OwnerRecord& record, NativeMode target) {
     Bundle& source = BundleFor(record, record.activeMode);
     Bundle& destination = BundleFor(record, target);
-    void* root = ReadAt<void*>(record.owner, kOwnerRootOffset);
-    void* previous = ReadAt<void*>(source.order[0], kNodePreviousOffset);
-    void* next = ReadAt<void*>(source.order[source.count - 1u],
-                               kNodeNextOffset);
+    void* const root = ReadAt<void*>(record.owner, kOwnerRootOffset);
+    void* const previous = ReadAt<void*>(source.order[0], kNodePreviousOffset);
+    void* const next = ReadAt<void*>(source.order[source.count - 1u],
+                                     kNodeNextOffset);
     SynchronizeDirectTransforms(record.owner, source, destination);
-    for (std::size_t index = 0; index < source.count; ++index) {
-        source.visible[index] =
-            (ReadAt<std::uint32_t>(source.order[index], kNodeFlagsOffset) &
-             0x2u) != 0u;
-        CallSetVisible(source.order[index], false);
-        Unlink(source.order[index]);
+    for (std::size_t i = 0; i < source.count; ++i) {
+        source.visible[i] =
+            (ReadAt<std::uint32_t>(source.order[i], kNodeFlagsOffset) & 0x2u) != 0u;
+        CallSetVisible(source.order[i], false);
+        Unlink(source.order[i]);
     }
     void* insertAfter = previous;
-    for (std::size_t index = 0; index < destination.count; ++index) {
-        void* node = destination.order[index];
+    for (std::size_t i = 0; i < destination.count; ++i) {
+        void* const node = destination.order[i];
         InsertBetween(root, node, insertAfter, next);
-        CallSetVisible(node, destination.visible[index]);
+        CallSetVisible(node, destination.visible[i]);
         insertAfter = node;
     }
     WriteBundle(record.owner, destination);
@@ -689,8 +592,30 @@ int __fastcall PayloadDispatchHook(void* owner, void*, int type,
     static const auto buildPoint = hook_profiler::RegisterDynamicPoint(
         "hook.ff13-2.qte-direct-bundle-build");
     hook_profiler::Scope buildTiming(buildPoint);
+
+    NativeMode primaryMode = NativeMode::Unknown;
     AcquireSRWLockExclusive(&g_ownerLock);
-    (void)PrepareOwner(owner);
+    if (OwnerRecord* const record = FindOwnerLocked(owner);
+        record && !record->buildAttempted) {
+        record->buildAttempted = true;
+        primaryMode = record->activeMode;
+    }
+    ReleaseSRWLockExclusive(&g_ownerLock);
+
+    if (primaryMode == NativeMode::Unknown) return result;
+
+    Bundle controller{};
+    Bundle keyboard{};
+    if (!BuildAndParkOwnerBundles(owner, primaryMode, controller, keyboard)) {
+        return result;
+    }
+
+    AcquireSRWLockExclusive(&g_ownerLock);
+    if (OwnerRecord* const record = FindOwnerLocked(owner)) {
+        record->controller = controller;
+        record->keyboard = keyboard;
+        record->switchable = true;
+    }
     ReleaseSRWLockExclusive(&g_ownerLock);
     return result;
 }
@@ -723,8 +648,8 @@ bool Install(const ImageView& image) {
         const auto range = image.At(rva, bytes);
         return range ? const_cast<std::byte*>(range->data()) : nullptr;
     };
-    std::byte* dispatch = address(kPayloadDispatchRva,
-                                  kPayloadDispatchPrefix.size());
+    std::byte* const dispatch = address(kPayloadDispatchRva,
+                                        kPayloadDispatchPrefix.size());
     g_buildHighFamily = reinterpret_cast<BuildHighFamilyFn>(
         address(kBuildHighFamilyRva, 1u));
     g_buildLowFamily = reinterpret_cast<BuildLowFamilyFn>(
@@ -743,9 +668,8 @@ bool Install(const ImageView& image) {
         address(kProductManagerGlobalRva, sizeof(void*)));
 
     if (!dispatch || !g_buildHighFamily || !g_buildLowFamily ||
-        !g_buildControllerTail ||
-        !g_createResource || !g_appendChild || !g_removeAction ||
-        !g_setActionFlags || !g_productManagerGlobal) {
+        !g_buildControllerTail || !g_createResource || !g_appendChild ||
+        !g_removeAction || !g_setActionFlags || !g_productManagerGlobal) {
         return false;
     }
 
@@ -767,7 +691,7 @@ bool Revert() {
 void RegisterOwner(void* owner, NativeMode mode) {
     if (!owner || mode == NativeMode::Unknown) return;
     AcquireSRWLockExclusive(&g_ownerLock);
-    OwnerRecord* record = ReserveOwner(owner);
+    OwnerRecord* const record = ReserveOwnerLocked(owner);
     if (record) record->activeMode = mode;
     ReleaseSRWLockExclusive(&g_ownerLock);
     if (record) {
@@ -779,71 +703,76 @@ void RegisterOwner(void* owner, NativeMode mode) {
 }
 
 void UnregisterOwner(void* owner) {
+    OwnerRecord removed{};
     AcquireSRWLockExclusive(&g_ownerLock);
-    if (OwnerRecord* record = FindOwner(owner)) {
-        if (record->switchable) {
-            void* root = ReadAt<void*>(owner, kOwnerRootOffset);
-            Bundle& inactive = BundleFor(
-                *record, record->activeMode == NativeMode::Keyboard
-                    ? NativeMode::Controller : NativeMode::Keyboard);
-            if (root && patch::memory::IsReadable(
-                    root, kNodeLastChildOffset + sizeof(void*)) &&
-                BundleIsParked(inactive)) {
-                for (std::size_t index = 0; index < inactive.count; ++index) {
-                    CallSetVisible(inactive.order[index], false);
-                    AppendTo(root, inactive.order[index]);
-                }
-            }
-        }
+    if (OwnerRecord* const record = FindOwnerLocked(owner)) {
+        removed = *record;
         *record = {};
     }
     ReleaseSRWLockExclusive(&g_ownerLock);
+
+    if (!removed.owner || !removed.switchable) return;
+    void* const root = ReadAt<void*>(removed.owner, kOwnerRootOffset);
+    const Bundle& inactive = BundleFor(
+        removed, removed.activeMode == NativeMode::Keyboard
+            ? NativeMode::Controller : NativeMode::Keyboard);
+    if (root && BundleIsParked(inactive)) {
+        for (std::size_t i = 0; i < inactive.count; ++i) {
+            CallSetVisible(inactive.order[i], false);
+            AppendTo(root, inactive.order[i]);
+        }
+    }
 }
 
 SwitchResult SwitchAll(NativeMode mode) {
     if (mode == NativeMode::Unknown) return SwitchResult::Deferred;
-    AcquireSRWLockExclusive(&g_ownerLock);
 
+    std::array<OwnerRecord, kMaximumOwners> toSwitch{};
+    std::size_t switchCount = 0u;
     std::size_t owners = 0u;
     bool needsSwitch = false;
     bool unsupported = false;
     bool deferred = false;
+
+    AcquireSRWLockExclusive(&g_ownerLock);
     for (const auto& record : g_owners) {
         if (!record.owner) continue;
         ++owners;
-        needsSwitch |= record.activeMode != mode;
-        if (record.activeMode != mode) {
-            if (!record.buildAttempted || !record.switchable) {
-                unsupported = true;
-                continue;
-            }
-            if (!OwnerCanBeIgnored(record) &&
-                !OwnerCanSwitch(record, mode)) {
-                deferred = true;
-            }
+        if (record.activeMode == mode) continue;
+        needsSwitch = true;
+        if (!record.buildAttempted || !record.switchable) {
+            unsupported = true;
+            continue;
         }
+        if (OwnerCanBeIgnored(record)) continue;
+        if (!OwnerCanSwitch(record, mode)) {
+            deferred = true;
+            continue;
+        }
+        toSwitch[switchCount++] = record;
     }
+    ReleaseSRWLockExclusive(&g_ownerLock);
 
-    if (!owners) {
-        ReleaseSRWLockExclusive(&g_ownerLock);
-        return SwitchResult::NoOwners;
-    }
-    if (!needsSwitch) {
-        ReleaseSRWLockExclusive(&g_ownerLock);
-        return SwitchResult::Unchanged;
-    }
+    if (!owners) return SwitchResult::NoOwners;
+    if (!needsSwitch) return SwitchResult::Unchanged;
     if (unsupported || deferred) {
-        ReleaseSRWLockExclusive(&g_ownerLock);
         return unsupported ? SwitchResult::Unsupported : SwitchResult::Deferred;
     }
 
     static const auto switchPoint = hook_profiler::RegisterDynamicPoint(
         "hook.ff13-2.qte-live-bundle-switch");
     hook_profiler::Scope switchTiming(switchPoint);
-    for (auto& record : g_owners) {
-        if (record.owner && record.activeMode != mode &&
-            !OwnerCanBeIgnored(record)) {
-            SwitchOwner(record, mode);
+
+    for (std::size_t i = 0; i < switchCount; ++i) {
+        SwitchOwnerUnlocked(toSwitch[i], mode);
+    }
+
+    AcquireSRWLockExclusive(&g_ownerLock);
+    for (std::size_t i = 0; i < switchCount; ++i) {
+        if (OwnerRecord* const record = FindOwnerLocked(toSwitch[i].owner)) {
+            record->activeMode = toSwitch[i].activeMode;
+            record->controller.visible = toSwitch[i].controller.visible;
+            record->keyboard.visible = toSwitch[i].keyboard.visible;
         }
     }
     ReleaseSRWLockExclusive(&g_ownerLock);

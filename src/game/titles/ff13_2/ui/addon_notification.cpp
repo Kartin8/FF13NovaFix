@@ -36,7 +36,6 @@ constexpr std::uint32_t kBattleLoadRva = 0x0001DB80u;
 constexpr std::uint32_t kStartupBattleLoadReturnRva = 0x00007993u;
 constexpr std::uint32_t kBattleLoadSecurityCookieRva = 0x01FA90DCu;
 constexpr std::uint32_t kGuiManagerGlobalRva = 0x04D4DE0Cu;
-constexpr unsigned kSteamAppId = 292140u;
 
 constexpr std::array<std::uint8_t, 16> kProductUpdateCompletePrefix{
     0x56, 0x8B, 0xF1, 0x8B, 0x4E, 0x34, 0xE8, 0x05,
@@ -77,8 +76,7 @@ bool CanOpenPluginNativeMessage() {
         return false;
     }
     auto** const manager = At<void**>(kGuiManagerGlobalRva);
-    return patch::memory::IsReadable(manager, sizeof(*manager)) &&
-           *manager != nullptr;
+    return *manager != nullptr;
 }
 
 void* OpenMessage(const char* message, std::uint32_t mode,
@@ -156,8 +154,7 @@ void* OpenPluginNativeMessage(
     const compat::native_notifications::OpenRequest& request,
     bool reportFailure) {
     std::vector<char> native;
-    if (!startup_module_notification::NativeText(
-            message, kSteamAppId, native)) {
+    if (!startup_module_notification::NativeText(message, native)) {
         if (reportFailure) {
             LogWarning("XIII-2 add-on native notification conversion failed");
         }
@@ -207,7 +204,8 @@ bool FocusPluginNativeMessage(void* product) {
 }
 
 int __fastcall MessageCloseHook(void* product, void*, int reason) {
-    if (compat::native_notifications::ShouldSuppressClose(product)) {
+    if (compat::native_notifications::HasActiveNotification() &&
+        compat::native_notifications::ShouldSuppressClose(product)) {
         return 0;
     }
     return g_originalMessageClose
@@ -237,7 +235,7 @@ void __fastcall BattleLoadHook(void* battleLoader, void*, int mode) {
     std::vector<char> native;
     void* product = opening &&
             startup_module_notification::NativeMessageText(
-                message, 292140u, native)
+                message, native)
         ? OpenMessage(
               native.data(),
               NOVAFIX_PLUGIN_NATIVE_NOTIFICATION_ACKNOWLEDGE, true)
@@ -274,28 +272,24 @@ void __fastcall BattleLoadHook(void* battleLoader, void*, int mode) {
 void __fastcall ProductUpdateCompleteHook(
     void* product, void*, int delta) {
     bool completesPendingMessage{};
-    if (g_hookSetReady.load(std::memory_order_acquire) &&
-        startup_module_notification::Pending() && product &&
-        patch::memory::IsReadable(product, 56u) &&
+    if (product && startup_module_notification::Pending() &&
+        g_hookSetReady.load(std::memory_order_acquire) &&
         startup_module_notification::IsTrackedProduct(product)) {
-        std::uintptr_t root{};
-        std::memcpy(&root,
-                    static_cast<const std::byte*>(product) + 52u,
-                    sizeof(root));
+        void* const root = *reinterpret_cast<void* const*>(
+            static_cast<const BYTE*>(product) + 52u);
         using ActionActiveFn = int (__thiscall*)(void*);
-        completesPendingMessage = root != 0u &&
-            At<ActionActiveFn>(kActionActiveRva)(
-                reinterpret_cast<void*>(root)) == 0;
+        completesPendingMessage = root != nullptr &&
+            At<ActionActiveFn>(kActionActiveRva)(root) == 0;
     }
     if (g_originalProductUpdateComplete) {
         g_originalProductUpdateComplete(product, delta);
     }
-    if (product &&
-        patch::memory::IsReadable(
-            static_cast<const std::byte*>(product) + 58u, 1u) &&
-        static_cast<unsigned char>(
-            *(static_cast<const std::byte*>(product) + 58u)) == 3u) {
+    if (product && compat::native_notifications::HasActiveNotification() &&
+        *(static_cast<const BYTE*>(product) + 58u) == 3u) {
         compat::native_notifications::NotifyClosed(product);
+    }
+    if (compat::native_notifications::NeedsFallbackPump()) {
+        compat::native_notifications::Pump();
     }
     if (!completesPendingMessage ||
         !startup_module_notification::MarkProductClosed(product) ||

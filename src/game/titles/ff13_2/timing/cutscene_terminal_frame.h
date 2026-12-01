@@ -2,6 +2,6 @@
 
 namespace novafix::game::xiii2_cutscene_terminal_frame {
 
-void Pump();
+bool Initialize();
 
 } // namespace novafix::game::xiii2_cutscene_terminal_frame

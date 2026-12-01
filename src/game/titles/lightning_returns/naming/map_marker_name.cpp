@@ -6,7 +6,6 @@
 #include "game/core/image_view.h"
 #include "game/titles/lightning_returns/ui/text_editor/editor.h"
 #include "patch/detour32.h"
-#include "patch/memory_access.h"
 #include "patch/relative_branch.h"
 #include "patch/transaction.h"
 
@@ -77,7 +76,6 @@ constexpr std::size_t kSelectionIndexOffset = 144u;
 constexpr std::size_t kProductHandleOffset = 68u;
 constexpr std::size_t kMarkerActiveOffset = 160u;
 constexpr std::size_t kMarkerNameOffset = 172u;
-constexpr std::size_t kMarkerRecordSize = 240u;
 constexpr std::size_t kMarkerStorageDirtyOffset = 84492u;
 constexpr std::size_t kMaximumMarkerNameCharacters = 20u;
 
@@ -99,7 +97,6 @@ using ProductObjectFn = void* (__thiscall*)(void*);
 
 INIT_ONCE g_initializeOnce = INIT_ONCE_STATIC_INIT;
 patch::Detour32 g_markerCommandListenerDetour;
-std::unique_ptr<patch::Transaction> g_markerCommandListCallPatch;
 CreateSelectionWindowFn g_originalCreateSelectionWindow{};
 MarkerCommandListenerFn g_originalMarkerCommandListener{};
 ResolveSelectionInputFn g_resolveSelectionInput{};
@@ -124,6 +121,7 @@ struct RenameSession {
     bool active{};
 };
 
+SRWLOCK g_sessionLock = SRWLOCK_INIT;
 RenameSession g_session;
 
 template <typename Value>
@@ -141,25 +139,14 @@ bool MatchesAt(const ImageView& image, std::uint32_t rva,
 }
 
 void* SelectionObject(void* selectionEvent) {
-    if (!selectionEvent || !patch::memory::IsReadable(
-            selectionEvent, sizeof(void*))) {
-        return nullptr;
-    }
+    if (!selectionEvent) return nullptr;
     void** const vtable = *static_cast<void***>(selectionEvent);
-    if (!vtable || !patch::memory::IsReadable(
-            vtable, 2u * sizeof(void*))) {
-        return nullptr;
-    }
+    if (!vtable || !vtable[1]) return nullptr;
     const auto object = reinterpret_cast<ProductObjectFn>(vtable[1]);
-    if (!object || !patch::memory::IsExecutable(
-            reinterpret_cast<const void*>(object), 1u)) {
-        return nullptr;
-    }
     return object(selectionEvent);
 }
 
 int ResolveSelectionInput(void* selectionEvent, void* input) {
-#if defined(_M_IX86) || defined(__i386__)
     int result = -1;
     ResolveSelectionInputFn function = g_resolveSelectionInput;
     __asm {
@@ -171,26 +158,13 @@ int ResolveSelectionInput(void* selectionEvent, void* input) {
         pop edi
     }
     return result;
-#else
-    (void)selectionEvent;
-    (void)input;
-    return -1;
-#endif
 }
 
 void CloseCommandWindow(void* menu) {
-    if (!menu || !g_closeGuiProduct || !g_guiManagerSlot ||
-        !patch::memory::IsReadable(
-            menu, kMenuCommandWindowOffset + sizeof(void*)) ||
-        !patch::memory::IsReadable(g_guiManagerSlot, sizeof(void*))) {
-        return;
-    }
+    if (!menu || !g_closeGuiProduct || !g_guiManagerSlot) return;
     void* const window = Field<void*>(menu, kMenuCommandWindowOffset);
     void* const manager = *g_guiManagerSlot;
-    if (!window || !manager || !patch::memory::IsReadable(
-            window, kProductHandleOffset + sizeof(int))) {
-        return;
-    }
+    if (!window || !manager) return;
     const int handle = Field<int>(window, kProductHandleOffset);
     g_closeGuiProduct(manager, handle, 0);
     // Keep +0xB4 until native state-3 teardown restores the cursor, selection
@@ -198,12 +172,9 @@ void CloseCommandWindow(void* menu) {
 }
 
 void PlayReturnSound() {
-    if (!g_playGuiSound || !g_guiManagerSlot ||
-        !patch::memory::IsReadable(g_guiManagerSlot, sizeof(void*))) {
-        return;
-    }
+    if (!g_playGuiSound || !g_guiManagerSlot) return;
     void* const manager = *g_guiManagerSlot;
-    if (manager && patch::memory::IsReadable(manager, sizeof(void*))) {
+    if (manager) {
         // Reuse Schemata's native focus-return sound
         g_playGuiSound(manager, 5);
     }
@@ -212,44 +183,35 @@ void PlayReturnSound() {
 bool ResolveSelectedMarker(void* menu, RenameSession& session,
                            std::array<char, 64>& currentName) {
     currentName.fill('\0');
-    if (!menu || !g_markerStorageSlot || !g_markerRecordByIndex ||
-        !patch::memory::IsReadable(
-            menu, kMenuSelectedMarkerOffset + sizeof(int)) ||
-        !patch::memory::IsReadable(g_markerStorageSlot, sizeof(void*))) {
-        return false;
-    }
+    if (!menu || !g_markerStorageSlot || !g_markerRecordByIndex) return false;
     void* const mapProduct = Field<void*>(menu, kMenuMapProductOffset);
     const int selected = Field<int>(menu, kMenuSelectedMarkerOffset);
     void* const storage = *g_markerStorageSlot;
-    if (!mapProduct || !storage || selected < 0 || selected >= 10 ||
-        !patch::memory::IsReadable(
-            mapProduct, kMapGroupOffset + sizeof(int)) ||
-        !patch::memory::IsReadable(
-            storage, kMarkerStorageDirtyOffset + sizeof(int))) {
-        return false;
-    }
+    if (!mapProduct || !storage || selected < 0 || selected >= 10) return false;
     const int group = Field<int>(mapProduct, kMapGroupOffset);
     if (group < 0 || group >= 32) return false;
     const int markerIndex = group * 10 + selected;
     void* const record = g_markerRecordByIndex(storage, markerIndex);
-    if (!record || !patch::memory::IsReadable(record, kMarkerRecordSize) ||
-        Field<int>(record, kMarkerActiveOffset) == -1) {
-        return false;
-    }
+    if (!record || Field<int>(record, kMarkerActiveOffset) == -1) return false;
 
     const char* const source = static_cast<char*>(record) + kMarkerNameOffset;
-    for (std::size_t index = 0u; index + 1u < currentName.size(); ++index) {
-        if (!patch::memory::IsReadable(source + index, 1u)) return false;
-        currentName[index] = source[index];
-        if (source[index] == '\0') break;
-    }
-    currentName.back() = '\0';
+    const auto* const end = static_cast<const char*>(
+        std::memchr(source, '\0', currentName.size() - 1u));
+    const std::size_t length = end
+        ? static_cast<std::size_t>(end - source)
+        : (currentName.size() - 1u);
+    std::memcpy(currentName.data(), source, length);
+    currentName[length] = '\0';
     session = {menu, mapProduct, record, storage, true};
     return true;
 }
 
 bool BeginRename(void* menu) {
-    if (g_session.active || lr_text_editor::IsOpen()) return false;
+    AcquireSRWLockShared(&g_sessionLock);
+    const bool alreadyActive = g_session.active;
+    ReleaseSRWLockShared(&g_sessionLock);
+    if (alreadyActive || lr_text_editor::IsOpen()) return false;
+
     RenameSession pending;
     std::array<char, 64> currentName{};
     if (!ResolveSelectedMarker(menu, pending, currentName) ||
@@ -257,7 +219,10 @@ bool BeginRename(void* menu) {
             currentName.data(), kMaximumMarkerNameCharacters)) {
         return false;
     }
+
+    AcquireSRWLockExclusive(&g_sessionLock);
     g_session = pending;
+    ReleaseSRWLockExclusive(&g_sessionLock);
     CloseCommandWindow(menu);
     return true;
 }
@@ -287,10 +252,7 @@ int __fastcall CreateSelectionWindowHook(
 void UpdateCommandHelp(void* selectionEvent) {
     if (!g_setCommandHelp) return;
     void* const selection = SelectionObject(selectionEvent);
-    if (!selection || !patch::memory::IsReadable(
-            selection, kSelectionIndexOffset + sizeof(int))) {
-        return;
-    }
+    if (!selection) return;
     const int index = Field<int>(selection, kSelectionIndexOffset);
     // Rename help is absent on PC. Reuse edit help without indexing past
     // the original three-entry table
@@ -310,16 +272,14 @@ void __fastcall MarkerCommandListenerHook(
     void* listener, void*, void* input, void* selectionEvent) {
     NOVAFIX_PROFILE_NAMED_SCOPE(
         timing, "hook.lr.map-marker-command-listener-total");
-    if (!listener || !input || !selectionEvent ||
-        !patch::memory::IsReadable(listener, 2u * sizeof(void*))) {
+    if (!listener || !input || !selectionEvent) {
         if (g_originalMarkerCommandListener) {
             g_originalMarkerCommandListener(listener, input, selectionEvent);
         }
         return;
     }
     void* const menu = Field<void*>(listener, sizeof(void*));
-    if (!menu || !patch::memory::IsReadable(
-            menu, kMenuCommandWindowOffset + sizeof(void*))) {
+    if (!menu) {
         if (g_originalMarkerCommandListener) {
             g_originalMarkerCommandListener(listener, input, selectionEvent);
         }
@@ -358,10 +318,6 @@ BOOL CALLBACK InitializeFeature(PINIT_ONCE, PVOID, PVOID*) {
         !Supports(Capability::MapMarkerRename)) {
         return TRUE;
     }
-#if !defined(_M_IX86) && !defined(__i386__)
-    LogWarning("LR map-marker rename disabled: x86 ABI required");
-    return TRUE;
-#else
     const auto image = ImageView::FromModule(GetModuleHandleW(nullptr));
     if (!image) {
         LogWarning("LR map-marker rename disabled: invalid executable image");
@@ -453,17 +409,14 @@ BOOL CALLBACK InitializeFeature(PINIT_ONCE, PVOID, PVOID*) {
     const auto replacementCall = patch::EncodeRelativeCall32(
         reinterpret_cast<std::uintptr_t>(callAddress),
         reinterpret_cast<std::uintptr_t>(&CreateSelectionWindowHook));
-    auto callPatch = std::make_unique<patch::Transaction>(
+    patch::Transaction callPatch(
         "lr-map-marker-command-list-call",
         std::span<std::byte>(callAddress, kMarkerCommandListCall.size()),
         patch::registry::Kind::Detour);
     const bool callInstalled = replacementCall &&
-        callPatch->Add(0u, std::as_bytes(std::span{kMarkerCommandListCall}),
-                       *replacementCall) &&
-        callPatch->Apply() == patch::ApplyStatus::Applied;
-    if (callInstalled) {
-        g_markerCommandListCallPatch = std::move(callPatch);
-    }
+        callPatch.Add(0u, std::as_bytes(std::span{kMarkerCommandListCall}),
+                      *replacementCall) &&
+        callPatch.Apply() == patch::ApplyStatus::Applied;
     const bool listenerInstalled = callInstalled &&
         g_markerCommandListenerDetour.Install(
             "lr-map-marker-command-listener",
@@ -472,9 +425,8 @@ BOOL CALLBACK InitializeFeature(PINIT_ONCE, PVOID, PVOID*) {
             std::as_bytes(std::span{kMarkerCommandListenerPrefix}),
             reinterpret_cast<void**>(&g_originalMarkerCommandListener));
     if (!listenerInstalled) {
-        if (g_markerCommandListCallPatch) {
-            g_markerCommandListCallPatch->Revert();
-            g_markerCommandListCallPatch.reset();
+        if (callInstalled) {
+            callPatch.Revert();
         }
         g_originalCreateSelectionWindow = nullptr;
         LogWarning("LR map-marker rename disabled: detour installation failed");
@@ -482,49 +434,50 @@ BOOL CALLBACK InitializeFeature(PINIT_ONCE, PVOID, PVOID*) {
     }
 
     return TRUE;
-#endif
 }
 
 } // namespace
 
-void Initialize() {
+bool Initialize() {
     InitOnceExecuteOnce(
         &g_initializeOnce, &InitializeFeature, nullptr, nullptr);
+    return g_markerCommandListenerDetour.IsInstalled();
 }
 
 void Pump() {
-    if (!g_session.active) return;
+    RenameSession session{};
+    AcquireSRWLockShared(&g_sessionLock);
+    session = g_session;
+    ReleaseSRWLockShared(&g_sessionLock);
+    if (!session.active) return;
+
     std::string utf8;
     bool submitted = false;
     if (!lr_text_editor::TakeResult(utf8, submitted)) return;
 
+    AcquireSRWLockExclusive(&g_sessionLock);
+    session = g_session;
+    g_session = {};
+    ReleaseSRWLockExclusive(&g_sessionLock);
+
     bool stored = false;
-    if (submitted && g_session.markerRecord && g_session.markerStorage &&
-        patch::memory::IsReadable(g_session.markerRecord,
-                                  kMarkerRecordSize) &&
-        patch::memory::IsReadable(
-            g_session.markerStorage,
-            kMarkerStorageDirtyOffset + sizeof(int))) {
+    if (submitted && session.markerRecord && session.markerStorage) {
         std::string gameText;
         if (lr_text_editor::ConvertUtf8ToGameText(utf8, gameText) &&
             !gameText.empty()) {
-            g_setMarkerName(g_session.markerRecord, gameText.c_str());
-            Field<int>(g_session.markerStorage,
+            g_setMarkerName(session.markerRecord, gameText.c_str());
+            Field<int>(session.markerStorage,
                        kMarkerStorageDirtyOffset) = 1;
             stored = true;
         }
     }
-    if (stored && g_refreshMapProduct && g_session.menu &&
-        g_session.mapProduct && patch::memory::IsReadable(
-            g_session.menu, kMenuMapProductOffset + sizeof(void*)) &&
-        Field<void*>(g_session.menu, kMenuMapProductOffset) ==
-            g_session.mapProduct &&
-        patch::memory::IsReadable(g_session.mapProduct,
-                                  kMapGroupOffset + sizeof(int))) {
-        g_refreshMapProduct(g_session.mapProduct, 0);
+    if (stored && g_refreshMapProduct && session.menu &&
+        session.mapProduct &&
+        Field<void*>(session.menu, kMenuMapProductOffset) ==
+            session.mapProduct) {
+        g_refreshMapProduct(session.mapProduct, 0);
         PlayReturnSound();
     }
-    g_session = {};
 }
 
 } // namespace novafix::game::lr_map_marker_rename

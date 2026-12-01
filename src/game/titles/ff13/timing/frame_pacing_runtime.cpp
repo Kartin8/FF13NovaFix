@@ -3,7 +3,7 @@
 #include "diagnostics/log.h"
 #include "game/core/game_profile.h"
 #include "game/core/image_view.h"
-#include "game/shared/timing/frame_pacing_state.h"
+#include "game/shared/timing/frame_pacing.h"
 #include "patch/memory_access.h"
 #include "patch/transaction.h"
 
@@ -34,7 +34,6 @@ std::atomic_bool g_supported{};
 float** g_frameStatePointer{};
 float* g_frameState{};
 std::unique_ptr<patch::Transaction> g_setterPatch;
-SRWLOCK g_stateLock = SRWLOCK_INIT;
 
 void WriteFloat(float* address, float value) {
     const LONG bits = std::bit_cast<LONG>(value);
@@ -118,19 +117,18 @@ bool Activate() {
 
 } // namespace
 
-void Initialize() {
+bool Initialize() {
     InitOnceExecuteOnce(
         &g_initializeOnce, &InitializeImpl, nullptr, nullptr);
+    return g_supported.load(std::memory_order_acquire);
 }
 
 void Pump() {
     if (!g_supported.load(std::memory_order_acquire)) return;
 
-    AcquireSRWLockExclusive(&g_stateLock);
     if (!frame_pacing::state::ownershipActive.load(
             std::memory_order_acquire)) {
         Activate();
-        ReleaseSRWLockExclusive(&g_stateLock);
         return;
     }
 
@@ -143,7 +141,6 @@ void Pump() {
             frame_pacing::state::ownershipActive.store(
                 false, std::memory_order_release);
             Log("Smooth frame pacing is waiting for a recreated game timing object");
-            ReleaseSRWLockExclusive(&g_stateLock);
             return;
         }
         g_frameState = replacement;
@@ -156,7 +153,6 @@ void Pump() {
     if (!SameFloat(g_frameState[1], kDisabledGamePacer)) {
         WriteFloat(g_frameState + 1, kDisabledGamePacer);
     }
-    ReleaseSRWLockExclusive(&g_stateLock);
 }
 
 } // namespace novafix::game::ff13_frame_pacing_runtime

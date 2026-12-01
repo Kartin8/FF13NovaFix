@@ -3,7 +3,7 @@
 #include "game/titles/ff13_2/camera/aspect_ratio.h"
 
 #include "d3d9/shaders/minimap_shader_variant.h"
-#include "display/aspect_runtime.h"
+#include "display/aspect_ratio.h"
 #include "display/scissor_transform.h"
 #include "game/core/image_view.h"
 #include "game/titles/ff13_2/ui/crystarium_list.h"
@@ -200,7 +200,13 @@ int __fastcall MinimapDrawHook(void* product, void*, int pass) {
     if (xiii2_ui::MinimapHidden(settings::Active().minimapScale)) return 0;
     struct RestoreClipCorrection {
         MinimapClipCorrection previous{g_minimapClipCorrection};
-        ~RestoreClipCorrection() { g_minimapClipCorrection = previous; }
+        RestoreClipCorrection() {
+            _InterlockedIncrement(&xiii2_aspect_ratio::g_minimapDrawActive);
+        }
+        ~RestoreClipCorrection() {
+            g_minimapClipCorrection = previous;
+            _InterlockedDecrement(&xiii2_aspect_ratio::g_minimapDrawActive);
+        }
     } restore;
     g_minimapClipCorrection = {};
     g_minimapClipCorrection.active = true;

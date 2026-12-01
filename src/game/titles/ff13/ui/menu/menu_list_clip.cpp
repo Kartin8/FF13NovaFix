@@ -1,13 +1,11 @@
 #include "game/titles/ff13/ui/menu/menu_list_clip.h"
 
-#include "display/aspect_runtime.h"
+#include "display/aspect_ratio.h"
 #include "display/scissor_transform.h"
 #include "game/core/image_view.h"
-#include "game/shared/ui/scissor_fix.h"
-#include "game/titles/ff13/ui/menu/menu_column_layout.h"
-#include "game/titles/ff13/ui/menu/menu_contract.h"
+#include "game/titles/ff13/ui/ff13_gui.h"
+#include "game/titles/ff13/ui/scissor_fix.h"
 #include "patch/detour32.h"
-#include "patch/memory_access.h"
 #include "patch/relative_branch.h"
 #include "patch/transaction.h"
 
@@ -23,43 +21,23 @@
 namespace novafix::game::ff13_ui::menu_list_clip {
 namespace {
 
-using menu_contract::kMissionListProductVtableRva;
-using menu_contract::kMissionListVtableRva;
-using menu_contract::kSettingsListVtableRva;
-using menu_contract::kMissionListOffset;
-using menu_contract::kMissionListWidthOffset;
-using menu_contract::kMissionCollapsedWidth;
-using menu_contract::kMissionExpandedWidth;
-
-constexpr std::uint32_t kMissionListDrawRva =
-    0x9BDA80u - 0x400000u;
-constexpr std::uint32_t kMissionScissorSubmitCallRva =
-    0x9BDAE8u - 0x400000u;
-constexpr std::uint32_t kDatalogListVtableRva =
-    0x114C4A8u - 0x400000u;
-constexpr std::uint32_t kDatalogListDrawRva =
-    0x9662F0u - 0x400000u;
-constexpr std::uint32_t kEnemySubtypeListVtableRva =
-    0x114C430u - 0x400000u;
-constexpr std::uint32_t kEnemySubtypeListDrawRva =
-    0x965690u - 0x400000u;
-constexpr std::uint32_t kSettingsListDrawRva =
-    0x972AB0u - 0x400000u;
-constexpr std::uint32_t kNativeScissorSubmitRva =
-    0xEABFE0u - 0x400000u;
+constexpr std::uint32_t kMissionListDrawRva          = Rva(0x9BDA80u);
+constexpr std::uint32_t kMissionScissorSubmitCallRva = Rva(0x9BDAE8u);
+constexpr std::uint32_t kDatalogListVtableRva        = Rva(0x114C4A8u);
+constexpr std::uint32_t kDatalogListDrawRva          = Rva(0x9662F0u);
+constexpr std::uint32_t kEnemySubtypeListVtableRva   = Rva(0x114C430u);
+constexpr std::uint32_t kEnemySubtypeListDrawRva     = Rva(0x965690u);
+constexpr std::uint32_t kSettingsListDrawRva         = Rva(0x972AB0u);
+constexpr std::uint32_t kNativeScissorSubmitRva      = Rva(0xEABFE0u);
 constexpr std::array<std::uint32_t, 3> kListScissorSubmitCallRvas{{
-    0xA68EBBu - 0x400000u,
-    0xA68F11u - 0x400000u,
+    Rva(0xA68EBBu),
+    Rva(0xA68F11u),
     kMissionScissorSubmitCallRva,
 }};
 constexpr std::size_t kDatalogListClipXOffset = 0x154u;
 constexpr std::size_t kEnemySubtypeListClipXOffset = 0x2E8u;
 constexpr std::size_t kSettingsListClipXOffset = 0x1C0u;
-constexpr std::array<std::byte, 9> kDatalogListDrawPrefix{
-    std::byte{0x55}, std::byte{0x8B}, std::byte{0xEC}, std::byte{0x83},
-    std::byte{0xEC}, std::byte{0x0C}, std::byte{0x89}, std::byte{0x4D},
-    std::byte{0xF4}};
-constexpr std::array<std::byte, 9> kSettingsListDrawPrefix{
+constexpr std::array<std::byte, 9> kGuiListDrawPrefix{
     std::byte{0x55}, std::byte{0x8B}, std::byte{0xEC}, std::byte{0x83},
     std::byte{0xEC}, std::byte{0x0C}, std::byte{0x89}, std::byte{0x4D},
     std::byte{0xF4}};
@@ -72,6 +50,18 @@ using GuiListDrawFn = void (__thiscall*)(void*, int);
 using MissionListDrawFn = void* (__thiscall*)(void*, int);
 using NativeScissorSubmitFn = void (__cdecl*)(int, int, int, int);
 
+struct ListScissorState {
+    bool pending{};
+    bool active{};
+    bool missionScope{};
+    bool missionNestedPending{};
+    int missionNativeLeft{};
+    int missionNativeWidth{};
+    float missionExpansion{};
+    display::ScissorRect rect{};
+    display::ScissorRect source{};
+};
+
 patch::Detour32 g_datalogListDrawDetour;
 patch::Detour32 g_enemySubtypeListDrawDetour;
 patch::Detour32 g_settingsListDrawDetour;
@@ -81,40 +71,25 @@ GuiListDrawFn g_enemySubtypeListDraw{};
 GuiListDrawFn g_settingsListDraw{};
 MissionListDrawFn g_missionListDraw{};
 NativeScissorSubmitFn g_nativeScissorSubmit{};
-thread_local bool g_listScissorPending{};
-thread_local bool g_listScissorActive{};
-thread_local bool g_missionScissorScope{};
-thread_local bool g_missionNestedScissorPending{};
-thread_local int g_missionNativeScissorLeft{};
-thread_local int g_missionNativeScissorWidth{};
-thread_local float g_missionScissorExpansion{};
-thread_local display::ScissorRect g_listScissorRect{};
-thread_local display::ScissorRect g_listScissorSource{};
+thread_local ListScissorState g_scissor{};
 std::uintptr_t g_imageBase{};
 
-template <typename T>
-T& Field(void* object, std::size_t offset) {
-    return *reinterpret_cast<T*>(static_cast<std::byte*>(object) + offset);
-}
-
-void* Target(const ImageView& image, std::uint32_t rva) {
-    const auto range = image.At(rva, 1u);
-    return range ? const_cast<std::byte*>(range->data()) : nullptr;
-}
+struct ScopedScissorState {
+    ListScissorState previous;
+    ScopedScissorState() : previous(g_scissor) {}
+    ~ScopedScissorState() { g_scissor = previous; }
+};
 
 bool HasListVtable(void* list, std::uint32_t vtableRva) {
     return list && g_imageBase != 0u &&
-        patch::memory::IsReadable(list, sizeof(void*)) &&
-        reinterpret_cast<std::uintptr_t>(Field<void*>(list, 0u)) ==
-            g_imageBase + vtableRva;
+        VtableRva(list, g_imageBase) == vtableRva;
 }
 
 bool ResolveListScissor(void* list, std::size_t clipXOffset,
                         bool extendToViewport,
                         const display::AspectRatio& aspect,
                         display::ScissorRect& output) {
-    if (!aspect.valid || !patch::memory::IsReadable(
-            list, clipXOffset + 3u * sizeof(int))) return false;
+    if (!aspect.valid || !list) return false;
     const int width = Field<int>(list, clipXOffset + sizeof(int));
     const int height = Field<int>(list, clipXOffset + 2u * sizeof(int));
     if (width <= 0 || height <= 0 || width > 4096 || height > 4096)
@@ -181,25 +156,10 @@ void DrawClippedList(void* list, int pass, GuiListDrawFn draw,
         draw(list, pass);
         return;
     }
-    const bool previousPending = g_listScissorPending;
-    const bool previousActive = g_listScissorActive;
-    const auto previousRect = g_listScissorRect;
-    const auto previousSource = g_listScissorSource;
-    struct Restore {
-        bool pending;
-        bool active;
-        display::ScissorRect rect;
-        display::ScissorRect source;
-        ~Restore() {
-            g_listScissorPending = pending;
-            g_listScissorActive = active;
-            g_listScissorRect = rect;
-            g_listScissorSource = source;
-        }
-    } restore{previousPending, previousActive, previousRect, previousSource};
-    g_listScissorRect = rect;
-    g_listScissorPending = true;
-    g_listScissorActive = false;
+    ScopedScissorState restore;
+    g_scissor.rect = rect;
+    g_scissor.pending = true;
+    g_scissor.active = false;
     draw(list, pass);
 }
 
@@ -222,17 +182,13 @@ void __fastcall SettingsListDrawHook(void* list, void*, int pass) {
 void* __fastcall MissionListDrawHook(void* product, void*, int pass) {
     const auto aspect = display::CurrentAspectRatio();
     if (!product || !aspect.valid || aspect.safeScaleX >= 1.0f ||
-        !scissor_fix::IsActive() ||
-        g_imageBase == 0u ||
+        !scissor_fix::IsActive() || g_imageBase == 0u ||
         reinterpret_cast<std::uintptr_t>(Field<void*>(product, 0u)) !=
-            g_imageBase + kMissionListProductVtableRva ||
-        !patch::memory::IsReadable(
-            product, kMissionListOffset + sizeof(void*))) {
+            g_imageBase + kMissionListProductVtableRva) {
         return g_missionListDraw(product, pass);
     }
     void* list = Field<void*>(product, kMissionListOffset);
-    if (!list || !patch::memory::IsReadable(
-            list, kMissionListWidthOffset + sizeof(int)) ||
+    if (!list ||
         reinterpret_cast<std::uintptr_t>(Field<void*>(list, 0u)) !=
             g_imageBase + kMissionListVtableRva) {
         return g_missionListDraw(product, pass);
@@ -259,78 +215,45 @@ void* __fastcall MissionListDrawHook(void* product, void*, int pass) {
     rect.bottom = static_cast<std::int32_t>(aspect.height);
     if (rect.right <= rect.left) return g_missionListDraw(product, pass);
 
-    const bool previousPending = g_listScissorPending;
-    const bool previousActive = g_listScissorActive;
-    const bool previousMissionScope = g_missionScissorScope;
-    const bool previousNestedPending = g_missionNestedScissorPending;
-    const int previousMissionLeft = g_missionNativeScissorLeft;
-    const int previousMissionWidth = g_missionNativeScissorWidth;
-    const float previousMissionExpansion = g_missionScissorExpansion;
-    const auto previousRect = g_listScissorRect;
-    const auto previousSource = g_listScissorSource;
-    struct Restore {
-        bool pending;
-        bool active;
-        bool missionScope;
-        bool nestedPending;
-        int missionLeft;
-        int missionWidth;
-        float missionExpansion;
-        display::ScissorRect rect;
-        display::ScissorRect source;
-        ~Restore() {
-            g_listScissorPending = pending;
-            g_listScissorActive = active;
-            g_missionScissorScope = missionScope;
-            g_missionNestedScissorPending = nestedPending;
-            g_missionNativeScissorLeft = missionLeft;
-            g_missionNativeScissorWidth = missionWidth;
-            g_missionScissorExpansion = missionExpansion;
-            g_listScissorRect = rect;
-            g_listScissorSource = source;
-        }
-    } restore{previousPending, previousActive, previousMissionScope,
-              previousNestedPending, previousMissionLeft,
-              previousMissionWidth, previousMissionExpansion,
-              previousRect, previousSource};
-    g_listScissorRect = rect;
-    g_listScissorPending = true;
-    g_listScissorActive = false;
-    g_missionScissorScope = true;
-    g_missionNestedScissorPending = true;
-    g_missionNativeScissorLeft = authored.left;
-    g_missionNativeScissorWidth = authored.right - authored.left;
-    g_missionScissorExpansion = progress;
+    ScopedScissorState restore;
+    g_scissor.rect = rect;
+    g_scissor.pending = true;
+    g_scissor.active = false;
+    g_scissor.missionScope = true;
+    g_scissor.missionNestedPending = true;
+    g_scissor.missionNativeLeft = authored.left;
+    g_scissor.missionNativeWidth = authored.right - authored.left;
+    g_scissor.missionExpansion = progress;
     return g_missionListDraw(product, pass);
 }
 
 void __cdecl ListScissorSubmitHook(int left, int top,
                                   int width, int height) {
-    if (!g_listScissorPending) {
-        if (g_missionScissorScope && g_missionNestedScissorPending) {
-            g_missionNestedScissorPending = false;
+    if (!g_scissor.pending) {
+        if (g_scissor.missionScope && g_scissor.missionNestedPending) {
+            g_scissor.missionNestedPending = false;
             const auto aspect = display::CurrentAspectRatio();
             const float gutter = ff13_ui::HorizontalColumnOffset(
                 aspect, ff13_ui::ColumnSide::Right);
-            left = g_missionNativeScissorLeft;
+            left = g_scissor.missionNativeLeft;
             width += static_cast<int>(std::lround(
-                2.0f * gutter * g_missionScissorExpansion));
+                2.0f * gutter * g_scissor.missionExpansion));
             const display::ScissorRect authored{
                 left, top, left + width, top + height};
-            g_listScissorRect =
+            g_scissor.rect =
                 display::FitAuthoredScissorRectToViewport(authored, aspect);
-            g_listScissorSource = {
+            g_scissor.source = {
                 std::max(left, 0), std::max(top, 0),
                 left + width, top + height};
-            g_listScissorActive = true;
+            g_scissor.active = true;
         }
         g_nativeScissorSubmit(left, top, width, height);
         return;
     }
-    g_listScissorPending = false;
-    if (g_missionScissorScope) {
-        left = g_missionNativeScissorLeft;
-        width = g_missionNativeScissorWidth;
+    g_scissor.pending = false;
+    if (g_scissor.missionScope) {
+        left = g_scissor.missionNativeLeft;
+        width = g_scissor.missionNativeWidth;
     }
     const auto aspect = display::CurrentAspectRatio();
     const auto trailing = [](int origin, int extent, std::uint32_t limit) {
@@ -338,7 +261,7 @@ void __cdecl ListScissorSubmitHook(int left, int top,
             static_cast<std::int64_t>(origin) + extent,
             static_cast<std::int64_t>(limit)));
     };
-    g_listScissorSource = g_missionScissorScope
+    g_scissor.source = g_scissor.missionScope
         ? display::ScissorRect{
             std::max(left, 0), std::max(top, 0),
             left + width, top + height}
@@ -346,9 +269,9 @@ void __cdecl ListScissorSubmitHook(int left, int top,
             std::max(left, 0), std::max(top, 0),
             trailing(left, width, aspect.width),
             trailing(top, height, aspect.height)};
-    if (g_missionScissorScope) g_listScissorActive = true;
+    if (g_scissor.missionScope) g_scissor.active = true;
     g_nativeScissorSubmit(left, top, width, height);
-    g_listScissorActive = true;
+    g_scissor.active = true;
 }
 
 } // namespace
@@ -379,19 +302,19 @@ bool InstallDetours(const ImageView& image) {
             "ff13-datalog-list-scissor-scope",
             Target(image, kDatalogListDrawRva),
             reinterpret_cast<void*>(&DatalogListDrawHook),
-            kDatalogListDrawPrefix,
+            kGuiListDrawPrefix,
             reinterpret_cast<void**>(&g_datalogListDraw)) &&
         g_enemySubtypeListDrawDetour.Install(
             "ff13-enemy-subtype-list-scissor-scope",
             Target(image, kEnemySubtypeListDrawRva),
             reinterpret_cast<void*>(&EnemySubtypeListDrawHook),
-            kDatalogListDrawPrefix,
+            kGuiListDrawPrefix,
             reinterpret_cast<void**>(&g_enemySubtypeListDraw)) &&
         g_settingsListDrawDetour.Install(
             "ff13-settings-list-scissor-scope",
             Target(image, kSettingsListDrawRva),
             reinterpret_cast<void*>(&SettingsListDrawHook),
-            kSettingsListDrawPrefix,
+            kGuiListDrawPrefix,
             reinterpret_cast<void**>(&g_settingsListDraw)) &&
         g_missionListDrawDetour.Install(
             "ff13-mission-list-scissor-scope",
@@ -410,12 +333,12 @@ void Revert() {
 
 bool ActiveRect(const display::ScissorRect& source,
                 display::ScissorRect& output) {
-    if (!g_listScissorActive ||
-        source.left != g_listScissorSource.left ||
-        source.top != g_listScissorSource.top ||
-        source.right != g_listScissorSource.right ||
-        source.bottom != g_listScissorSource.bottom) return false;
-    output = g_listScissorRect;
+    if (!g_scissor.active ||
+        source.left != g_scissor.source.left ||
+        source.top != g_scissor.source.top ||
+        source.right != g_scissor.source.right ||
+        source.bottom != g_scissor.source.bottom) return false;
+    output = g_scissor.rect;
     return true;
 }
 

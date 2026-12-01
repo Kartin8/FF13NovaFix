@@ -1,14 +1,13 @@
 #include "game/titles/ff13_2/camera/aspect_ratio.h"
 
 #include "diagnostics/log.h"
-#include "display/aspect_runtime.h"
+#include "display/aspect_ratio.h"
 #include "game/core/game_profile.h"
 #include "game/core/image_view.h"
 #include "game/titles/ff13_2/ui/gui_aspect.h"
 #include "game/titles/ff13_2/ui/map_alert_vfx.h"
 #include "game/titles/ff13_2/ui/title_vfx_aspect.h"
 #include "game/titles/ff13_2/rendering/movie_aspect.h"
-#include "game/titles/ff13_2/rendering/internal_resolution.h"
 #include "patch/detour32.h"
 #include "patch/transaction.h"
 
@@ -18,7 +17,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <memory>
 #include <span>
 
 namespace novafix::game::xiii2_aspect_ratio {
@@ -66,7 +64,6 @@ patch::Detour32 g_fieldCameraLoadDetour;
 patch::Detour32 g_sceneCameraDefaultsDetour;
 patch::Detour32 g_sceneCameraPerspectiveDetour;
 patch::Detour32 g_vfxCameraProjectionUpdateDetour;
-std::unique_ptr<patch::Transaction> g_minimapCallsPatch;
 FieldCameraLoadFn g_originalFieldCameraLoad{};
 SceneCameraDefaultsFn g_originalSceneCameraDefaults{};
 SceneCameraPerspectiveFn g_originalSceneCameraPerspective{};
@@ -125,6 +122,64 @@ int __fastcall VfxCameraProjectionUpdateHook(void* camera, void*) {
     return original(camera);
 }
 
+struct ResolutionBranch {
+    std::uint32_t address;
+    std::array<std::byte, 2> expected;
+};
+
+// The port only substitutes 1280x720 with the output size when both dimensions
+// differ. Removing these guards also handles width-only or height-only changes
+// without affecting native 1280x720.
+constexpr std::array<ResolutionBranch, 10> kResolutionBranches{{
+    {0xC2F9CDu, {std::byte{0x74}, std::byte{0x2A}}},
+    {0xC2F9DBu, {std::byte{0x74}, std::byte{0x1C}}},
+    {0xC2FF28u, {std::byte{0x74}, std::byte{0x24}}},
+    {0xC2FF37u, {std::byte{0x74}, std::byte{0x14}}},
+    {0xC328DCu, {std::byte{0x74}, std::byte{0x2A}}},
+    {0xC328E8u, {std::byte{0x74}, std::byte{0x1E}}},
+    {0xC329BCu, {std::byte{0x74}, std::byte{0x2A}}},
+    {0xC329C8u, {std::byte{0x74}, std::byte{0x1E}}},
+    {0xC32EACu, {std::byte{0x74}, std::byte{0x2A}}},
+    {0xC32EB8u, {std::byte{0x74}, std::byte{0x1E}}},
+}};
+constexpr std::array<std::byte, 2> kResolutionNops{
+    std::byte{0x90}, std::byte{0x90}};
+
+// Callers that check whether an override is active: change AND to OR while
+// still returning false at native 1280x720.
+constexpr std::array<ResolutionBranch, 2> kOverridePredicates{{
+    {0xC2F9AAu, {std::byte{0x74}, std::byte{0x0F}}},
+    {0xC2FAECu, {std::byte{0x74}, std::byte{0x34}}},
+}};
+constexpr std::array<std::byte, 2> kOverrideOrBranch{
+    std::byte{0x75}, std::byte{0x0C}};
+
+bool RegisterInternalResolutionPatches(patch::Transaction& transaction,
+                                       const ImageView& image) {
+    constexpr std::uint32_t kImageBase = 0x400000u;
+    for (const ResolutionBranch& branch : kResolutionBranches) {
+        const std::uint32_t rva = branch.address - kImageBase;
+        const auto bytes = image.At(rva, branch.expected.size());
+        if (!bytes ||
+            std::memcmp(bytes->data(), branch.expected.data(),
+                        branch.expected.size()) != 0 ||
+            !transaction.Add(rva, branch.expected, kResolutionNops)) {
+            return false;
+        }
+    }
+    for (const ResolutionBranch& branch : kOverridePredicates) {
+        const std::uint32_t rva = branch.address - kImageBase;
+        const auto bytes = image.At(rva, branch.expected.size());
+        if (!bytes ||
+            std::memcmp(bytes->data(), branch.expected.data(),
+                        branch.expected.size()) != 0 ||
+            !transaction.Add(rva, branch.expected, kOverrideOrBranch)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 BOOL CALLBACK InitializeOnce(PINIT_ONCE, PVOID, PVOID*) {
     if (CurrentProfile().title != Title::FinalFantasyXIII2 ||
         !Supports(Capability::ArbitraryAspectRatio)) {
@@ -169,25 +224,24 @@ BOOL CALLBACK InitializeOnce(PINIT_ONCE, PVOID, PVOID*) {
     }
 
     xiii2_ui::gui_aspect::Prepare(*image);
-    auto minimapCallsPatch = std::make_unique<patch::Transaction>(
+    patch::Transaction minimapCallsPatch(
         "ff13-2-minimap-camera",
         std::span<std::byte>(const_cast<std::byte*>(image->Bytes().data()),
                              image->Bytes().size()),
         patch::registry::Kind::Detour);
     if (!xiii2_ui::gui_aspect::RegisterMinimapAspectCalls(
-            *minimapCallsPatch, *image)) {
+            minimapCallsPatch, *image)) {
         LogWarning("XIII-2 aspect ratio correction disabled: invalid minimap aspect contract");
         xiii2_ui::gui_aspect::ResetPreparedState();
         return TRUE;
     }
     if (!xiii2_ui::gui_aspect::RegisterMinimapMatrixCall(
-            *minimapCallsPatch, *image)) {
+            minimapCallsPatch, *image)) {
         LogWarning("XIII-2 aspect ratio correction disabled: invalid minimap matrix contract");
         xiii2_ui::gui_aspect::ResetPreparedState();
         return TRUE;
     }
-    if (!xiii2_internal_resolution::RegisterPatches(
-            *minimapCallsPatch, *image)) {
+    if (!RegisterInternalResolutionPatches(minimapCallsPatch, *image)) {
         LogWarning("XIII-2 aspect ratio correction disabled: invalid internal resolution contract");
         xiii2_ui::gui_aspect::ResetPreparedState();
         return TRUE;
@@ -240,7 +294,7 @@ BOOL CALLBACK InitializeOnce(PINIT_ONCE, PVOID, PVOID*) {
         return TRUE;
     }
 
-    const auto minimapStatus = minimapCallsPatch->Apply();
+    const auto minimapStatus = minimapCallsPatch.Apply();
     if (minimapStatus != patch::ApplyStatus::Applied &&
         minimapStatus != patch::ApplyStatus::AlreadyApplied) {
         revertHooks();
@@ -250,32 +304,34 @@ BOOL CALLBACK InitializeOnce(PINIT_ONCE, PVOID, PVOID*) {
     }
 
     if (!xiii2_movie_aspect::ApplyPrimitivePatch(*image)) {
-        minimapCallsPatch->Revert();
+        minimapCallsPatch.Revert();
         revertHooks();
         LogWarning("XIII-2 aspect ratio correction disabled: prerender patch failed");
         return TRUE;
     }
 
     if (!xiii2_movie_aspect::ApplyCompositePatch(*image)) {
-        minimapCallsPatch->Revert();
+        minimapCallsPatch.Revert();
         revertHooks();
         LogWarning("XIII-2 aspect ratio correction disabled: final composite patch failed");
         return TRUE;
     }
 
-    g_minimapCallsPatch = std::move(minimapCallsPatch);
     xiii2_ui::map_alert_vfx::Install(*image);
     return TRUE;
 }
 
 } // namespace
 
+volatile long g_minimapDrawActive = 0;
+
 MinimapClipCorrection CurrentMinimapClipCorrection() {
     return xiii2_ui::gui_aspect::CurrentMinimapClipCorrection();
 }
 
-void Initialize() {
+bool Initialize() {
     InitOnceExecuteOnce(&g_initializeOnce, &InitializeOnce, nullptr, nullptr);
+    return g_fieldCameraLoadDetour.IsInstalled();
 }
 
 } // namespace novafix::game::xiii2_aspect_ratio

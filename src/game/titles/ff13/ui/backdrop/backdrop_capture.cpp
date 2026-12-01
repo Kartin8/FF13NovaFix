@@ -1,13 +1,14 @@
 #include "game/titles/ff13/ui/backdrop/backdrop_capture.h"
 
-#include "display/aspect_runtime.h"
+#include "display/aspect_ratio.h"
 #include "game/core/image_view.h"
-#include "game/titles/ff13/camera/aspect_ratio_internal.h"
-#include "game/titles/ff13/ui/backdrop/backdrop_geometry.h"
+#include "game/titles/ff13/camera/aspect_ratio.h"
 #include "patch/relative_branch.h"
 #include "patch/transaction.h"
 
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -47,15 +48,47 @@ using GuiAllocateFn = void* (__thiscall*)(void*, int, int);
 GuiAllocateFn g_guiAllocate{};
 void* g_guiFlush{};
 
-struct CaptureVertex {
+enum class BackdropMapping { CoverArt, CapturedViewport };
+
+struct GuiQuadVertex {
     float x;
     float y;
     std::array<std::byte, 24> remaining;
 };
-static_assert(sizeof(CaptureVertex) == 32u);
-thread_local CaptureVertex* g_captureVertices{};
+static_assert(sizeof(GuiQuadVertex) == 32u);
+
+bool FitBackdropQuad(std::span<GuiQuadVertex, 4> vertices,
+                     const display::AspectRatio& aspect,
+                     BackdropMapping mapping) {
+    if (!aspect.valid || !aspect.correctionRequired ||
+        !std::isfinite(aspect.safeScaleX) ||
+        !std::isfinite(aspect.safeScaleY) ||
+        aspect.safeScaleX <= 0.0f || aspect.safeScaleY <= 0.0f) return false;
+
+    float scaleX = 1.0f / aspect.safeScaleX;
+    float scaleY = 1.0f / aspect.safeScaleY;
+    if (mapping == BackdropMapping::CoverArt) {
+        scaleX = scaleY = std::max(scaleX, scaleY);
+    }
+    std::array<std::array<float, 2>, 4> positions{};
+    for (std::size_t index = 0; index != vertices.size(); ++index) {
+        positions[index] = {
+            640.0f + (vertices[index].x - 640.0f) * scaleX,
+            360.0f + (vertices[index].y - 360.0f) * scaleY,
+        };
+        if (!std::isfinite(positions[index][0]) ||
+            !std::isfinite(positions[index][1])) return false;
+    }
+    for (std::size_t index = 0; index != vertices.size(); ++index) {
+        vertices[index].x = positions[index][0];
+        vertices[index].y = positions[index][1];
+    }
+    return true;
+}
+
+thread_local GuiQuadVertex* g_captureVertices{};
 struct PendingBackdropQuad {
-    BackdropVertex* vertices{};
+    GuiQuadVertex* vertices{};
     void* renderer{};
     BackdropMapping mapping{};
 };
@@ -79,12 +112,12 @@ void* __fastcall CaptureAllocateHook(void* renderer, void*, int primitive,
     void* vertices = g_guiAllocate(renderer, primitive, count);
     g_captureVertices = primitive == 6 && count == 4 &&
                             ff13_aspect_ratio::g_guiDrawDepth != 0u
-        ? static_cast<CaptureVertex*>(vertices) : nullptr;
+        ? static_cast<GuiQuadVertex*>(vertices) : nullptr;
     return vertices;
 }
 
 void __cdecl CorrectCaptureQuad() {
-    CaptureVertex* vertices = g_captureVertices;
+    GuiQuadVertex* vertices = g_captureVertices;
     g_captureVertices = nullptr;
     const auto aspect = display::CurrentAspectRatio();
     if (!vertices || !aspect.valid || !aspect.correctionRequired) return;
@@ -114,7 +147,7 @@ void* AllocateBackdropQuad(void* renderer, int primitive, int count,
     if (ff13_aspect_ratio::g_guiDrawDepth != 0u &&
         primitive == 6 && count == 4 && vertices) {
         g_backdropQuad = {
-            static_cast<BackdropVertex*>(vertices), renderer, mapping};
+            static_cast<GuiQuadVertex*>(vertices), renderer, mapping};
     }
     return vertices;
 }
@@ -137,7 +170,7 @@ void __cdecl CorrectBackdropQuad(void* renderer) {
     if (!pending.vertices || pending.renderer != renderer ||
         ff13_aspect_ratio::g_guiDrawDepth == 0u) return;
     FitBackdropQuad(
-        std::span<BackdropVertex, 4>(pending.vertices, 4),
+        std::span<GuiQuadVertex, 4>(pending.vertices, 4),
         display::CurrentAspectRatio(), pending.mapping);
 }
 

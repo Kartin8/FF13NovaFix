@@ -1,6 +1,6 @@
 #include "game/titles/ff13/rendering/composition_aspect.h"
 
-#include "display/aspect_runtime.h"
+#include "display/aspect_ratio.h"
 #include "game/core/image_view.h"
 #include "patch/relative_branch.h"
 #include "patch/transaction.h"

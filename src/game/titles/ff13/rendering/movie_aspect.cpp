@@ -1,7 +1,6 @@
 #include "game/titles/ff13/rendering/movie_aspect.h"
 
 #include "display/aspect_ratio.h"
-#include "display/aspect_runtime.h"
 #include "game/core/image_view.h"
 #include "patch/detour32.h"
 #include "patch/relative_branch.h"

@@ -2,6 +2,6 @@
 
 namespace novafix::game::lr_schemata_rename {
 
-void Initialize();
+bool Initialize();
 
 } // namespace novafix::game::lr_schemata_rename

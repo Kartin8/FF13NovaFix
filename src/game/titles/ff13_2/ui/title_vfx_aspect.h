@@ -1,6 +1,6 @@
 #pragma once
 
-namespace novafix {
+namespace novafix::game {
 class ImageView;
 }
 

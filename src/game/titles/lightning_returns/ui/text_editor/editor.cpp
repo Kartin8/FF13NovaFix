@@ -3,12 +3,13 @@
 #include "diagnostics/log.h"
 #include "d3d9/backend.h"
 #include "compat/platform.h"
+#include "game/core/game_profile.h"
+#include "game/core/image_view.h"
 #include "game/steam/steam_keyboard.h"
+#include "game/titles/lightning_returns/snapshot/message_editor_redirect.h"
 #include "game/titles/lightning_returns/ui/prompt_mode_manager.h"
-#include "game/titles/lightning_returns/ui/text_editor/native_api.h"
 #include "game/titles/lightning_returns/ui/text_editor/game_text_converter.h"
 #include "game/titles/lightning_returns/ui/text_editor/input_handler.h"
-#include "game/titles/lightning_returns/ui/text_editor/session_context.h"
 #include "game/titles/lightning_returns/ui/text_editor/message_window_adapter.h"
 #include "input/win32_input.h"
 
@@ -20,6 +21,15 @@
 namespace novafix::game::lr_text_editor {
 namespace {
 
+constexpr std::uint32_t kGameTextToWideRva = 0x003BE260u;
+constexpr std::uint32_t kCreateSystemMessageRva = 0x003C1500u;
+constexpr std::uint32_t kSetGuiLayerRva = 0x0044D540u;
+constexpr std::uint32_t kGameLanguageRva = 0x00353E00u;
+constexpr std::uint32_t kGameWideToTextRva = 0x003BE2C0u;
+constexpr std::uint32_t kGameStringAssignRva = 0x003BAF00u;
+constexpr std::uint32_t kTextLabelWrapperRva = 0x004849C0u;
+
+INIT_ONCE g_initializeOnce = INIT_ONCE_STATIC_INIT;
 SRWLOCK g_apiLock = SRWLOCK_INIT;
 NativeApi g_api{};
 std::mutex g_stateMutex;
@@ -28,6 +38,55 @@ bool g_opening{};
 std::atomic_bool g_open{};
 std::atomic_bool g_resultReady{};
 thread_local unsigned g_backendRedirectDepth{};
+
+BOOL CALLBACK InitializeFeature(PINIT_ONCE, PVOID, PVOID*) {
+    if (CurrentProfile().title != Title::LightningReturns ||
+        !Supports(Capability::NativeTextEditor)) {
+        return TRUE;
+    }
+
+    const auto image = ImageView::FromModule(GetModuleHandleW(nullptr));
+    if (!image) {
+        LogWarning("LR native text editor disabled: invalid executable image");
+        return TRUE;
+    }
+
+    const auto gameTextToWide = image->At(kGameTextToWideRva, 1u);
+    const auto createSystemMessage = image->At(kCreateSystemMessageRva, 1u);
+    const auto setGuiLayer = image->At(kSetGuiLayerRva, 1u);
+    const auto gameLanguage = image->At(kGameLanguageRva, 1u);
+    const auto gameWideToText = image->At(kGameWideToTextRva, 1u);
+    const auto gameStringAssign = image->At(kGameStringAssignRva, 1u);
+    const auto textLabelWrapper = image->At(kTextLabelWrapperRva, 1u);
+    if (!gameTextToWide || !createSystemMessage || !setGuiLayer ||
+        !gameLanguage || !gameWideToText || !gameStringAssign ||
+        !textLabelWrapper) {
+        LogWarning("LR native text editor disabled: native contracts unavailable");
+        return TRUE;
+    }
+
+    Configure({
+        reinterpret_cast<GameTextToWideFn>(
+            const_cast<std::byte*>(gameTextToWide->data())),
+        reinterpret_cast<CreateSystemMessageFn>(
+            const_cast<std::byte*>(createSystemMessage->data())),
+        reinterpret_cast<SetGuiLayerFn>(
+            const_cast<std::byte*>(setGuiLayer->data())),
+        reinterpret_cast<GameLanguageFn>(
+            const_cast<std::byte*>(gameLanguage->data())),
+        reinterpret_cast<GameWideToTextFn>(
+            const_cast<std::byte*>(gameWideToText->data())),
+        reinterpret_cast<GameStringAssignFn>(
+            const_cast<std::byte*>(gameStringAssign->data())),
+        reinterpret_cast<TextLabelWrapperFn>(
+            const_cast<std::byte*>(textLabelWrapper->data())),
+    });
+
+    // Best-effort: redirect the shared White OSK backend so Chocobo rename
+    // and Snapshot compose work independently of the Snapshot mode controller.
+    (void)lr_snapshot_message_editor::InstallOskBackend(*image);
+    return TRUE;
+}
 
 NativeApi Api() {
     AcquireSRWLockShared(&g_apiLock);
@@ -88,7 +147,13 @@ bool Open(
 
     {
         std::scoped_lock lock(g_stateMutex);
-        if (g_state.open || g_state.resultReady || g_opening) return false;
+        if (g_state.open || g_opening) return false;
+        if (g_state.resultReady) {
+            // Evict any orphaned unconsumed result from a closed menu so a
+            // missed TakeResult() cannot permanently lock out all LR editors.
+            g_state = {};
+            g_resultReady.store(false, std::memory_order_release);
+        }
         g_opening = true;
     }
 
@@ -127,6 +192,11 @@ bool Open(
 }
 
 } // namespace
+
+bool Initialize() {
+    InitOnceExecuteOnce(&g_initializeOnce, &InitializeFeature, nullptr, nullptr);
+    return Available();
+}
 
 void Configure(const NativeApi& api) {
     AcquireSRWLockExclusive(&g_apiLock);

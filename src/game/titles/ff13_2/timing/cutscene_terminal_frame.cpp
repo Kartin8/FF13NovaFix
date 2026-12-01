@@ -28,7 +28,6 @@ constexpr std::uint32_t kWhiteFadeEnterRva = 0x00551F00u;
 constexpr std::uint32_t kWhiteAllClipFadeEnterRva = 0x00550180u;
 constexpr std::uint32_t kFadeScreenEnterRva = 0x008C6E40u;
 constexpr std::uint32_t kSecurityCookieRva = 0x01FA90DCu;
-constexpr std::uint32_t kSchedulerCursorOffset = 0x98u;
 constexpr float kMaximumFrameMilliseconds = 31.0f;
 constexpr std::int32_t kAuthoredCutQuantum = 10000;
 constexpr std::int32_t kReferenceStep = 10010;
@@ -87,8 +86,7 @@ std::int32_t AdjustMotionEnd(std::int32_t start, std::int32_t end) {
 }
 
 bool EndpointInLookahead(std::int64_t remaining, std::int32_t) {
-    return remaining > 0 && remaining <= kLookahead &&
-        remaining <= (std::numeric_limits<std::int32_t>::max)();
+    return remaining > 0 && remaining <= kLookahead;
 }
 
 bool IsHighRefresh(float frameMilliseconds, std::int32_t) {
@@ -120,7 +118,6 @@ Contract BuildContract() {
     contract.effectClipVtableRva = kEffectClipVtableRva;
     contract.cameraClipVtableRvas = kCameraClipVtableRvas;
     contract.motionClipVtableRvas = kMotionClipVtableRvas;
-    contract.schedulerCursorOffset = kSchedulerCursorOffset;
     contract.authoredBlendVtableRvas = kAuthoredBlendVtableRvas;
     contract.screenEnvBlendEnter = {
         kSharedBlendEnterRva, Bytes(kSharedBlendEnterPrefix)};
@@ -140,8 +137,10 @@ Contract BuildContract() {
     return contract;
 }
 
+bool g_installed{};
+
 BOOL CALLBACK Initialize(PINIT_ONCE, PVOID, PVOID*) {
-    cutscene_terminal_frame::runtime::Install(BuildContract());
+    g_installed = cutscene_terminal_frame::runtime::Install(BuildContract());
     return TRUE;
 }
 
@@ -149,8 +148,9 @@ INIT_ONCE g_initializeOnce = INIT_ONCE_STATIC_INIT;
 
 } // namespace
 
-void Pump() {
+bool Initialize() {
     InitOnceExecuteOnce(&g_initializeOnce, &Initialize, nullptr, nullptr);
+    return g_installed;
 }
 
 } // namespace novafix::game::xiii2_cutscene_terminal_frame

@@ -1,15 +1,13 @@
 #include "game/titles/ff13/ui/menu/menu_aspect.h"
 
-#include "display/aspect_runtime.h"
+#include "display/aspect_ratio.h"
 #include "game/core/image_view.h"
-#include "game/titles/ff13/ui/menu/menu_column_layout.h"
-#include "game/titles/ff13/ui/menu/menu_chrome.h"
-#include "game/titles/ff13/ui/menu/menu_contract.h"
-#include "game/titles/ff13/ui/menu/menu_list_clip.h"
-#include "game/titles/ff13/ui/menu/menu_layout.h"
 #include "game/titles/ff13/ui/battle_hud_layout.h"
+#include "game/titles/ff13/ui/ff13_gui.h"
+#include "game/titles/ff13/ui/menu/menu_chrome.h"
+#include "game/titles/ff13/ui/menu/menu_layout.h"
+#include "game/titles/ff13/ui/menu/menu_list_clip.h"
 #include "patch/detour32.h"
-#include "patch/memory_access.h"
 
 #include <windows.h>
 
@@ -21,22 +19,13 @@
 namespace novafix::game::ff13_ui::menu_aspect {
 namespace {
 
-using menu_contract::kNodeParentOffset;
-
-constexpr std::uint32_t kMainMenuProductVtableRva =
-    0x11549A8u - 0x400000u;
-constexpr std::uint32_t kPartyStatusStripVtableRva =
-    0x119F010u - 0x400000u;
-constexpr std::uint32_t kPartyStatusStripDrawRva =
-    0xA637D0u - 0x400000u;
-constexpr std::uint32_t kListCursorRva = 0xA53AC0u - 0x400000u;
-constexpr std::uint32_t kEquipmentCursorRva = 0xA49DE0u - 0x400000u;
-constexpr std::uint32_t kAccessoryCursorRva = 0xA4EA40u - 0x400000u;
-constexpr std::uint32_t kEnemyCategoryCursorRva = 0xA509E0u - 0x400000u;
-constexpr std::uint32_t kArticleCursorRva = 0x95ACA0u - 0x400000u;
-constexpr std::size_t kPartyStatusRootOffset = 0x90u;
-constexpr std::size_t kResourceIdOffset = 0xC0u;
-constexpr std::size_t kNodeOwnerOffset = 0xC8u;
+constexpr std::uint32_t kPartyStatusStripDrawRva = Rva(0xA637D0u);
+constexpr std::uint32_t kListCursorRva           = Rva(0xA53AC0u);
+constexpr std::uint32_t kEquipmentCursorRva      = Rva(0xA49DE0u);
+constexpr std::uint32_t kAccessoryCursorRva      = Rva(0xA4EA40u);
+constexpr std::uint32_t kEnemyCategoryCursorRva  = Rva(0xA509E0u);
+constexpr std::uint32_t kArticleCursorRva        = Rva(0x95ACA0u);
+constexpr std::size_t kPartyStatusRootOffset     = 0x90u;
 constexpr std::array<std::byte, 12> kPartyStatusStripDrawPrefix{
     std::byte{0x55}, std::byte{0x8B}, std::byte{0xEC}, std::byte{0x83},
     std::byte{0xE4}, std::byte{0xF0}, std::byte{0x81}, std::byte{0xEC},
@@ -78,85 +67,51 @@ CursorPositionFn g_enemyCategoryCursor{};
 CursorPositionFn g_articleCursor{};
 PartyStatusStripDrawFn g_partyStatusStripDraw{};
 std::uintptr_t g_imageBase{};
-template <typename T>
-T& Field(void* object, std::size_t offset) {
-    return *reinterpret_cast<T*>(static_cast<std::byte*>(object) + offset);
-}
-void* __fastcall ListCursorHook(void* widget, void*, float* position) {
-    void* result = g_listCursor(widget, position);
+
+template <CursorPositionFn* Original>
+void* __fastcall LocalCursorHook(void* widget, void*, float* position) {
+    void* result = (*Original)(widget, position);
     menu_layout::CorrectLocalCursor(widget, position);
     return result;
 }
 
-void* __fastcall EquipmentCursorHook(void* widget, void*, float* position) {
-    void* result = g_equipmentCursor(widget, position);
-    menu_layout::CorrectLocalCursor(widget, position);
-    return result;
-}
-
-void* __fastcall AccessoryCursorHook(void* widget, void*, float* position) {
-    void* result = g_accessoryCursor(widget, position);
-    menu_layout::CorrectLocalCursor(widget, position);
-    return result;
-}
-
-void* __fastcall EnemyCategoryCursorHook(void* widget, void*, float* position) {
-    void* result = g_enemyCategoryCursor(widget, position);
-    menu_layout::CorrectLocalCursor(widget, position);
-    return result;
-}
-
-void* __fastcall ArticleCursorHook(void* product, void*, float* position) {
-    void* result = g_articleCursor(product, position);
-    if (position && position[3] != 0.0f &&
-        Field<std::uint8_t>(product, 0x3Au) != 5u &&
-        menu_layout::HasColumnProfile(product)) {
-        position[0] += ff13_ui::HorizontalColumnOffset(
-            display::CurrentAspectRatio(), ff13_ui::ColumnSide::Right);
+void* __fastcall ArticleCursorHook(void* productPtr, void*, float* position) {
+    void* result = g_articleCursor(productPtr, position);
+    const auto* const product = static_cast<const GuiProduct*>(productPtr);
+    if (product && position && position[3] != 0.0f &&
+        product->state != 5u && menu_layout::HasColumnProfile(productPtr)) {
+        position[0] += HorizontalColumnOffset(
+            display::CurrentAspectRatio(), ColumnSide::Right);
     }
     return result;
 }
 
 void __fastcall PartyStatusStripDrawHook(
-    void* node, void*, const float* matrix) {
+    void* nodePtr, void*, const float* matrix) {
     const auto aspect = display::CurrentAspectRatio();
-    if (!aspect.valid || aspect.safeScaleX >= 1.0f) {
-        g_partyStatusStripDraw(node, matrix);
+    const auto* const node = static_cast<const GuiNode*>(nodePtr);
+    if (!aspect.valid || aspect.safeScaleX >= 1.0f || !node || matrix ||
+        node->resourceId != 907 ||
+        VtableRva(node, g_imageBase) != kSharedOverlayVtableRva) {
+        g_partyStatusStripDraw(nodePtr, matrix);
         return;
     }
-    if (!node || matrix || Field<int>(node, kResourceIdOffset) != 907 ||
-        reinterpret_cast<std::uintptr_t>(Field<void*>(node, 0u)) !=
-            g_imageBase + kPartyStatusStripVtableRva) {
-        g_partyStatusStripDraw(node, matrix);
-        return;
-    }
-    void* owner = Field<void*>(node, kNodeOwnerOffset);
-    if (!owner || !patch::memory::IsReadable(
-            owner, kPartyStatusRootOffset + sizeof(void*)) ||
-        reinterpret_cast<std::uintptr_t>(Field<void*>(owner, 0u)) !=
-            g_imageBase + kMainMenuProductVtableRva ||
-        Field<void*>(node, kNodeParentOffset) !=
-            Field<void*>(owner, kPartyStatusRootOffset)) {
-        g_partyStatusStripDraw(node, matrix);
+    void* const owner = node->owner;
+    if (!owner || VtableRva(owner, g_imageBase) != kMainMenuProductVtableRva ||
+        node->parent != Field<GuiNode*>(owner, kPartyStatusRootOffset)) {
+        g_partyStatusStripDraw(nodePtr, matrix);
         return;
     }
     // A637D0 treats a non-null override as two adjacent 4x4 blocks:
-    // node+0x18 and node+0x58. Preserve the second block verbatim.
+    // worldMatrix (+0x18) and secondaryMatrix (+0x58). Preserve the second block.
     std::array<float, 32> widened{};
-    std::memcpy(widened.data(),
-                static_cast<std::byte*>(node) + 0x18u,
-                sizeof(widened));
+    std::memcpy(widened.data(), node->worldMatrix, sizeof(widened));
     const float widthScale = 1.0f / aspect.safeScaleX;
     for (const std::size_t index : {0u, 4u, 8u}) {
         widened[index] *= widthScale;
     }
     widened[12] = 640.0f + (widened[12] - 640.0f) * widthScale;
-    g_partyStatusStripDraw(node, widened.data());
-}
-
-void* Target(const ImageView& image, std::uint32_t rva) {
-    const auto range = image.At(rva, 1u);
-    return range ? const_cast<std::byte*>(range->data()) : nullptr;
+    g_partyStatusStripDraw(nodePtr, widened.data());
 }
 
 } // namespace
@@ -189,20 +144,23 @@ bool InstallDetours(const ImageView& image) {
         battle_hud_layout::InstallDetour(image) &&
         g_listCursorDetour.Install(
             "ff13-list-cursor-anchor", Target(image, kListCursorRva),
-            reinterpret_cast<void*>(&ListCursorHook), kListCursorPrefix,
+            reinterpret_cast<void*>(&LocalCursorHook<&g_listCursor>),
+            kListCursorPrefix,
             reinterpret_cast<void**>(&g_listCursor)) &&
         g_equipmentCursorDetour.Install(
             "ff13-equipment-cursor-anchor", Target(image, kEquipmentCursorRva),
-            reinterpret_cast<void*>(&EquipmentCursorHook), kEquipmentCursorPrefix,
+            reinterpret_cast<void*>(&LocalCursorHook<&g_equipmentCursor>),
+            kEquipmentCursorPrefix,
             reinterpret_cast<void**>(&g_equipmentCursor)) &&
         g_accessoryCursorDetour.Install(
             "ff13-accessory-cursor-anchor", Target(image, kAccessoryCursorRva),
-            reinterpret_cast<void*>(&AccessoryCursorHook), kAccessoryCursorPrefix,
+            reinterpret_cast<void*>(&LocalCursorHook<&g_accessoryCursor>),
+            kAccessoryCursorPrefix,
             reinterpret_cast<void**>(&g_accessoryCursor)) &&
         g_enemyCategoryCursorDetour.Install(
             "ff13-enemy-category-cursor-anchor",
             Target(image, kEnemyCategoryCursorRva),
-            reinterpret_cast<void*>(&EnemyCategoryCursorHook),
+            reinterpret_cast<void*>(&LocalCursorHook<&g_enemyCategoryCursor>),
             kEnemyCategoryCursorPrefix,
             reinterpret_cast<void**>(&g_enemyCategoryCursor)) &&
         g_articleCursorDetour.Install(

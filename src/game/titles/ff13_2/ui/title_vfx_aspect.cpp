@@ -1,9 +1,8 @@
 #include "game/titles/ff13_2/ui/title_vfx_aspect.h"
 
-#include "display/aspect_runtime.h"
+#include "display/aspect_ratio.h"
 #include "game/core/image_view.h"
 #include "patch/detour32.h"
-#include "patch/memory_access.h"
 
 #include <windows.h>
 
@@ -52,12 +51,10 @@ int ActiveTitleMode() {
     if (!g_imageBase) return 0;
     auto** const slot = reinterpret_cast<void**>(
         g_imageBase + kGuiManagerGlobalRva);
-    if (!patch::memory::IsReadable(slot, sizeof(*slot))) return 0;
     void* const manager = *slot;
-    if (!manager || !patch::memory::IsReadable(manager, 1000u)) return 0;
+    if (!manager) return 0;
     void* product = Field<void*>(manager, 996u);
     for (unsigned count = 0; product && count < 128u; ++count) {
-        if (!patch::memory::IsReadable(product, 400u)) break;
         if (Field<void*>(product, 0u) ==
             g_imageBase + kTitleVisualVtableRva) {
             const int mode = Field<int>(product, 388u);

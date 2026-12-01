@@ -11,11 +11,14 @@
 #include "game/titles/ff13_2/camera/chocobo_race.h"
 #include "game/titles/ff13_2/camera/scene_a_bahamut.h"
 #include "game/titles/ff13_2/rendering/hud_sampling.h"
+#include "game/titles/ff13_2/rendering/simd_math_opt.h"
+#include "game/titles/ff13_2/rendering/stream_binding_opt.h"
 #include "game/titles/ff13_2/rendering/shadows/fixed_depth.h"
 #include "game/titles/ff13_2/rendering/shadows/optimization.h"
 #include "game/titles/ff13_2/resources/budget.h"
 #include "game/titles/ff13_2/resources/unwrap.h"
 #include "game/titles/ff13_2/timing/cutscene_terminal_frame.h"
+#include "game/titles/ff13_2/timing/fast_mutex.h"
 #include "game/titles/ff13_2/timing/frame_pacing_runtime.h"
 #include "game/titles/ff13_2/ui/main_menu_frame.h"
 #include "game/titles/ff13_2/ui/battle_hud_layout.h"
@@ -48,7 +51,9 @@ constexpr CapabilityMask kCapabilities =
     CapabilityBit(Capability::ShaderCorrection) |
     CapabilityBit(Capability::MemorySafety) |
     CapabilityBit(Capability::HighResolutionHudSampling) |
-    CapabilityBit(Capability::ArbitraryAspectRatio);
+    CapabilityBit(Capability::ArbitraryAspectRatio) |
+    CapabilityBit(Capability::PerformanceOptimization) |
+    CapabilityBit(Capability::NativeNotifications);
 
 constexpr std::array<BuildDescriptor, 2> kBuilds{{
     {
@@ -69,7 +74,7 @@ constexpr std::array<BuildDescriptor, 2> kBuilds{{
     },
 }};
 
-constexpr std::array<FeatureDescriptor, 22> kFeatures{{
+constexpr std::array<FeatureDescriptor, 25> kFeatures{{
     {"arbitrary-aspect-ratio", Capability::ArbitraryAspectRatio,
      &xiii2_aspect_ratio::Initialize, nullptr, nullptr},
     {"shared-main-menu-wide-frame", Capability::ArbitraryAspectRatio,
@@ -98,14 +103,14 @@ constexpr std::array<FeatureDescriptor, 22> kFeatures{{
     {"resource-frame-budget", Capability::FramePacing,
      &xiii2_resource_budget::Initialize, &xiii2_resource_budget::Pump, nullptr},
     {"dynamic-prompts", Capability::DynamicPrompts,
-     &xiii2_prompts::Pump, nullptr, nullptr},
+     &xiii2_prompts::Initialize, nullptr, nullptr},
     {"high-resolution-hud-sampling", Capability::HighResolutionHudSampling,
      &xiii2_hud_sampling::Install, nullptr, nullptr},
     {"shadow-fixed-depth", Capability::ShaderCorrection,
-     &xiii2_shadow_fixed_depth::Pump, nullptr, nullptr,
+     &xiii2_shadow_fixed_depth::Initialize, nullptr, nullptr,
      &xiii2_shadow_fixed_depth::Available},
     {"combined-shadow-optimization", Capability::ShaderCorrection,
-     &xiii2_shadow_optimization::Pump,
+     &xiii2_shadow_optimization::Initialize,
      &xiii2_shadow_optimization::Pump, nullptr,
      &xiii2_shadow_optimization::InstallationViable},
     {"controller-hotplug", Capability::ControllerHotplug,
@@ -117,15 +122,21 @@ constexpr std::array<FeatureDescriptor, 22> kFeatures{{
      &controller_vibration::Initialize,
      &controller_vibration::Pump,
      &controller_vibration::NotifyDeviceTopologyChanged},
-    {"graceful-shutdown", Capability::GracefulShutdown, &shutdown::Pump,
+    {"graceful-shutdown", Capability::GracefulShutdown, &shutdown::Initialize,
      nullptr, nullptr},
     {"steam-cloud-safety", Capability::SteamCloudSafety,
      &steam_cloud::InstallEarly, &steam_cloud::Pump, nullptr,
      &steam_cloud::InstallationViable},
     {"d3d9-resource-unwrap", Capability::MemorySafety,
-     &xiii2_resource_unwrap::Pump, nullptr, nullptr},
+     &xiii2_resource_unwrap::Initialize, nullptr, nullptr},
     {"cutscene-terminal-frame-fix", Capability::FramePacing,
-     &xiii2_cutscene_terminal_frame::Pump, nullptr, nullptr},
+     &xiii2_cutscene_terminal_frame::Initialize, nullptr, nullptr},
+    {"stream-binding-opt", Capability::PerformanceOptimization,
+     &xiii2_stream_binding_opt::Initialize, nullptr, nullptr},
+    {"simd-math-opt", Capability::PerformanceOptimization,
+     &xiii2_simd_math_opt::Initialize, nullptr, nullptr},
+    {"fast-mutex", Capability::PerformanceOptimization,
+     &xiii2_fast_mutex::Initialize, nullptr, nullptr},
 }};
 
 } // namespace

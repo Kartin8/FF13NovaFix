@@ -3,14 +3,18 @@
 #include "diagnostics/log.h"
 #include "compat/addons/plugin_controls.h"
 #include "game/core/game_profile.h"
+#include "overlay/overlay.h"
 
 #include <windows.h>
+#include <commctrl.h>
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace novafix::game::lr_native_menu {
@@ -19,13 +23,16 @@ namespace {
 constexpr UINT kFirstAddonCommand = 0xD000u;
 constexpr UINT kLastAddonCommand = 0xDFFDu;
 constexpr UINT kAddonParentCommand = 0xDFFEu;
+constexpr UINT_PTR kAddonSubclassId = 0x4E464D31u; // 'NFM1'
 
+SRWLOCK g_menuLock = SRWLOCK_INIT;
 HMENU g_rootMenu{};
 HMENU g_addonMenu{};
 HWND g_hookedWindow{};
-WNDPROC g_originalWindowProc{};
 HWND g_lastHookFailureWindow{};
-DWORD g_lastHookFailureError{};
+std::atomic_bool g_hasAddonMenu{false};
+std::atomic_bool g_patchPending{false};
+std::atomic<HWND> g_pendingWindow{};
 
 struct AddonCommand {
     UINT id{};
@@ -226,7 +233,8 @@ bool InsertAddonItem(HMENU owner, UINT position, const std::wstring& label,
 void AddAddonMenuItems(
     HMENU pluginMenu, const compat::plugin_controls::Plugin& plugin,
     size_t pluginIndex, const compat::plugin_controls::NativeMenu& menu,
-    size_t menuIndex, UINT& nextCommand) {
+    size_t menuIndex, UINT& nextCommand,
+    std::vector<AddonCommand>& outCommands) {
     std::vector<HMENU> submenuByItem(menu.items.size(), nullptr);
     for (size_t itemIndex = 0; itemIndex < menu.items.size(); ++itemIndex) {
         const auto& source = menu.items[itemIndex];
@@ -269,19 +277,21 @@ void AddAddonMenuItems(
                 : MFT_STRING;
         if (InsertAddonItem(owner, position, label, state, type,
                             nextCommand, nullptr)) {
-            g_addonCommands.push_back({nextCommand, owner, pluginIndex,
-                                       menuIndex, itemIndex});
+            outCommands.push_back({nextCommand, owner, pluginIndex,
+                                   menuIndex, itemIndex});
             ++nextCommand;
         }
     }
 }
 
-bool AddAddonMenus(HMENU root) {
+bool BuildAddonMenus(HMENU root, HMENU& outAddonMenu,
+                     std::vector<AddonCommand>& outCommands) {
+    outAddonMenu = nullptr;
+    outCommands.clear();
     if (!root || !HasNativeAddonMenus()) return true;
     HMENU master = CreatePopupMenu();
     if (!master) return false;
 
-    g_addonCommands.clear();
     UINT nextCommand = kFirstAddonCommand;
     const auto& plugins = compat::plugin_controls::CurrentPlugins();
     for (size_t pluginIndex = 0; pluginIndex < plugins.size(); ++pluginIndex) {
@@ -292,7 +302,7 @@ bool AddAddonMenus(HMENU root) {
             HMENU pluginMenu = CreatePopupMenu();
             if (!pluginMenu) continue;
             AddAddonMenuItems(pluginMenu, plugin, pluginIndex, menu,
-                              menuIndex, nextCommand);
+                              menuIndex, nextCommand, outCommands);
 
             MENUITEMINFOW parent{};
             parent.cbSize = sizeof(parent);
@@ -317,16 +327,21 @@ bool AddAddonMenus(HMENU root) {
     const UINT position = static_cast<UINT>(GetMenuItemCount(root));
     if (!InsertMenuItemW(root, position, TRUE, &parent)) {
         DestroyMenu(master);
-        g_addonCommands.clear();
+        outCommands.clear();
         return false;
     }
-    g_addonMenu = master;
+    outAddonMenu = master;
     return true;
 }
 
 void RefreshAddonChecks() {
+    std::vector<AddonCommand> commands;
+    AcquireSRWLockShared(&g_menuLock);
+    commands = g_addonCommands;
+    ReleaseSRWLockShared(&g_menuLock);
+
     const auto& plugins = compat::plugin_controls::CurrentPlugins();
-    for (const AddonCommand& command : g_addonCommands) {
+    for (const AddonCommand& command : commands) {
         if (command.pluginIndex >= plugins.size()) continue;
         const auto& plugin = plugins[command.pluginIndex];
         if (command.menuIndex >= plugin.nativeMenus.size()) continue;
@@ -343,17 +358,26 @@ void RefreshAddonChecks() {
 }
 
 bool ActivateAddonCommand(UINT id) {
-    const auto found = std::find_if(
-        g_addonCommands.begin(), g_addonCommands.end(),
-        [id](const AddonCommand& item) { return item.id == id; });
-    if (found == g_addonCommands.end()) return false;
+    AddonCommand matched{};
+    bool found = false;
+    AcquireSRWLockShared(&g_menuLock);
+    for (const AddonCommand& item : g_addonCommands) {
+        if (item.id == id) {
+            matched = item;
+            found = true;
+            break;
+        }
+    }
+    ReleaseSRWLockShared(&g_menuLock);
+    if (!found) return false;
+
     const auto& plugins = compat::plugin_controls::CurrentPlugins();
-    if (found->pluginIndex >= plugins.size()) return true;
-    const auto& plugin = plugins[found->pluginIndex];
-    if (found->menuIndex >= plugin.nativeMenus.size()) return true;
-    const auto& menu = plugin.nativeMenus[found->menuIndex];
-    if (found->itemIndex >= menu.items.size()) return true;
-    const auto& item = menu.items[found->itemIndex];
+    if (matched.pluginIndex >= plugins.size()) return true;
+    const auto& plugin = plugins[matched.pluginIndex];
+    if (matched.menuIndex >= plugin.nativeMenus.size()) return true;
+    const auto& menu = plugin.nativeMenus[matched.menuIndex];
+    if (matched.itemIndex >= menu.items.size()) return true;
+    const auto& item = menu.items[matched.itemIndex];
     uint32_t state = 0;
     if (compat::plugin_controls::ReadMenuState(plugin, item, &state) &&
         (state & NOVAFIX_PLUGIN_NATIVE_MENU_ENABLED)) {
@@ -363,83 +387,165 @@ bool ActivateAddonCommand(UINT id) {
     return true;
 }
 
-LRESULT CALLBACK AddonWindowProc(HWND window, UINT message, WPARAM wParam,
-                                 LPARAM lParam) {
-    if (message == WM_COMMAND && HIWORD(wParam) == 0 &&
-        ActivateAddonCommand(LOWORD(wParam))) {
-        return 0;
+LRESULT CALLBACK AddonSubclassProc(
+    HWND window, UINT message, WPARAM wParam, LPARAM lParam,
+    UINT_PTR subclassId, DWORD_PTR) {
+    if (message == WM_COMMAND && HIWORD(wParam) == 0) {
+        const UINT id = LOWORD(wParam);
+        if (id >= kFirstAddonCommand && id <= kLastAddonCommand &&
+            ActivateAddonCommand(id)) {
+            return 0;
+        }
+    } else if (message == WM_INITMENUPOPUP) {
+        if (g_hasAddonMenu.load(std::memory_order_acquire)) {
+            RefreshAddonChecks();
+        }
+    } else if (message == WM_NCDESTROY) {
+        RemoveWindowSubclass(window, &AddonSubclassProc, subclassId);
+        AcquireSRWLockExclusive(&g_menuLock);
+        if (window == g_hookedWindow) {
+            g_hookedWindow = nullptr;
+            g_rootMenu = nullptr;
+            g_addonMenu = nullptr;
+            g_addonCommands.clear();
+            g_hasAddonMenu.store(false, std::memory_order_release);
+        }
+        ReleaseSRWLockExclusive(&g_menuLock);
     }
-    if (message == WM_INITMENUPOPUP && g_addonMenu) RefreshAddonChecks();
-    const WNDPROC original = g_originalWindowProc;
-    if (message == WM_NCDESTROY && window == g_hookedWindow) {
-        // Clear handles before forwarding; re-entrant Pump must see teardown
-        g_hookedWindow = nullptr;
-        g_originalWindowProc = nullptr;
-        g_rootMenu = nullptr;
-        g_addonMenu = nullptr;
-        g_addonCommands.clear();
-    }
-    const bool unicode = IsWindowUnicode(window) != FALSE;
-    const LRESULT result = original
-        ? (unicode ? CallWindowProcW(original, window, message, wParam, lParam)
-                   : CallWindowProcA(original, window, message, wParam, lParam))
-        : (unicode ? DefWindowProcW(window, message, wParam, lParam)
-                   : DefWindowProcA(window, message, wParam, lParam));
-    return result;
+    return DefSubclassProc(window, message, wParam, lParam);
 }
 
-bool InstallWindowBridge(HWND window) {
-    if (window == g_hookedWindow) return true;
+bool InstallWindowBridgeOnWindowThread(HWND window) {
+    AcquireSRWLockExclusive(&g_menuLock);
+    if (window == g_hookedWindow) {
+        ReleaseSRWLockExclusive(&g_menuLock);
+        return true;
+    }
     if (g_hookedWindow) {
-        // Keep the old WNDPROC until WM_NCDESTROY; one trampoline cannot own two HWNDs
-        if (IsWindow(g_hookedWindow)) return false;
+        if (IsWindow(g_hookedWindow)) {
+            ReleaseSRWLockExclusive(&g_menuLock);
+            return false;
+        }
         g_hookedWindow = nullptr;
-        g_originalWindowProc = nullptr;
         g_rootMenu = nullptr;
         g_addonMenu = nullptr;
         g_addonCommands.clear();
+        g_hasAddonMenu.store(false, std::memory_order_release);
     }
-    SetLastError(ERROR_SUCCESS);
-    const LONG_PTR previous = SetWindowLongPtrW(
-        window, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&AddonWindowProc));
-    if (!previous && GetLastError() != ERROR_SUCCESS) {
-        const DWORD error = GetLastError();
-        if (g_lastHookFailureWindow != window ||
-            g_lastHookFailureError != error) {
-            LogWarning("Add-on menu disabled: WndProc hook failed error=%lu; repeats suppressed until state changes",
-                error);
+    ReleaseSRWLockExclusive(&g_menuLock);
+
+    if (!SetWindowSubclass(window, &AddonSubclassProc, kAddonSubclassId, 0u)) {
+        AcquireSRWLockExclusive(&g_menuLock);
+        if (g_lastHookFailureWindow != window) {
+            LogWarning("Add-on menu disabled: SetWindowSubclass failed; repeats suppressed until window changes");
             g_lastHookFailureWindow = window;
-            g_lastHookFailureError = error;
         }
+        ReleaseSRWLockExclusive(&g_menuLock);
         return false;
     }
+
+    AcquireSRWLockExclusive(&g_menuLock);
     g_lastHookFailureWindow = nullptr;
-    g_lastHookFailureError = ERROR_SUCCESS;
     g_hookedWindow = window;
-    g_originalWindowProc = reinterpret_cast<WNDPROC>(previous);
+    ReleaseSRWLockExclusive(&g_menuLock);
     return true;
 }
 
-bool PatchMenus(HWND window) {
-    const HMENU root = window ? GetMenu(window) : nullptr;
-    if (!root) return false;
-    if (!InstallWindowBridge(window)) return false;
-    ReplaceGameMenuLabel(root);
-    ReplaceConfirmLayoutLabels(root);
-    if (root != g_rootMenu ||
-        FindSubmenuByCommand(root, kAddonParentCommand) != g_addonMenu) {
-        g_addonMenu = nullptr;
-        g_addonCommands.clear();
-        if (!AddAddonMenus(root)) return false;
+bool PatchMenusOnWindowThread(HWND window) {
+    if (!window || !IsWindow(window)) return false;
+    if (GetWindowThreadProcessId(window, nullptr) != GetCurrentThreadId()) {
+        return false;
     }
 
+    const HMENU root = GetMenu(window);
+    if (!root) return false;
+    if (!InstallWindowBridgeOnWindowThread(window)) return false;
+    ReplaceGameMenuLabel(root);
+    ReplaceConfirmLayoutLabels(root);
+
+    HMENU cachedRoot{};
+    HMENU cachedAddon{};
+    AcquireSRWLockShared(&g_menuLock);
+    cachedRoot = g_rootMenu;
+    cachedAddon = g_addonMenu;
+    ReleaseSRWLockShared(&g_menuLock);
+
+    const HMENU existingAddon = FindSubmenuByCommand(root, kAddonParentCommand);
+    const bool rebuildAddons =
+        root != cachedRoot ||
+        (HasNativeAddonMenus() && (!existingAddon || existingAddon != cachedAddon));
+
+    // Build HMENU and query plugin callbacks completely outside g_menuLock.
+    HMENU builtAddon = cachedAddon;
+    std::vector<AddonCommand> builtCommands;
+    if (rebuildAddons) {
+        if (!BuildAddonMenus(root, builtAddon, builtCommands)) {
+            AcquireSRWLockExclusive(&g_menuLock);
+            g_addonMenu = nullptr;
+            g_addonCommands.clear();
+            g_hasAddonMenu.store(false, std::memory_order_release);
+            ReleaseSRWLockExclusive(&g_menuLock);
+            return false;
+        }
+    }
+
+    AcquireSRWLockExclusive(&g_menuLock);
     g_rootMenu = root;
+    if (rebuildAddons) {
+        g_addonMenu = builtAddon;
+        g_addonCommands = std::move(builtCommands);
+        g_hasAddonMenu.store(g_addonMenu != nullptr, std::memory_order_release);
+    }
+    ReleaseSRWLockExclusive(&g_menuLock);
+
     RefreshAddonChecks();
     DrawMenuBar(window);
     return true;
 }
 
+HWND FindOwnGameWindow() {
+    if (const HWND presentation = overlay::PresentationWindow();
+        presentation && IsWindow(presentation)) {
+        return presentation;
+    }
+    struct SearchState {
+        DWORD processId;
+        HWND found;
+    } state{GetCurrentProcessId(), nullptr};
+    EnumWindows(
+        [](HWND hwnd, LPARAM lParam) -> BOOL {
+            auto* s = reinterpret_cast<SearchState*>(lParam);
+            DWORD pid = 0u;
+            GetWindowThreadProcessId(hwnd, &pid);
+            if (pid != s->processId || !GetMenu(hwnd)) return TRUE;
+            wchar_t title[128]{};
+            if (GetWindowTextW(hwnd, title, static_cast<int>(std::size(title))) > 0 &&
+                std::wstring_view(title) == L"LIGHTNING RETURNS: FINAL FANTASY XIII") {
+                s->found = hwnd;
+                return FALSE;
+            }
+            return TRUE;
+        },
+        reinterpret_cast<LPARAM>(&state));
+    return state.found;
+}
+
 } // namespace
+
+void PumpOnWindowThread() {
+    if (!g_patchPending.load(std::memory_order_acquire)) return;
+    const HWND window = g_pendingWindow.load(std::memory_order_acquire);
+    if (!window || !IsWindow(window)) {
+        g_patchPending.store(false, std::memory_order_release);
+        return;
+    }
+    if (GetWindowThreadProcessId(window, nullptr) != GetCurrentThreadId()) {
+        return;
+    }
+    if (!g_patchPending.exchange(false, std::memory_order_acq_rel)) return;
+    PatchMenusOnWindowThread(window);
+}
+
 void Pump() {
     static const bool supported =
         CurrentProfile().title == Title::LightningReturns &&
@@ -451,17 +557,32 @@ void Pump() {
     if (now < nextProbe) return;
     nextProbe = now + 250u;
 
-    const HWND window = g_hookedWindow && IsWindow(g_hookedWindow)
-        ? g_hookedWindow
-        : FindWindowW(nullptr, L"LIGHTNING RETURNS: FINAL FANTASY XIII");
+    HWND hooked{};
+    HMENU cachedRoot{};
+    HMENU cachedAddon{};
+    AcquireSRWLockShared(&g_menuLock);
+    hooked = g_hookedWindow;
+    cachedRoot = g_rootMenu;
+    cachedAddon = g_addonMenu;
+    ReleaseSRWLockShared(&g_menuLock);
+
+    const HWND window = hooked && IsWindow(hooked) ? hooked : FindOwnGameWindow();
     if (!window) return;
     const HMENU root = GetMenu(window);
+    const HMENU existingAddon = FindSubmenuByCommand(root, kAddonParentCommand);
     const bool needsPatch =
-        root != g_rootMenu ||
-        (HasNativeAddonMenus() &&
-         FindSubmenuByCommand(root, kAddonParentCommand) != g_addonMenu) ||
-        g_hookedWindow != window;
-    if (needsPatch) PatchMenus(window);
+        root != cachedRoot ||
+        (HasNativeAddonMenus() && (!existingAddon || existingAddon != cachedAddon)) ||
+        hooked != window;
+    if (!needsPatch) return;
+
+    if (GetWindowThreadProcessId(window, nullptr) == GetCurrentThreadId()) {
+        PatchMenusOnWindowThread(window);
+    } else {
+        g_pendingWindow.store(window, std::memory_order_release);
+        g_patchPending.store(true, std::memory_order_release);
+        PostMessageW(window, WM_NULL, 0, 0);
+    }
 }
 
 } // namespace novafix::game::lr_native_menu

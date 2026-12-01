@@ -1,9 +1,9 @@
 #include "game/titles/lightning_returns/ui/text_editor/message_window_adapter.h"
 
 #include "diagnostics/log.h"
+#include "game/shared/crystal_language.h"
 #include "game/titles/lightning_returns/ui/prompt_mode_manager.h"
 #include "game/titles/lightning_returns/ui/text_editor/game_text_converter.h"
-#include "patch/memory_access.h"
 
 #include <windows.h>
 
@@ -21,23 +21,66 @@ namespace {
 constexpr std::array<unsigned char, 2> kConfirmGlyph{{0xF1u, 0x40u}};
 constexpr std::array<unsigned char, 2> kCancelGlyph{{0xF1u, 0x41u}};
 constexpr std::array<unsigned char, 2> kPauseGlyph{{0xF1u, 0x44u}};
-constexpr std::size_t kMessageWindowLabelOffset = 204u;
-constexpr std::size_t kMessageWindowTextOffset = 216u;
-constexpr std::size_t kGuiProductRootOffset = 52u;
-constexpr std::size_t kGuiComponentScaleXOffset = 120u;
-constexpr std::size_t kGuiComponentScaleYOffset = 124u;
-constexpr std::size_t kGuiComponentDirtyFlagsOffset = 164u;
-constexpr std::size_t kTextLayoutBaseOffset = 0xC4u;
-constexpr std::size_t kTextLayoutWrapWidthOffset = 214u;
-constexpr std::size_t kTextLayoutLineCountOffset = 334u;
-constexpr std::size_t kTextLayoutSourceOffset = 336u;
-constexpr std::size_t kTextLayoutLinesOffset = 340u;
-constexpr std::size_t kTextLayoutLineBytes = 16u;
-constexpr std::size_t kTextLayoutLineLengthOffset = 4u;
-constexpr std::size_t kTextLayoutLineWidthOffset = 10u;
 constexpr std::uint16_t kMaximumNativeTextRows = 20u;
 constexpr std::size_t kLongEditorSizingColumns = 30u;
 constexpr unsigned kMaximumEmergencyBreaks = 8u;
+
+struct TextLayoutLine {
+    const std::byte* start;     // +0x00
+    std::uint16_t byteCount;    // +0x04
+    BYTE pad_06[4];
+    std::uint16_t width;        // +0x0A
+    BYTE pad_0C[4];
+};
+static_assert(sizeof(TextLayoutLine) == 16u);
+static_assert(offsetof(TextLayoutLine, start) == 0u);
+static_assert(offsetof(TextLayoutLine, byteCount) == 4u);
+static_assert(offsetof(TextLayoutLine, width) == 10u);
+
+struct TextLayout {
+    BYTE pad_00[214];
+    std::uint16_t wrapWidth;    // +214
+    BYTE pad_D8[118];
+    std::uint16_t lineCount;    // +334
+    const std::byte* source;    // +336
+    TextLayoutLine lines[kMaximumNativeTextRows]; // +340
+};
+static_assert(offsetof(TextLayout, wrapWidth) == 214u);
+static_assert(offsetof(TextLayout, lineCount) == 334u);
+static_assert(offsetof(TextLayout, source) == 336u);
+static_assert(offsetof(TextLayout, lines) == 340u);
+
+struct TextLabel {
+    BYTE pad_00[0xC4];
+    TextLayout layout;          // +0xC4
+};
+static_assert(offsetof(TextLabel, layout) == 0xC4u);
+
+struct GuiComponentRoot {
+    BYTE pad_00[120];
+    float scaleX;               // +120
+    float scaleY;               // +124
+    BYTE pad_80[36];
+    std::uint32_t dirtyFlags;   // +164
+};
+static_assert(offsetof(GuiComponentRoot, scaleX) == 120u);
+static_assert(offsetof(GuiComponentRoot, scaleY) == 124u);
+static_assert(offsetof(GuiComponentRoot, dirtyFlags) == 164u);
+
+struct MessageWindowProduct {
+    void** vtable;              // +0x00 (slot 79 = Open, slot 80 = Close)
+    BYTE pad_04[48];
+    GuiComponentRoot* root;     // +52
+    std::uint32_t flags;        // +56
+    BYTE pad_3C[144];
+    TextLabel* label;           // +204
+    BYTE pad_D0[8];
+    BYTE textStorage[sizeof(void*)]; // +216 (native string subobject)
+};
+static_assert(offsetof(MessageWindowProduct, root) == 52u);
+static_assert(offsetof(MessageWindowProduct, flags) == 56u);
+static_assert(offsetof(MessageWindowProduct, label) == 204u);
+static_assert(offsetof(MessageWindowProduct, textStorage) == 216u);
 
 struct OverlongLine {
     std::size_t sourceOffset{};
@@ -55,28 +98,25 @@ struct InputLayout {
 };
 
 struct LocalizedText {
-    int language;
     const wchar_t* done;
     const wchar_t* cancel;
 };
 
+// Ordered by settings::InterfaceLanguage (English at index 0).
 constexpr std::array<LocalizedText, 8> kLocalizedText{{
-    {0, L"\x5B8C\x4E86", L"\x30AD\x30E3\x30F3\x30BB\x30EB"},
-    {1, L"Done", L"Cancel"},
-    {3, L"Fine", L"Annulla"},
-    {4, L"Fertig", L"Abbrechen"},
-    {5, L"Terminer", L"Annuler"},
-    {6, L"Listo", L"Cancelar"},
-    {8, L"\xC644\xB8CC", L"\xCDE8\xC18C"},
-    {10, L"\x5B8C\x6210", L"\x53D6\x6D88"},
+    {L"Done", L"Cancel"},                                     // English
+    {L"\x5B8C\x4E86", L"\x30AD\x30E3\x30F3\x30BB\x30EB"},     // Japanese
+    {L"Fertig", L"Abbrechen"},                                // German
+    {L"Terminer", L"Annuler"},                                // French
+    {L"Fine", L"Annulla"},                                    // Italian
+    {L"Listo", L"Cancelar"},                                  // Spanish
+    {L"\xC644\xB8CC", L"\xCDE8\xC18C"},                       // Korean
+    {L"\x5B8C\x6210", L"\x53D6\x6D88"},                       // Traditional Chinese
 }};
 
 const LocalizedText& CurrentLocalizedText(const NativeApi& api) {
     const int language = api.gameLanguage ? api.gameLanguage() : 1;
-    for (const LocalizedText& candidate : kLocalizedText) {
-        if (candidate.language == language) return candidate;
-    }
-    return kLocalizedText[1];
+    return LookupByNativeLanguageId(kLocalizedText, language);
 }
 
 std::wstring SizingInputText(std::size_t maximumCharacters) {
@@ -149,144 +189,87 @@ bool BuildEditorNativeText(
     return true;
 }
 
-bool ProductLabel(void* product, void*& label) {
+bool ProductLabel(void* productPtr, TextLabel*& label) {
     label = nullptr;
-    if (!product || !patch::memory::IsReadable(
-                        product, kMessageWindowTextOffset + sizeof(void*))) {
-        return false;
-    }
-    std::memcpy(&label,
-                static_cast<std::byte*>(product) +
-                    kMessageWindowLabelOffset,
-                sizeof(label));
-    return label && patch::memory::IsReadable(
-                        label, kTextLayoutBaseOffset +
-                                   kTextLayoutLinesOffset +
-                                   kMaximumNativeTextRows *
-                                       kTextLayoutLineBytes);
+    if (!productPtr) return false;
+    auto* const product = static_cast<MessageWindowProduct*>(productPtr);
+    label = product->label;
+    return label != nullptr;
 }
 
-bool AssignProductText(const NativeApi& api, void* product, void* label,
+bool AssignProductText(const NativeApi& api, void* productPtr, TextLabel* label,
                        const std::vector<char>& text) {
     if (!api.gameStringAssign || !api.textLabelWrapper || text.empty()) {
         return false;
     }
 
-    auto* const productBytes = static_cast<std::byte*>(product);
-    api.gameStringAssign(productBytes + kMessageWindowTextOffset,
-                         text.data());
-    api.textLabelWrapper(label,
-                         productBytes + kMessageWindowTextOffset);
+    auto* const product = static_cast<MessageWindowProduct*>(productPtr);
+    api.gameStringAssign(product->textStorage, text.data());
+    api.textLabelWrapper(label, product->textStorage);
     return true;
 }
 
-bool ReadInputLayout(void* label, std::size_t footerOffset,
+bool ReadInputLayout(const TextLabel* label, std::size_t footerOffset,
                      LayoutMeasure measure, InputLayout& result,
                      std::uint16_t wrapWidth = 0u) {
     result = {};
-    auto* const layout =
-        static_cast<std::byte*>(label) + kTextLayoutBaseOffset;
-    std::uint16_t lineCount{};
-    const std::byte* source{};
-    std::memcpy(&lineCount, layout + kTextLayoutLineCountOffset,
-                sizeof(lineCount));
-    std::memcpy(&source, layout + kTextLayoutSourceOffset,
-                sizeof(source));
-    if (!source || lineCount == 0u ||
-        lineCount > kMaximumNativeTextRows ||
+    const TextLayout& layout = label->layout;
+    if (!layout.source || layout.lineCount == 0u ||
+        layout.lineCount > kMaximumNativeTextRows ||
         footerOffset > 8192u) {
         return false;
     }
 
-    const std::byte* const footer = source + footerOffset;
-    for (std::uint16_t line = 0u; line < lineCount; ++line) {
-        const std::byte* lineStart{};
-        std::memcpy(&lineStart,
-                    layout + kTextLayoutLinesOffset +
-                        static_cast<std::size_t>(line) *
-                            kTextLayoutLineBytes,
-                    sizeof(lineStart));
-        if (lineStart == footer) {
-            // The editor deliberately leaves one empty native row between
-            // the input and its footer controls
-            if (line < 2u) return false;
-            result.rows = static_cast<std::uint16_t>(line - 1u);
-            if (measure == LayoutMeasure::Size) {
-                // The wrap limit also governs Done/Cancel; include its localized width
-                for (std::uint16_t layoutLine = 0u;
-                     layoutLine <= line; ++layoutLine) {
-                    std::uint16_t width{};
-                    std::memcpy(
-                        &width,
-                        layout + kTextLayoutLinesOffset +
-                            static_cast<std::size_t>(layoutLine) *
-                                kTextLayoutLineBytes +
-                            kTextLayoutLineWidthOffset,
-                        sizeof(width));
-                    if (width > result.maximumWidth) {
-                        result.maximumWidth = width;
-                    }
-                }
-                if (!result.maximumWidth) return false;
-            }
-            if (measure != LayoutMeasure::Size) {
-                for (std::uint16_t inputLine = 0u;
-                     inputLine < result.rows; ++inputLine) {
-                    const std::byte* inputStart{};
-                    std::uint16_t byteCount{};
-                    std::uint16_t width{};
-                    const std::byte* const descriptor =
-                        layout + kTextLayoutLinesOffset +
-                        static_cast<std::size_t>(inputLine) *
-                            kTextLayoutLineBytes;
-                    std::memcpy(&inputStart, descriptor,
-                                sizeof(inputStart));
-                    std::memcpy(
-                        &byteCount,
-                        descriptor + kTextLayoutLineLengthOffset,
-                        sizeof(byteCount));
-                    std::memcpy(
-                        &width,
-                        descriptor + kTextLayoutLineWidthOffset,
-                        sizeof(width));
-                    if (!inputStart || inputStart < source ||
-                        inputStart > footer ||
-                        static_cast<std::size_t>(footer - inputStart) <
-                            byteCount) {
-                        return false;
-                    }
-                    if (inputLine == 0u) {
-                        result.firstLineWidth = width;
-                    }
-                    if (measure == LayoutMeasure::Overflow && wrapWidth &&
-                        width > wrapWidth && !result.overlong.width) {
-                        result.overlong.sourceOffset =
-                            static_cast<std::size_t>(inputStart - source);
-                        result.overlong.byteCount = byteCount;
-                        result.overlong.width = width;
-                    }
+    const std::byte* const footer = layout.source + footerOffset;
+    for (std::uint16_t line = 0u; line < layout.lineCount; ++line) {
+        if (layout.lines[line].start != footer) continue;
+
+        // The editor deliberately leaves one empty native row between
+        // the input and its footer controls.
+        if (line < 2u) return false;
+        result.rows = static_cast<std::uint16_t>(line - 1u);
+        if (measure == LayoutMeasure::Size) {
+            // The wrap limit also governs Done/Cancel; include its localized width.
+            for (std::uint16_t layoutLine = 0u; layoutLine <= line; ++layoutLine) {
+                if (layout.lines[layoutLine].width > result.maximumWidth) {
+                    result.maximumWidth = layout.lines[layoutLine].width;
                 }
             }
-            return result.rows != 0u;
+            if (!result.maximumWidth) return false;
+        } else {
+            for (std::uint16_t inputLine = 0u; inputLine < result.rows; ++inputLine) {
+                const TextLayoutLine& entry = layout.lines[inputLine];
+                if (!entry.start || entry.start < layout.source ||
+                    entry.start > footer ||
+                    static_cast<std::size_t>(footer - entry.start) <
+                        entry.byteCount) {
+                    return false;
+                }
+                if (inputLine == 0u) {
+                    result.firstLineWidth = entry.width;
+                }
+                if (measure == LayoutMeasure::Overflow && wrapWidth &&
+                    entry.width > wrapWidth && !result.overlong.width) {
+                    result.overlong.sourceOffset =
+                        static_cast<std::size_t>(entry.start - layout.source);
+                    result.overlong.byteCount = entry.byteCount;
+                    result.overlong.width = entry.width;
+                }
+            }
         }
+        return result.rows != 0u;
     }
     return false;
 }
 
-bool SetNativeWrapWidth(void* label, std::uint16_t width) {
+bool SetNativeWrapWidth(TextLabel* label, std::uint16_t width) {
     if (!label || !width) return false;
-    auto* const wrapWidth =
-        static_cast<std::byte*>(label) + kTextLayoutBaseOffset +
-        kTextLayoutWrapWidthOffset;
-    if (!patch::memory::IsReadable(wrapWidth, sizeof(width))) {
-        return false;
-    }
-    std::memcpy(wrapWidth, &width, sizeof(width));
+    label->layout.wrapWidth = width;
     return true;
 }
 
 bool MeasureInputWidth(
-    const NativeApi& api, void* product, void* label,
+    const NativeApi& api, void* product, TextLabel* label,
     std::size_t currentCharacters, std::size_t maximumCharacters,
     const std::vector<char>& inputText, std::size_t begin,
     std::size_t end, std::uint16_t wrapWidth,
@@ -316,7 +299,7 @@ bool MeasureInputWidth(
 }
 
 bool InsertEmergencyBreak(
-    const NativeApi& api, const EditorState& state, void* label,
+    const NativeApi& api, const EditorState& state, TextLabel* label,
     std::size_t currentCharacters, std::vector<char>& inputText,
     const OverlongLine& line, std::size_t& cursorOffset) {
     const std::uint16_t wrapWidth = state.wrapWidth;
@@ -383,6 +366,27 @@ bool InsertCursor(const NativeApi& api, const EditorState& state,
     return true;
 }
 
+struct LayoutCache {
+    void* product{};
+    std::wstring text;
+    std::size_t cursor{};
+    input::NativePromptMode promptMode{input::NativePromptMode::Unknown};
+    int language{-1};
+    std::size_t currentCharacters{};
+    std::vector<char> wrappedInput;
+    std::size_t cursorOffset{};
+    std::uint16_t paddingRows{};
+    bool valid{};
+};
+
+LayoutCache g_layoutCache;
+
+void InvalidateLayoutCache(void* product = nullptr) {
+    if (!product || g_layoutCache.product == product) {
+        g_layoutCache = {};
+    }
+}
+
 } // namespace
 
 bool RefreshProduct(const NativeApi& api, const EditorState& state) {
@@ -392,50 +396,88 @@ bool RefreshProduct(const NativeApi& api, const EditorState& state) {
         return false;
     }
 
-    void* label{};
-    if (!ProductLabel(state.product, label) ||
-        !SetNativeWrapWidth(label, state.wrapWidth)) {
-        return false;
-    }
+    TextLabel* label{};
+    if (!ProductLabel(state.product, label)) return false;
+
+    const input::NativePromptMode promptMode = lr_prompts::CurrentMode();
+    const int language = api.gameLanguage ? api.gameLanguage() : 1;
+    const bool cacheHit =
+        g_layoutCache.valid &&
+        g_layoutCache.product == state.product &&
+        g_layoutCache.text == state.text &&
+        g_layoutCache.cursor == state.cursor &&
+        g_layoutCache.promptMode == promptMode &&
+        g_layoutCache.language == language;
 
     std::vector<char> inputText;
-    const std::size_t currentCharacters =
-        UnicodeCharacterCount(state.text);
-    if (!BuildNativeText(api, state.text, inputText)) {
-        return false;
-    }
-    std::vector<char> cursorPrefix;
-    if (!BuildNativeText(
-            api, std::wstring_view(state.text).substr(0u, state.cursor),
-            cursorPrefix) || cursorPrefix.empty()) {
-        return false;
-    }
-    std::size_t cursorOffset = cursorPrefix.size() - 1u;
+    std::size_t currentCharacters{};
+    std::size_t cursorOffset{};
+    std::uint16_t paddingRows{};
     std::vector<char> editorText;
     std::size_t footerOffset{};
-    InputLayout layout;
-    unsigned emergencyBreaks{};
-    for (;;) {
-        if (!BuildEditorNativeText(
-                api, currentCharacters, state.maximumCharacters,
-                inputText, 0u, editorText,
-                footerOffset) ||
-            !AssignProductText(api, state.product, label, editorText)) {
-            return false;
-        }
 
-        if (!ReadInputLayout(
-                label, footerOffset, LayoutMeasure::Overflow, layout,
-                state.wrapWidth)) {
+    if (cacheHit) {
+        // Cursor blink fast-path: skip re-converting, overflow probing, and binary search.
+        inputText = g_layoutCache.wrappedInput;
+        currentCharacters = g_layoutCache.currentCharacters;
+        cursorOffset = g_layoutCache.cursorOffset;
+        paddingRows = g_layoutCache.paddingRows;
+    } else {
+        if (!SetNativeWrapWidth(label, state.wrapWidth)) return false;
+        currentCharacters = UnicodeCharacterCount(state.text);
+        if (!BuildNativeText(api, state.text, inputText)) {
+            InvalidateLayoutCache(state.product);
             return false;
         }
-        if (!layout.overlong.width) break;
-        if (emergencyBreaks++ >= kMaximumEmergencyBreaks ||
-            !InsertEmergencyBreak(
-                api, state, label, currentCharacters, inputText,
-                layout.overlong, cursorOffset)) {
+        std::vector<char> cursorPrefix;
+        if (!BuildNativeText(
+                api, std::wstring_view(state.text).substr(0u, state.cursor),
+                cursorPrefix) || cursorPrefix.empty()) {
+            InvalidateLayoutCache(state.product);
             return false;
         }
+        cursorOffset = cursorPrefix.size() - 1u;
+        InputLayout layout;
+        unsigned emergencyBreaks{};
+        for (;;) {
+            if (!BuildEditorNativeText(
+                    api, currentCharacters, state.maximumCharacters,
+                    inputText, 0u, editorText,
+                    footerOffset) ||
+                !AssignProductText(api, state.product, label, editorText)) {
+                InvalidateLayoutCache(state.product);
+                return false;
+            }
+
+            if (!ReadInputLayout(
+                    label, footerOffset, LayoutMeasure::Overflow, layout,
+                    state.wrapWidth)) {
+                InvalidateLayoutCache(state.product);
+                return false;
+            }
+            if (!layout.overlong.width) break;
+            if (emergencyBreaks++ >= kMaximumEmergencyBreaks ||
+                !InsertEmergencyBreak(
+                    api, state, label, currentCharacters, inputText,
+                    layout.overlong, cursorOffset)) {
+                InvalidateLayoutCache(state.product);
+                return false;
+            }
+        }
+        paddingRows = layout.rows < state.reservedInputRows
+            ? static_cast<std::uint16_t>(
+                  state.reservedInputRows - layout.rows)
+            : 0u;
+        g_layoutCache.product = state.product;
+        g_layoutCache.text = state.text;
+        g_layoutCache.cursor = state.cursor;
+        g_layoutCache.promptMode = promptMode;
+        g_layoutCache.language = language;
+        g_layoutCache.currentCharacters = currentCharacters;
+        g_layoutCache.wrappedInput = inputText;
+        g_layoutCache.cursorOffset = cursorOffset;
+        g_layoutCache.paddingRows = paddingRows;
+        g_layoutCache.valid = true;
     }
 
     if (!InsertCursor(api, state, inputText, cursorOffset)) {
@@ -452,11 +494,6 @@ bool RefreshProduct(const NativeApi& api, const EditorState& state) {
         return false;
     }
 
-    const std::uint16_t paddingRows =
-        layout.rows < state.reservedInputRows
-            ? static_cast<std::uint16_t>(
-                  state.reservedInputRows - layout.rows)
-            : 0u;
     return BuildEditorNativeText(
                api, currentCharacters, state.maximumCharacters,
                inputText, paddingRows, editorText,
@@ -468,63 +505,38 @@ bool SuppressProductVisuals(EditorState& state, bool suppress) {
     if (!state.product) return false;
     if (state.visualsSuppressed == suppress) return true;
 
-    auto* const product = static_cast<std::byte*>(state.product);
-    if (!patch::memory::IsReadable(
-            product + kGuiProductRootOffset, sizeof(void*))) {
-        return false;
-    }
-    void* root{};
-    std::memcpy(&root, product + kGuiProductRootOffset, sizeof(root));
-    if (!root || !patch::memory::IsReadable(
-                     root, kGuiComponentDirtyFlagsOffset +
-                               sizeof(std::uint32_t))) {
-        return false;
-    }
+    auto* const product = static_cast<MessageWindowProduct*>(state.product);
+    GuiComponentRoot* const root = product->root;
+    if (!root) return false;
 
-    auto* const component = static_cast<std::byte*>(root);
     if (suppress) {
-        std::memcpy(&state.visibleScaleX,
-                    component + kGuiComponentScaleXOffset,
-                    sizeof(state.visibleScaleX));
-        std::memcpy(&state.visibleScaleY,
-                    component + kGuiComponentScaleYOffset,
-                    sizeof(state.visibleScaleY));
-        const float hiddenScale = 0.0f;
-        std::memcpy(component + kGuiComponentScaleXOffset,
-                    &hiddenScale, sizeof(hiddenScale));
-        std::memcpy(component + kGuiComponentScaleYOffset,
-                    &hiddenScale, sizeof(hiddenScale));
+        state.visibleScaleX = root->scaleX;
+        state.visibleScaleY = root->scaleY;
+        root->scaleX = 0.0f;
+        root->scaleY = 0.0f;
     } else {
-        std::memcpy(component + kGuiComponentScaleXOffset,
-                    &state.visibleScaleX, sizeof(state.visibleScaleX));
-        std::memcpy(component + kGuiComponentScaleYOffset,
-                    &state.visibleScaleY, sizeof(state.visibleScaleY));
+        root->scaleX = state.visibleScaleX;
+        root->scaleY = state.visibleScaleY;
     }
-    auto* const dirtyFlags = reinterpret_cast<std::uint32_t*>(
-        component + kGuiComponentDirtyFlagsOffset);
-    *dirtyFlags |= 4u;
+    root->dirtyFlags |= 4u;
     state.visualsSuppressed = suppress;
     return true;
 }
 
-void CloseProduct(void* product) {
-    if (!product || !patch::memory::IsReadable(
-                        product, 81u * sizeof(void*))) {
-        return;
-    }
-    void** const vtable = *static_cast<void***>(product);
-    if (!vtable || !patch::memory::IsReadable(
-                       vtable, 81u * sizeof(void*))) {
-        return;
-    }
+void CloseProduct(void* productPtr) {
+    InvalidateLayoutCache(productPtr);
+    if (!productPtr) return;
+    auto* const product = static_cast<MessageWindowProduct*>(productPtr);
+    if (!product->vtable) return;
     using CloseGuiProductFn = int (__thiscall*)(void*, int);
-    const auto close = reinterpret_cast<CloseGuiProductFn>(vtable[80]);
-    if (close) close(product, 0);
+    const auto close = reinterpret_cast<CloseGuiProductFn>(product->vtable[80]);
+    if (close) close(productPtr, 0);
 }
 
 bool CreateProduct(const NativeApi& api, EditorState& state) {
+    InvalidateLayoutCache();
     // Size SystemMessage once with fixed rows of wide glyphs; use the measured
-    // width as the live text's native wrap limit
+    // width as the live text's native wrap limit.
     const std::wstring sizingText =
         SizingInputText(state.maximumCharacters);
     std::vector<char> sizingInput;
@@ -541,15 +553,10 @@ bool CreateProduct(const NativeApi& api, EditorState& state) {
     }
 
     state.product = api.createSystemMessage(native.data(), nullptr, 0, 0);
-    if (!state.product || !patch::memory::IsReadable(
-            state.product, 81u * sizeof(void*))) {
-        CloseProduct(state.product);
-        state.product = nullptr;
-        return false;
-    }
+    if (!state.product) return false;
 
-    auto* const product = static_cast<std::byte*>(state.product);
-    void* label{};
+    auto* const product = static_cast<MessageWindowProduct*>(state.product);
+    TextLabel* label{};
     InputLayout sizingLayout;
     if (!ProductLabel(state.product, label) ||
         !ReadInputLayout(label, footerOffset, LayoutMeasure::Size, sizingLayout) ||
@@ -590,26 +597,23 @@ bool CreateProduct(const NativeApi& api, EditorState& state) {
         return false;
     }
 
-    auto* const flags = reinterpret_cast<std::uint32_t*>(product + 56u);
-    *flags &= ~8u;
+    product->flags &= ~8u;
     api.setGuiLayer(state.product, 2);
-    void** const vtable = *static_cast<void***>(state.product);
-    if (!vtable || !patch::memory::IsReadable(
-            vtable, 80u * sizeof(void*))) {
+    if (!product->vtable) {
         CloseProduct(state.product);
         state.product = nullptr;
         return false;
     }
 
     using OpenGuiProductFn = void (__thiscall*)(void*, int, int);
-    const auto open = reinterpret_cast<OpenGuiProductFn>(vtable[79]);
+    const auto open = reinterpret_cast<OpenGuiProductFn>(product->vtable[79]);
     if (!open) {
         CloseProduct(state.product);
         state.product = nullptr;
         return false;
     }
 
-    *flags |= 0x80u;
+    product->flags |= 0x80u;
     open(state.product, 0, 1);
     return true;
 }

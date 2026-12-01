@@ -1,6 +1,6 @@
 #pragma once
 
-#include "game/titles/lightning_returns/ui/text_editor/native_api.h"
+#include "game/titles/lightning_returns/ui/text_editor/editor.h"
 
 #include <cstddef>
 #include <string>

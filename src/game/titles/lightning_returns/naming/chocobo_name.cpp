@@ -4,8 +4,8 @@
 #include "diagnostics/log.h"
 #include "game/core/game_profile.h"
 #include "game/core/image_view.h"
+#include "game/titles/lightning_returns/snapshot/message_editor_redirect.h"
 #include "game/titles/lightning_returns/ui/text_editor/editor.h"
-#include "game/titles/lightning_returns/ui/text_editor/native_api.h"
 #include "patch/detour32.h"
 
 #include <windows.h>
@@ -114,7 +114,7 @@ VmCell* VmStack(void* vm) {
 }
 
 bool TextEquals(const char* text, std::string_view expected) {
-    return text && std::memcmp(
+    return text && std::strncmp(
                        text, expected.data(), expected.size()) == 0 &&
         text[expected.size()] == '\0';
 }
@@ -344,12 +344,9 @@ BOOL CALLBACK InitializeFeature(PINIT_ONCE, PVOID, PVOID*) {
         !Supports(Capability::ChocoboRename)) {
         return TRUE;
     }
-#if !defined(_M_IX86) && !defined(__i386__)
-    LogWarning("LR Chocobo rename disabled: x86 ABI required");
-    return TRUE;
-#else
     const auto image = ImageView::FromModule(GetModuleHandleW(nullptr));
-    if (!image || !lr_text_editor::Available()) {
+    if (!image || !lr_text_editor::Available() ||
+        !lr_snapshot_message_editor::OskBackendInstalled()) {
         LogWarning("LR Chocobo rename disabled: native text editor unavailable");
         return TRUE;
     }
@@ -430,14 +427,14 @@ BOOL CALLBACK InitializeFeature(PINIT_ONCE, PVOID, PVOID*) {
     }
 
     return TRUE;
-#endif
 }
 
 } // namespace
 
-void Initialize() {
+bool Initialize() {
     InitOnceExecuteOnce(
         &g_initializeOnce, &InitializeFeature, nullptr, nullptr);
+    return g_isWindowClosedDetour.IsInstalled();
 }
 
 void Pump() {

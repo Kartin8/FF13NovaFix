@@ -12,7 +12,13 @@ struct MinimapClipCorrection {
     bool active{};
 };
 
-void Initialize();
+extern volatile long g_minimapDrawActive;
+
+inline bool IsMinimapClipActive() noexcept {
+    return g_minimapDrawActive != 0;
+}
+
+bool Initialize();
 MinimapClipCorrection CurrentMinimapClipCorrection();
 
 } // namespace novafix::game::xiii2_aspect_ratio

@@ -2,7 +2,7 @@
 
 namespace novafix::game::lr_map_marker_rename {
 
-void Initialize();
+bool Initialize();
 void Pump();
 
 } // namespace novafix::game::lr_map_marker_rename

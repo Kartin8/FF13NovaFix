@@ -2,7 +2,6 @@
 
 namespace novafix::game::ff13_titan_route_correction {
 
-void Initialize();
-void Pump();
+bool Initialize();
 
 } // namespace novafix::game::ff13_titan_route_correction

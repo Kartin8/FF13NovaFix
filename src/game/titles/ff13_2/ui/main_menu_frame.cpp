@@ -1,11 +1,11 @@
 #include "game/titles/ff13_2/ui/main_menu_frame.h"
 
 #include "diagnostics/log.h"
-#include "display/aspect_runtime.h"
+#include "display/aspect_ratio.h"
 #include "game/core/game_profile.h"
 #include "game/core/image_view.h"
+#include "game/titles/ff13_2/ui/gui_types.h"
 #include "patch/detour32.h"
-#include "patch/memory_access.h"
 
 #include <windows.h>
 
@@ -18,6 +18,12 @@
 
 namespace novafix::game::xiii2_main_menu_frame {
 namespace {
+
+using xiii2_ui::GuiNode;
+using xiii2_ui::GuiProduct;
+using xiii2_ui::kNodeFlagDirty;
+using xiii2_ui::RVA;
+using xiii2_ui::VtableRva;
 
 constexpr std::uint32_t kMainMenuDrawRva = 0x004424C0u;
 constexpr std::array<std::byte, 17> kMainMenuDrawPrefix{
@@ -47,24 +53,8 @@ constexpr std::array<std::byte, 19> kInventoryConstructPrefix{
 };
 
 constexpr std::uint32_t kMainTopMenuVtableRva = 0x009FD4D8u;
-constexpr std::uint32_t kMainTopMenuPartyVtableRva =
-    0x00E47F40u - 0x00400000u;
-constexpr std::size_t kProductChromeContainerOffset = 0xB4u;
-constexpr std::size_t kProductActiveSubproductOffset = 0x84u;
-constexpr std::size_t kProductRootOffset = 0x34u;
-constexpr std::size_t kFirstChildOffset = 0x08u;
-constexpr std::size_t kParentOffset = 0x04u;
-constexpr std::size_t kNextSiblingOffset = 0x14u;
-constexpr std::size_t kScaleXOffset = 0x68u;
-constexpr std::size_t kPositionXOffset = 0xA8u;
-constexpr std::size_t kPositionYOffset = 0xACu;
-constexpr std::size_t kDirtyFlagsOffset = 0xCCu;
-constexpr std::size_t kListMaximumTextWidthOffset = 0x64Cu;
-constexpr std::size_t kMainTopMenuPartyRootOffset = 0x78u;
-constexpr std::size_t kTopMenuHeaderOffset = 0x90u;
-constexpr std::size_t kInventoryPartyRootOffset = 0xA4u;
-constexpr std::size_t kInventoryRightEdgeOffset = 0x80u;
-constexpr std::uint32_t kTransformDirty = 0x04u;
+constexpr std::uint32_t kMainTopMenuPartyVtableRva = RVA(0x00E47F40u);
+constexpr std::uint32_t kFooterRightAnchorVtableRva = 0x009E8F58u;
 constexpr std::size_t kChromeRootCount = 2u;
 constexpr std::size_t kMaximumDirectChildren = 32u;
 constexpr std::size_t kMaximumTrackedLists = 96u;
@@ -79,12 +69,52 @@ constexpr float kLeftListMaximumX = 320.0f;
 constexpr float kInventoryRightChildMinimumX = 350.0f;
 constexpr float kTransformEpsilon = 0.0001f;
 
+struct MainMenuProduct {
+    void* vtable;               // +0x00
+    BYTE pad_04[0x80];
+    GuiProduct* activeSubproduct; // +0x84
+    BYTE pad_88[0x2C];
+    GuiNode* chromeContainer;   // +0xB4
+};
+static_assert(offsetof(MainMenuProduct, activeSubproduct) == 0x84u);
+static_assert(offsetof(MainMenuProduct, chromeContainer) == 0xB4u);
+
+struct TopMenuProduct {
+    void* vtable;               // +0x00
+    BYTE pad_04[0x30];
+    GuiNode* root;              // +0x34
+    BYTE pad_38[0x40];
+    GuiNode* partyRoot;         // +0x78
+    BYTE pad_7C[0x14];
+    GuiNode* header;            // +0x90
+};
+static_assert(offsetof(TopMenuProduct, root) == 0x34u);
+static_assert(offsetof(TopMenuProduct, partyRoot) == 0x78u);
+static_assert(offsetof(TopMenuProduct, header) == 0x90u);
+
+struct InventoryProduct {
+    void* vtable;               // +0x00
+    BYTE pad_04[0x7C];
+    GuiNode* rightEdge;         // +0x80
+    BYTE pad_84[0x20];
+    GuiNode* partyRoot;         // +0xA4
+};
+static_assert(offsetof(InventoryProduct, rightEdge) == 0x80u);
+static_assert(offsetof(InventoryProduct, partyRoot) == 0xA4u);
+
+struct GuiListNode {
+    GuiNode node;               // +0x00
+    BYTE pad_11C[0x64C - sizeof(GuiNode)];
+    float maximumTextWidth;     // +0x64C
+};
+static_assert(offsetof(GuiListNode, maximumTextWidth) == 0x64Cu);
+
 using MainMenuDrawFn = int (__thiscall*)(void* product, int layer);
 using GuiListUpdateFn = int (__thiscall*)(void* list, float delta);
 using InventoryConstructFn = void* (__thiscall*)(void* product);
 
 struct ChildBaseline {
-    std::byte* node{};
+    GuiNode* node{};
     float scaleX{1.0f};
     float positionX{};
     float appliedPositionX{};
@@ -92,7 +122,7 @@ struct ChildBaseline {
 };
 
 struct RootBaseline {
-    std::byte* node{};
+    GuiNode* node{};
     float scaleX{1.0f};
     float positionX{};
     float positionY{};
@@ -103,28 +133,21 @@ struct RootBaseline {
 };
 
 struct FrameBaseline {
-    void* product{};
+    MainMenuProduct* product{};
     std::array<RootBaseline, kChromeRootCount> roots{};
     bool valid{};
 };
 
 struct ParkingBaseline {
-    void* product{};
-    std::byte* hiddenHeader{};
+    TopMenuProduct* product{};
+    GuiNode* hiddenHeader{};
     float positionX{};
     bool valid{};
 };
 
-struct PartyAnchorValidation {
-    void* mainMenu{};
-    std::byte* topMenu{};
-    std::byte* topMenuRoot{};
-    std::byte* partyRoot{};
-};
-
 struct ListBaseline {
-    std::byte* node{};
-    std::byte* parent{};
+    GuiListNode* list{};
+    GuiNode* parent{};
     float positionX{};
     float maximumTextWidth{};
     float appliedOverscan{};
@@ -140,32 +163,10 @@ GuiListUpdateFn g_originalListUpdate{};
 InventoryConstructFn g_originalInventoryConstruct{};
 FrameBaseline g_frameBaseline{};
 ParkingBaseline g_parkingBaseline{};
-PartyAnchorValidation g_partyAnchorValidation{};
 std::array<ListBaseline, kMaximumTrackedLists> g_listBaselines{};
 std::size_t g_nextListBaseline{};
-const std::byte* g_imageBase{};
+std::uintptr_t g_imageBase{};
 std::atomic<DWORD> g_lastMainMenuDrawTick{};
-
-template <typename T>
-bool ReadAt(const std::byte* object, std::size_t offset, T& value) {
-    const auto* address = object + offset;
-    if (!patch::memory::IsReadable(address, sizeof(T))) return false;
-    std::memcpy(&value, address, sizeof(T));
-    return true;
-}
-
-template <typename T>
-bool WriteAt(std::byte* object, std::size_t offset, const T& value) {
-    auto* address = object + offset;
-    if (!patch::memory::IsWritable(address, sizeof(T))) return false;
-    std::memcpy(address, &value, sizeof(T));
-    return true;
-}
-
-template <typename T>
-T& TrustedField(std::byte* object, std::size_t offset) {
-    return *reinterpret_cast<T*>(object + offset);
-}
 
 float WideOverscan() {
     const display::AspectRatio aspect = display::CurrentAspectRatio();
@@ -190,123 +191,78 @@ bool MainMenuWasRecentlyDrawn() {
     return last != 0u && GetTickCount() - last <= kMainMenuDrawGraceMilliseconds;
 }
 
-bool MarkTransformDirty(std::byte* node) {
-    std::uint32_t flags{};
-    if (!ReadAt(node, kDirtyFlagsOffset, flags)) return false;
-    flags |= kTransformDirty;
-    return WriteAt(node, kDirtyFlagsOffset, flags);
+void MarkTransformDirty(GuiNode* node) {
+    if (node) node->flags |= kNodeFlagDirty;
 }
 
-bool WriteFloatIfChanged(std::byte* node, std::size_t offset,
-                         float value, bool& changed) {
-    float current{};
-    if (!std::isfinite(value) || !ReadAt(node, offset, current) ||
-        !std::isfinite(current)) {
-        return false;
-    }
-    if (std::fabs(current - value) <= kTransformEpsilon) return true;
-    if (!WriteAt(node, offset, value)) return false;
-    changed = true;
-    return true;
-}
-
-// These nodes were validated when FrameBaseline was captured and belong to the menu being drawn.
-// Don't VirtualQuery every transform field again on every frame.
-bool WriteTrustedFloatIfChanged(std::byte* node, std::size_t offset,
-                                float value, bool& changed) {
-    if (!node || !std::isfinite(value)) return false;
-    float& current = TrustedField<float>(node, offset);
-    if (!std::isfinite(current)) return false;
+bool WriteFloatIfChanged(float& current, float value, bool& changed) {
+    if (!std::isfinite(value) || !std::isfinite(current)) return false;
     if (std::fabs(current - value) <= kTransformEpsilon) return true;
     current = value;
     changed = true;
     return true;
 }
 
-void MarkTrustedTransformDirty(std::byte* node) {
-    TrustedField<std::uint32_t>(node, kDirtyFlagsOffset) |= kTransformDirty;
-}
-
-bool SetNodePositionX(std::byte* node, float positionX) {
+bool SetNodePositionX(GuiNode* node, float positionX) {
+    if (!node) return false;
     bool changed{};
-    return node && WriteFloatIfChanged(
-                       node, kPositionXOffset, positionX, changed) &&
-        (!changed || MarkTransformDirty(node));
+    if (!WriteFloatIfChanged(node->posX, positionX, changed)) return false;
+    if (changed) MarkTransformDirty(node);
+    return true;
 }
 
-bool CaptureRoot(std::byte* root, RootBaseline& output) {
-    if (!root || !ReadAt(root, kScaleXOffset, output.scaleX) ||
-        !ReadAt(root, kPositionXOffset, output.positionX) ||
-        !ReadAt(root, kPositionYOffset, output.positionY) ||
-        !std::isfinite(output.scaleX) ||
-        !std::isfinite(output.positionX) ||
-        !std::isfinite(output.positionY) || output.scaleX == 0.0f) {
+bool CaptureRoot(GuiNode* root, RootBaseline& output) {
+    if (!root || !std::isfinite(root->scaleX) ||
+        !std::isfinite(root->posX) || !std::isfinite(root->posY) ||
+        root->scaleX == 0.0f) {
         return false;
     }
 
     output.node = root;
-    std::byte* child{};
-    if (!ReadAt(root, kFirstChildOffset, child)) return false;
+    output.scaleX = root->scaleX;
+    output.positionX = root->posX;
+    output.positionY = root->posY;
+
+    GuiNode* child = root->firstChild;
     while (child && output.childCount < output.children.size()) {
-        std::byte* parent{};
-        ChildBaseline snapshot{};
-        snapshot.node = child;
-        if (!ReadAt(child, kParentOffset, parent) || parent != root ||
-            !ReadAt(child, kScaleXOffset, snapshot.scaleX) ||
-            !ReadAt(child, kPositionXOffset, snapshot.positionX) ||
-            !std::isfinite(snapshot.scaleX) ||
-            !std::isfinite(snapshot.positionX)) {
+        if (child->parent != root || !std::isfinite(child->scaleX) ||
+            !std::isfinite(child->posX)) {
             return false;
         }
+        ChildBaseline snapshot{};
+        snapshot.node = child;
+        snapshot.scaleX = child->scaleX;
+        snapshot.positionX = child->posX;
         output.children[output.childCount++] = snapshot;
-        if (!ReadAt(child, kNextSiblingOffset, child)) return false;
+        child = child->nextSibling;
     }
     if (child) return false;
     if (output.childCount < 2u) return true;
-    std::byte* content{};
-    if (!ReadAt(output.children[1].node, kFirstChildOffset, content)) {
-        return false;
-    }
+
+    GuiNode* const headerGroup = output.children[1].node;
+    GuiNode* content = headerGroup->firstChild;
     for (ChildBaseline& entry : output.headerContent) {
-        std::byte* parent{};
-        if (!content || !ReadAt(content, kParentOffset, parent) ||
-            parent != output.children[1].node ||
-            !ReadAt(content, kPositionXOffset, entry.positionX) ||
-            !std::isfinite(entry.positionX)) {
+        if (!content || content->parent != headerGroup ||
+            !std::isfinite(content->posX)) {
             return true;
         }
         entry.node = content;
-        if (!ReadAt(content, kNextSiblingOffset, content)) return false;
+        entry.positionX = content->posX;
+        content = content->nextSibling;
     }
     output.headerContentValid = content == nullptr;
     return true;
 }
 
-bool CaptureFrameBaseline(void* product) {
-    if (!product || !patch::memory::IsReadable(
-            product, kProductChromeContainerOffset + sizeof(void*))) {
-        return false;
-    }
+bool CaptureFrameBaseline(MainMenuProduct* product) {
+    if (!product || !product->chromeContainer) return false;
 
     FrameBaseline next{};
     next.product = product;
-    std::byte* container{};
-    std::memcpy(&container,
-                static_cast<std::byte*>(product) +
-                    kProductChromeContainerOffset,
-                sizeof(container));
-    if (!container || !patch::memory::IsReadable(
-            container, kFirstChildOffset + sizeof(void*))) {
-        return false;
-    }
-
-    std::byte* root{};
-    std::memcpy(&root, container + kFirstChildOffset, sizeof(root));
+    GuiNode* root = product->chromeContainer->firstChild;
     for (RootBaseline& snapshot : next.roots) {
         if (!CaptureRoot(root, snapshot)) return false;
-        std::byte* sibling{};
-        if (!ReadAt(root, kNextSiblingOffset, sibling)) return false;
-        root = sibling;
+        root = root->nextSibling;
     }
 
     next.valid = true;
@@ -314,40 +270,30 @@ bool CaptureFrameBaseline(void* product) {
     return true;
 }
 
-bool FrameBaselineMatches(void* product) {
+bool FrameBaselineMatches(const MainMenuProduct* product) {
     if (!g_frameBaseline.valid || g_frameBaseline.product != product ||
-        !product) {
+        !product || !product->chromeContainer) {
         return false;
     }
 
-    std::byte* container{};
-    std::byte* root{};
-    // The baseline was validated when captured. While this product is being drawn,
-    // just verify the expected node layout instead of VirtualQuerying every pointer again.
-    container = TrustedField<std::byte*>(
-        static_cast<std::byte*>(product), kProductChromeContainerOffset);
-    if (!container) return false;
-    root = TrustedField<std::byte*>(container, kFirstChildOffset);
+    GuiNode* root = product->chromeContainer->firstChild;
     for (const RootBaseline& baseline : g_frameBaseline.roots) {
         if (!root || root != baseline.node) return false;
-        std::byte* child = TrustedField<std::byte*>(
-            baseline.node, kFirstChildOffset);
+        GuiNode* child = baseline.node->firstChild;
         for (std::size_t index = 0u; index < baseline.childCount; ++index) {
             if (child != baseline.children[index].node) return false;
-            child = TrustedField<std::byte*>(child, kNextSiblingOffset);
+            child = child->nextSibling;
         }
         if (child) return false;
         if (baseline.headerContentValid) {
-            std::byte* content = TrustedField<std::byte*>(
-                baseline.children[1].node, kFirstChildOffset);
+            GuiNode* content = baseline.children[1].node->firstChild;
             for (const ChildBaseline& item : baseline.headerContent) {
                 if (content != item.node) return false;
-                content = TrustedField<std::byte*>(
-                    content, kNextSiblingOffset);
+                content = content->nextSibling;
             }
             if (content) return false;
         }
-        root = TrustedField<std::byte*>(root, kNextSiblingOffset);
+        root = root->nextSibling;
     }
     return true;
 }
@@ -359,22 +305,18 @@ bool ApplyRoot(RootBaseline& root, float safeScaleX,
         kAuthoredCenterX * ((1.0f / safeScaleX) - 1.0f);
     bool rootChanged{};
     if (!root.node ||
-        !WriteTrustedFloatIfChanged(root.node, kScaleXOffset,
-                                    rootScale, rootChanged) ||
-        !WriteTrustedFloatIfChanged(root.node, kPositionXOffset,
-                                    rootPosition, rootChanged) ||
-        !WriteTrustedFloatIfChanged(root.node, kPositionYOffset,
-                                    root.positionY + verticalOffset,
-                                    rootChanged)) {
+        !WriteFloatIfChanged(root.node->scaleX, rootScale, rootChanged) ||
+        !WriteFloatIfChanged(root.node->posX, rootPosition, rootChanged) ||
+        !WriteFloatIfChanged(root.node->posY,
+                             root.positionY + verticalOffset, rootChanged)) {
         return false;
     }
-    if (rootChanged) MarkTrustedTransformDirty(root.node);
+    if (rootChanged) MarkTransformDirty(root.node);
 
     for (std::size_t index = 0; index < root.childCount; ++index) {
         ChildBaseline& child = root.children[index];
         const bool backing = index == 0u;
-        const float currentPosition = TrustedField<float>(
-            child.node, kPositionXOffset);
+        const float currentPosition = child.node->posX;
         if (!std::isfinite(currentPosition)) return false;
         if (footer && !backing && child.positionApplied &&
             std::fabs(currentPosition - child.appliedPositionX) >
@@ -388,90 +330,70 @@ bool ApplyRoot(RootBaseline& root, float safeScaleX,
             : kAuthoredCenterX +
                 (child.positionX - kAuthoredCenterX) * safeScaleX;
         if (footer && !backing && index + 1u == root.childCount &&
-            TrustedField<const void*>(child.node, 0u) ==
-                g_imageBase + 0x009E8F58u) {
+            VtableRva(child.node, g_imageBase) == kFooterRightAnchorVtableRva) {
             childPosition += kAuthoredCenterX * (1.0f - safeScaleX);
         }
         bool childChanged{};
-        if (!WriteTrustedFloatIfChanged(child.node, kScaleXOffset,
-                                        childScale, childChanged) ||
-            !WriteTrustedFloatIfChanged(child.node, kPositionXOffset,
-                                        childPosition, childChanged)) {
+        if (!WriteFloatIfChanged(child.node->scaleX, childScale, childChanged) ||
+            !WriteFloatIfChanged(child.node->posX, childPosition, childChanged)) {
             return false;
         }
-        if (childChanged) MarkTrustedTransformDirty(child.node);
+        if (childChanged) MarkTransformDirty(child.node);
         child.appliedPositionX = childPosition;
         child.positionApplied = true;
     }
     if (!footer && root.headerContentValid && safeScaleX < 1.0f) {
-        const float overscan = kAuthoredCenterX *
-            ((1.0f / safeScaleX) - 1.0f);
-        for (const ChildBaseline& node : root.headerContent) {
-            bool changed{};
-            if (!WriteTrustedFloatIfChanged(node.node, kPositionXOffset,
-                                            node.positionX - overscan,
-                                            changed)) return false;
-            if (changed) MarkTrustedTransformDirty(node.node);
+        const float overscan = kAuthoredCenterX * ((1.0f / safeScaleX) - 1.0f);
+        for (const ChildBaseline& entry : root.headerContent) {
+            if (!SetNodePositionX(entry.node, entry.positionX - overscan)) {
+                return false;
+            }
         }
     }
     return true;
 }
 
-bool CaptureParkingBaseline(void* mainMenu) {
-    ParkingBaseline next{};
-    std::byte* topMenu{};
-    if (!mainMenu || !g_imageBase ||
-        !ReadAt(static_cast<std::byte*>(mainMenu),
-                kProductActiveSubproductOffset, topMenu) || !topMenu) {
-        return false;
+TopMenuProduct* ActiveTopMenu(const MainMenuProduct* mainMenu) {
+    if (!mainMenu || !g_imageBase || !mainMenu->activeSubproduct) return nullptr;
+    if (VtableRva(mainMenu->activeSubproduct, g_imageBase) !=
+        kMainTopMenuVtableRva) {
+        return nullptr;
     }
+    return reinterpret_cast<TopMenuProduct*>(mainMenu->activeSubproduct);
+}
 
-    const void* vtable{};
-    if (!ReadAt(topMenu, 0u, vtable) ||
-        vtable != g_imageBase + kMainTopMenuVtableRva) {
-        return false;
-    }
+bool CaptureParkingBaseline(const MainMenuProduct* mainMenu) {
+    TopMenuProduct* const topMenu = ActiveTopMenu(mainMenu);
+    if (!topMenu || !topMenu->header) return false;
 
-    std::byte* header{};
-    std::byte* child{};
-    if (!ReadAt(topMenu, kTopMenuHeaderOffset, header) || !header ||
-        !ReadAt(header, kFirstChildOffset, child)) {
-        return false;
-    }
-    while (child) {
-        float positionX{};
-        if (!ReadAt(child, kPositionXOffset, positionX)) return false;
-        if (positionX <= kHiddenHeaderThresholdX) {
-            next.product = topMenu;
-            next.hiddenHeader = child;
-            next.positionX = positionX;
-            next.valid = true;
-            g_parkingBaseline = next;
+    for (GuiNode* child = topMenu->header->firstChild;
+         child; child = child->nextSibling) {
+        if (child->posX <= kHiddenHeaderThresholdX) {
+            g_parkingBaseline = {topMenu, child, child->posX, true};
             return true;
         }
-        if (!ReadAt(child, kNextSiblingOffset, child)) return false;
     }
     return false;
 }
 
-bool ParkingBaselineMatches(std::byte* topMenu, float overscan) {
-    if (!g_parkingBaseline.valid ||
-        g_parkingBaseline.product != topMenu ||
-        !g_parkingBaseline.hiddenHeader) {
+bool ParkingBaselineMatches(const TopMenuProduct* topMenu, float overscan) {
+    if (!g_parkingBaseline.valid || g_parkingBaseline.product != topMenu ||
+        !topMenu || !g_parkingBaseline.hiddenHeader || !topMenu->header) {
         return false;
     }
+    // Verify hiddenHeader is still a live direct child before dereferencing it.
+    bool stillChild = false;
+    for (GuiNode* child = topMenu->header->firstChild;
+         child; child = child->nextSibling) {
+        if (child == g_parkingBaseline.hiddenHeader) {
+            stillChild = true;
+            break;
+        }
+    }
+    if (!stillChild) return false;
 
-    std::byte* header{};
-    std::byte* parent{};
-    float positionX{};
-    if (!ReadAt(topMenu, kTopMenuHeaderOffset, header) || !header ||
-        !ReadAt(g_parkingBaseline.hiddenHeader, kParentOffset, parent) ||
-        parent != header ||
-        !ReadAt(g_parkingBaseline.hiddenHeader,
-                kPositionXOffset, positionX) ||
-        !std::isfinite(positionX)) {
-        return false;
-    }
+    const float positionX = g_parkingBaseline.hiddenHeader->posX;
+    if (!std::isfinite(positionX)) return false;
     return std::fabs(positionX - g_parkingBaseline.positionX) <=
             kTransformEpsilon ||
         std::fabs(positionX -
@@ -479,15 +401,14 @@ bool ParkingBaselineMatches(std::byte* topMenu, float overscan) {
             kTransformEpsilon;
 }
 
-void ApplySubmenuParking(void* mainMenu, float overscan) {
+void ApplySubmenuParking(const MainMenuProduct* mainMenu, float overscan) {
     if (overscan <= 0.0f) {
         g_parkingBaseline = {};
         return;
     }
 
-    std::byte* topMenu{};
-    if (!ReadAt(static_cast<std::byte*>(mainMenu),
-                kProductActiveSubproductOffset, topMenu)) {
+    TopMenuProduct* const topMenu = ActiveTopMenu(mainMenu);
+    if (!topMenu) {
         g_parkingBaseline = {};
         return;
     }
@@ -499,83 +420,44 @@ void ApplySubmenuParking(void* mainMenu, float overscan) {
     if (!SetNodePositionX(g_parkingBaseline.hiddenHeader,
                           g_parkingBaseline.positionX - overscan)) {
         g_parkingBaseline = {};
-        return;
     }
 }
 
-void ApplyMainTopMenuPartyAnchor(void* mainMenu, float verticalOverscan) {
-    std::byte* topMenu{};
-    const void* topMenuVtable{};
-    std::byte* topMenuRoot{};
-    std::byte* partyRoot{};
-    const void* partyVtable{};
-    std::byte* partyParent{};
-    if (!mainMenu || !g_imageBase) return;
-    topMenu = TrustedField<std::byte*>(
-        static_cast<std::byte*>(mainMenu), kProductActiveSubproductOffset);
-    if (!topMenu) {
-        g_partyAnchorValidation = {};
+void ApplyMainTopMenuPartyAnchor(const MainMenuProduct* mainMenu,
+                                 float verticalOverscan) {
+    TopMenuProduct* const topMenu = ActiveTopMenu(mainMenu);
+    if (!topMenu || !topMenu->root || !topMenu->partyRoot) return;
+    if (VtableRva(topMenu->partyRoot, g_imageBase) !=
+            kMainTopMenuPartyVtableRva ||
+        topMenu->partyRoot->parent != topMenu->root) {
         return;
-    }
-    topMenuVtable = TrustedField<void*>(topMenu, 0u);
-    if (topMenuVtable != g_imageBase + kMainTopMenuVtableRva) {
-        g_partyAnchorValidation = {};
-        return;
-    }
-
-    topMenuRoot = TrustedField<std::byte*>(
-        topMenu, kProductRootOffset);
-    partyRoot = TrustedField<std::byte*>(
-        topMenu, kMainTopMenuPartyRootOffset);
-    if (!topMenuRoot || !partyRoot) {
-        g_partyAnchorValidation = {};
-        return;
-    }
-    const bool previouslyValidated =
-        g_partyAnchorValidation.mainMenu == mainMenu &&
-        g_partyAnchorValidation.topMenu == topMenu &&
-        g_partyAnchorValidation.topMenuRoot == topMenuRoot &&
-        g_partyAnchorValidation.partyRoot == partyRoot;
-    if (!previouslyValidated &&
-        !patch::memory::IsWritable(
-            partyRoot, kDirtyFlagsOffset + sizeof(std::uint32_t))) {
-        g_partyAnchorValidation = {};
-        return;
-    }
-    partyVtable = TrustedField<void*>(partyRoot, 0u);
-    partyParent = TrustedField<std::byte*>(partyRoot, kParentOffset);
-    if (partyVtable != g_imageBase + kMainTopMenuPartyVtableRva ||
-        partyParent != topMenuRoot) {
-        g_partyAnchorValidation = {};
-        return;
-    }
-    if (!previouslyValidated) {
-        g_partyAnchorValidation = {
-            mainMenu, topMenu, topMenuRoot, partyRoot};
     }
 
     bool changed{};
-    if (!WriteTrustedFloatIfChanged(partyRoot, kPositionYOffset,
-                                    verticalOverscan, changed)) {
-        return;
+    if (WriteFloatIfChanged(topMenu->partyRoot->posY,
+                            verticalOverscan, changed) && changed) {
+        MarkTransformDirty(topMenu->partyRoot);
     }
-    if (changed) MarkTrustedTransformDirty(partyRoot);
 }
 
-void ApplyWideFrame(void* product) {
+void ApplyWideFrame(MainMenuProduct* product) {
     const display::AspectRatio aspect = display::CurrentAspectRatio();
     if (!aspect.valid || !aspect.correctionRequired) {
         g_frameBaseline = {};
-        g_partyAnchorValidation = {};
+        g_parkingBaseline = {};
+        g_listBaselines = {};
+        g_nextListBaseline = 0u;
         return;
     }
     if (!FrameBaselineMatches(product)) {
         g_frameBaseline = {};
-        g_partyAnchorValidation = {};
+        g_parkingBaseline = {};
+        g_listBaselines = {};
+        g_nextListBaseline = 0u;
         if (!CaptureFrameBaseline(product)) return;
     }
 
-    const float safeScaleX = aspect.valid &&
+    const float safeScaleX =
             aspect.safeScaleX >= kMinimumSafeScaleX &&
             aspect.safeScaleX < 1.0f
         ? aspect.safeScaleX : 1.0f;
@@ -587,27 +469,25 @@ void ApplyWideFrame(void* product) {
         if (!ApplyRoot(g_frameBaseline.roots[index], safeScaleX,
                        verticalOffset, index == 1u)) {
             g_frameBaseline = {};
-            g_partyAnchorValidation = {};
             return;
         }
     }
     ApplySubmenuParking(product, WideOverscan());
     ApplyMainTopMenuPartyAnchor(product, verticalOverscan);
-
 }
 
-float ApproximateWorldX(std::byte* node) {
+float ApproximateWorldX(const GuiNode* node) {
     float positionX{};
     for (unsigned depth = 0u; node && depth < kMaximumParentDepth; ++depth) {
-        positionX += TrustedField<float>(node, kPositionXOffset);
-        node = TrustedField<std::byte*>(node, kParentOffset);
+        positionX += node->posX;
+        node = node->parent;
     }
     return positionX;
 }
 
-ListBaseline* FindListBaseline(std::byte* list, std::byte* parent) {
+ListBaseline* FindListBaseline(const GuiListNode* list, const GuiNode* parent) {
     for (ListBaseline& baseline : g_listBaselines) {
-        if (baseline.node == list && baseline.parent == parent) return &baseline;
+        if (baseline.list == list && baseline.parent == parent) return &baseline;
     }
     return nullptr;
 }
@@ -616,26 +496,25 @@ bool Matches(float value, float expected) {
     return std::fabs(value - expected) <= kTransformEpsilon;
 }
 
-void CaptureListBaseline(ListBaseline& baseline, std::byte* list,
-                         std::byte* parent) {
+void CaptureListBaseline(ListBaseline& baseline, GuiListNode* list,
+                         GuiNode* parent) {
     baseline = {};
-    baseline.node = list;
+    baseline.list = list;
     baseline.parent = parent;
-    baseline.positionX = TrustedField<float>(list, kPositionXOffset);
-    baseline.maximumTextWidth =
-        TrustedField<float>(list, kListMaximumTextWidthOffset);
-    const float worldX = ApproximateWorldX(list);
+    baseline.positionX = list->node.posX;
+    baseline.maximumTextWidth = list->maximumTextWidth;
+    const float worldX = ApproximateWorldX(&list->node);
     baseline.eligible = std::isfinite(baseline.positionX) &&
         std::isfinite(baseline.maximumTextWidth) &&
         baseline.maximumTextWidth > 0.0f &&
         worldX >= kLeftListMinimumX && worldX <= kLeftListMaximumX;
 }
 
-void ApplyListLayout(std::byte* list) {
+void ApplyListLayout(GuiListNode* list) {
     if (!list || !MainMenuWasRecentlyDrawn()) return;
 
     const float overscan = WideOverscan();
-    std::byte* parent = TrustedField<std::byte*>(list, kParentOffset);
+    GuiNode* const parent = list->node.parent;
     ListBaseline* baseline = FindListBaseline(list, parent);
     if (!baseline) {
         if (overscan <= 0.0f) return;
@@ -643,17 +522,14 @@ void ApplyListLayout(std::byte* list) {
             g_nextListBaseline++ % g_listBaselines.size()];
         CaptureListBaseline(*baseline, list, parent);
     } else {
-        const float positionX = TrustedField<float>(list, kPositionXOffset);
-        const float maximumTextWidth =
-            TrustedField<float>(list, kListMaximumTextWidthOffset);
-        const bool knownPosition = Matches(positionX, baseline->positionX) ||
-            Matches(positionX,
+        const bool knownPosition =
+            Matches(list->node.posX, baseline->positionX) ||
+            Matches(list->node.posX,
                     baseline->positionX - baseline->appliedOverscan);
-        const bool knownWidth = Matches(maximumTextWidth,
-                                        baseline->maximumTextWidth) ||
-            Matches(maximumTextWidth,
-                    baseline->maximumTextWidth +
-                        baseline->appliedOverscan);
+        const bool knownWidth =
+            Matches(list->maximumTextWidth, baseline->maximumTextWidth) ||
+            Matches(list->maximumTextWidth,
+                    baseline->maximumTextWidth + baseline->appliedOverscan);
         if (!knownPosition || !knownWidth) {
             CaptureListBaseline(*baseline, list, parent);
         }
@@ -661,63 +537,56 @@ void ApplyListLayout(std::byte* list) {
     if (!baseline->eligible) return;
 
     const float correctedPositionX = baseline->positionX - overscan;
-    const bool positionChanged = !Matches(
-        TrustedField<float>(list, kPositionXOffset), correctedPositionX);
-    TrustedField<float>(list, kPositionXOffset) = correctedPositionX;
-    TrustedField<float>(list, kListMaximumTextWidthOffset) =
-        baseline->maximumTextWidth + overscan;
+    const bool positionChanged = !Matches(list->node.posX, correctedPositionX);
+    list->node.posX = correctedPositionX;
+    list->maximumTextWidth = baseline->maximumTextWidth + overscan;
     if (positionChanged) {
-        TrustedField<std::uint32_t>(list, kDirtyFlagsOffset) |= kTransformDirty;
+        MarkTransformDirty(&list->node);
     }
     baseline->appliedOverscan = overscan;
-
 }
 
-void ShiftTrustedNode(std::byte* node, float offset) {
+void ShiftTrustedNode(GuiNode* node, float offset) {
     if (!node || offset == 0.0f) return;
-    TrustedField<float>(node, kPositionXOffset) += offset;
-    TrustedField<std::uint32_t>(node, kDirtyFlagsOffset) |= kTransformDirty;
+    node->posX += offset;
+    MarkTransformDirty(node);
 }
 
-void ApplyInventoryRightAnchors(void* product) {
+void ApplyInventoryRightAnchors(InventoryProduct* product) {
     const float overscan = WideOverscan();
     if (!product || overscan <= 0.0f) return;
 
-    auto* bytes = static_cast<std::byte*>(product);
-    std::byte* partyRoot =
-        TrustedField<std::byte*>(bytes, kInventoryPartyRootOffset);
-    std::byte* child = partyRoot
-        ? TrustedField<std::byte*>(partyRoot, kFirstChildOffset) : nullptr;
+    GuiNode* const partyRoot = product->partyRoot;
+    GuiNode* child = partyRoot ? partyRoot->firstChild : nullptr;
     for (std::size_t count = 0u;
          child && count < kMaximumDirectChildren; ++count) {
-        std::byte* next = TrustedField<std::byte*>(child, kNextSiblingOffset);
-        if (TrustedField<std::byte*>(child, kParentOffset) == partyRoot &&
-            TrustedField<float>(child, kPositionXOffset) >=
-                kInventoryRightChildMinimumX) {
+        GuiNode* const next = child->nextSibling;
+        if (child->parent == partyRoot &&
+            child->posX >= kInventoryRightChildMinimumX) {
             ShiftTrustedNode(child, overscan);
         }
         child = next;
     }
 
-    ShiftTrustedNode(
-        TrustedField<std::byte*>(bytes, kInventoryRightEdgeOffset), overscan);
+    ShiftTrustedNode(product->rightEdge, overscan);
 }
 
 int __fastcall MainMenuDrawHook(void* product, void*, int layer) {
     g_lastMainMenuDrawTick.store(GetTickCount(), std::memory_order_release);
-    ApplyWideFrame(product);
+    ApplyWideFrame(static_cast<MainMenuProduct*>(product));
     return g_originalDraw ? g_originalDraw(product, layer) : 0;
 }
 
 int __fastcall GuiListUpdateHook(void* list, void*, float delta) {
-    ApplyListLayout(static_cast<std::byte*>(list));
+    ApplyListLayout(static_cast<GuiListNode*>(list));
     return g_originalListUpdate ? g_originalListUpdate(list, delta) : 0;
 }
 
 void* __fastcall InventoryConstructHook(void* product, void*) {
     void* result = g_originalInventoryConstruct
         ? g_originalInventoryConstruct(product) : product;
-    ApplyInventoryRightAnchors(result ? result : product);
+    ApplyInventoryRightAnchors(
+        static_cast<InventoryProduct*>(result ? result : product));
     return result;
 }
 
@@ -744,7 +613,7 @@ BOOL CALLBACK InitializeOnce(PINIT_ONCE, PVOID, PVOID*) {
         LogWarning("XIII-2 main-menu wide layout disabled: executable contract mismatch");
         return TRUE;
     }
-    g_imageBase = image->Bytes().data();
+    g_imageBase = reinterpret_cast<std::uintptr_t>(image->Bytes().data());
 
     const auto target = [&image](std::uint32_t rva) {
         return const_cast<std::byte*>(image->At(rva, 1u)->data());
@@ -777,8 +646,9 @@ BOOL CALLBACK InitializeOnce(PINIT_ONCE, PVOID, PVOID*) {
 
 } // namespace
 
-void Initialize() {
+bool Initialize() {
     InitOnceExecuteOnce(&g_initializeOnce, &InitializeOnce, nullptr, nullptr);
+    return g_inventoryConstructDetour.IsInstalled();
 }
 
 } // namespace novafix::game::xiii2_main_menu_frame

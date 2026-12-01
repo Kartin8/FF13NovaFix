@@ -2,6 +2,6 @@
 
 namespace novafix::game::xiii2_hud_sampling {
 
-void Install();
+bool Install();
 
 } // namespace novafix::game::xiii2_hud_sampling

@@ -1,7 +1,5 @@
 #include "game/titles/lightning_returns/ui/text_editor/game_text_converter.h"
 
-#include "patch/memory_access.h"
-
 #include <windows.h>
 
 #include <cstddef>
@@ -71,10 +69,7 @@ bool GameTextToWideString(
     const NativeApi& api, const char* source, std::wstring& result) {
     result.clear();
     if (!source || !*source) return true;
-    if (!api.gameTextToWide ||
-        !patch::memory::IsReadable(source, 1u)) {
-        return false;
-    }
+    if (!api.gameTextToWide) return false;
     const unsigned int required = api.gameTextToWide(nullptr, source);
     if (required > 4096u) return false;
     result.assign(static_cast<std::size_t>(required) + 1u, L'\0');

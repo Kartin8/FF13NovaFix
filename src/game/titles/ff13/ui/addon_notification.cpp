@@ -35,7 +35,6 @@ constexpr std::uint32_t kProductLookupRva = 0x004EE9C0u;
 constexpr std::uint32_t kSelectChoiceRva = 0x005F79A0u;
 constexpr std::uint32_t kSetLayerRva = 0x0060B4A0u;
 constexpr std::uint32_t kGuiManagerSlotRva = 0x02426A4Cu;
-constexpr unsigned kSteamAppId = 292120u;
 
 constexpr std::array<std::uint8_t, 16> kStartupLogoCompletePrefix{
     0x55, 0x8B, 0xEC, 0x8B, 0x0D, 0x44, 0x12, 0x73,
@@ -163,8 +162,7 @@ void* OpenPluginNativeMessage(
     const compat::native_notifications::OpenRequest& request,
     bool reportFailure) {
     std::vector<char> native;
-    if (!startup_module_notification::NativeText(
-            message, kSteamAppId, native)) {
+    if (!startup_module_notification::NativeText(message, native)) {
         if (reportFailure) {
             LogWarning("XIII add-on native notification conversion failed");
         }
@@ -214,7 +212,8 @@ bool FocusPluginNativeMessage(void* product) {
 }
 
 int __fastcall MessageCloseHook(void* product, void*, int reason) {
-    if (compat::native_notifications::ShouldSuppressClose(product)) {
+    if (compat::native_notifications::HasActiveNotification() &&
+        compat::native_notifications::ShouldSuppressClose(product)) {
         return 0;
     }
     return g_originalMessageClose
@@ -229,26 +228,29 @@ unsigned int __fastcall ProductUpdateCompleteHook(
     void* product, void*, int delta) {
     const unsigned int result = g_originalProductUpdateComplete
         ? g_originalProductUpdateComplete(product, delta) : 0u;
-    const auto* bytes = static_cast<const std::byte*>(product);
-    const bool closed = product &&
-        patch::memory::IsReadable(bytes + 58u, 1u) &&
-        static_cast<unsigned char>(bytes[58]) == 3u;
-    if (closed) {
-        compat::native_notifications::NotifyClosed(product);
-    }
-    if (!g_hookSetReady.load(std::memory_order_acquire) ||
-        !startup_module_notification::Pending()) {
-        return result;
-    }
-
-    if (closed) {
-        std::wstring signature;
-        if (startup_module_notification::CompleteProduct(
-                product, signature)) {
-            g_dialogOpen.store(false, std::memory_order_release);
-            startup_module_notification::Persist(
-                std::move(signature), "XIII");
+    const bool hasActive =
+        compat::native_notifications::HasActiveNotification();
+    const bool startupPending = startup_module_notification::Pending();
+    if (product && (hasActive || startupPending)) {
+        const bool closed = *(static_cast<const BYTE*>(product) + 58u) == 3u;
+        if (closed) {
+            if (hasActive) {
+                compat::native_notifications::NotifyClosed(product);
+            }
+            if (startupPending &&
+                g_hookSetReady.load(std::memory_order_acquire)) {
+                std::wstring signature;
+                if (startup_module_notification::CompleteProduct(
+                        product, signature)) {
+                    g_dialogOpen.store(false, std::memory_order_release);
+                    startup_module_notification::Persist(
+                        std::move(signature), "XIII");
+                }
+            }
         }
+    }
+    if (compat::native_notifications::NeedsFallbackPump()) {
+        compat::native_notifications::Pump();
     }
     return result;
 }
@@ -263,7 +265,7 @@ int __cdecl StartupLogoCompleteHook() {
 
     std::vector<char> native;
     void* product = startup_module_notification::NativeMessageText(
-                        message, 292120u, native)
+                        message, native)
         ? OpenMessage(
               native.data(),
               NOVAFIX_PLUGIN_NATIVE_NOTIFICATION_ACKNOWLEDGE, true)

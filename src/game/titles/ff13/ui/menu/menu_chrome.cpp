@@ -1,11 +1,9 @@
 #include "game/titles/ff13/ui/menu/menu_chrome.h"
 
-#include "display/aspect_runtime.h"
+#include "display/aspect_ratio.h"
 #include "game/core/image_view.h"
-#include "game/titles/ff13/ui/menu/menu_column_layout.h"
-#include "game/titles/ff13/ui/menu/menu_contract.h"
+#include "game/titles/ff13/ui/ff13_gui.h"
 #include "patch/detour32.h"
-#include "patch/memory_access.h"
 
 #include <windows.h>
 
@@ -17,18 +15,29 @@
 namespace novafix::game::ff13_ui::menu_chrome {
 namespace {
 
-using menu_contract::kPartyStatusValueVtableRva;
-using menu_contract::kBackdropVtableRva;
-using menu_contract::kNodeParentOffset;
-using menu_contract::kNodeFirstChildOffset;
-using menu_contract::kNodeNextSiblingOffset;
-using menu_contract::kNodeDirtyFlagsOffset;
-
-constexpr std::uint32_t kMainMenuUpdateRva = 0x9B5720u - 0x400000u;
-constexpr std::size_t kChromeContainerOffset = 0xA0u;
+constexpr std::uint32_t kMainMenuUpdateRva = Rva(0x9B5720u);
 constexpr std::array<std::byte, 6> kMainMenuUpdatePrefix{
     std::byte{0x55}, std::byte{0x8B}, std::byte{0xEC}, std::byte{0x83},
     std::byte{0xEC}, std::byte{0x7C}};
+
+struct MainMenuChromeProduct {
+    BYTE pad_00[0x88];
+    int mode;              // +0x88
+    BYTE pad_8C[0x04];
+    GuiNode* gil;          // +0x90
+    BYTE pad_94[0x04];
+    GuiNode* time;         // +0x98
+    GuiNode* backdrop;     // +0x9C
+    GuiNode* container;    // +0xA0
+    BYTE pad_A4[0x0C];
+    GuiNode* guide;        // +0xB0
+};
+static_assert(offsetof(MainMenuChromeProduct, mode)      == 0x88u);
+static_assert(offsetof(MainMenuChromeProduct, gil)       == 0x90u);
+static_assert(offsetof(MainMenuChromeProduct, time)      == 0x98u);
+static_assert(offsetof(MainMenuChromeProduct, backdrop)  == 0x9Cu);
+static_assert(offsetof(MainMenuChromeProduct, container) == 0xA0u);
+static_assert(offsetof(MainMenuChromeProduct, guide)     == 0xB0u);
 
 using MainMenuUpdateFn = int (__thiscall*)(void*, float);
 
@@ -38,82 +47,62 @@ void* g_backdropVtable{};
 std::uintptr_t g_imageBase{};
 thread_local Context g_chromeUpdate{};
 
-template <typename T>
-T& Field(void* object, std::size_t offset) {
-    return *reinterpret_cast<T*>(static_cast<std::byte*>(object) + offset);
-}
-
-void* Target(const ImageView& image, std::uint32_t rva) {
-    const auto range = image.At(rva, 1u);
-    return range ? const_cast<std::byte*>(range->data()) : nullptr;
-}
-
 class ScopedChromeUpdate {
 public:
-    explicit ScopedChromeUpdate(void* menu) : previous_(g_chromeUpdate) {
+    explicit ScopedChromeUpdate(void* menuPtr) : previous_(g_chromeUpdate) {
         g_chromeUpdate = {};
         const auto aspect = display::CurrentAspectRatio();
-        if (!menu || !aspect.valid || !aspect.correctionRequired) return;
-        const int mode = Field<int>(menu, 0x88u);
-        if (mode == 3 || mode == 4) return;
-        void* container = Field<void*>(menu, kChromeContainerOffset);
-        if (!container || !patch::memory::IsReadable(container, 0x18u)) return;
-        void* header = Field<void*>(container, kNodeFirstChildOffset);
-        if (!header || !patch::memory::IsWritable(
-                header, kNodeDirtyFlagsOffset + sizeof(std::uint32_t))) return;
-        void* footer = Field<void*>(header, kNodeNextSiblingOffset);
-        if (!footer || !patch::memory::IsWritable(
-                footer, kNodeDirtyFlagsOffset + sizeof(std::uint32_t)) ||
-            Field<void*>(header, kNodeParentOffset) != container ||
-            Field<void*>(footer, kNodeParentOffset) != container ||
-            Field<void*>(footer, kNodeNextSiblingOffset) != nullptr) return;
+        if (!menuPtr || !aspect.valid || !aspect.correctionRequired) return;
+
+        const auto* const menu =
+            static_cast<const MainMenuChromeProduct*>(menuPtr);
+        if (menu->mode == 3 || menu->mode == 4) return;
+
+        GuiNode* const container = menu->container;
+        if (!container) return;
+        GuiNode* const header = container->firstChild;
+        if (!header) return;
+        GuiNode* const footer = header->nextSibling;
+        if (!footer ||
+            header->parent != container || footer->parent != container ||
+            footer->nextSibling != nullptr) {
+            return;
+        }
+
         const float offset = 360.0f * (1.0f / aspect.safeScaleY - 1.0f);
         if (!std::isfinite(offset)) return;
+
         g_chromeUpdate = {header, footer, offset};
-        void* backdrop = Field<void*>(menu, 0x9Cu);
-        if (backdrop && patch::memory::IsWritable(
-                backdrop, kNodeDirtyFlagsOffset + sizeof(std::uint32_t)) &&
-            Field<void*>(backdrop, 0u) == g_backdropVtable) {
-            g_chromeUpdate.backdrop = backdrop;
+        if (menu->backdrop && menu->backdrop->vtable == g_backdropVtable) {
+            g_chromeUpdate.backdrop = menu->backdrop;
         }
         g_chromeUpdate.widthScale = 1.0f / aspect.safeScaleX;
         g_chromeUpdate.heightScale = 1.0f / aspect.safeScaleY;
-        void* gil = Field<void*>(menu, 0x90u);
-        void* time = Field<void*>(menu, 0x98u);
-        void* guide = Field<void*>(menu, 0xB0u);
-        const auto footerValue = [footer](void* node) {
-            return node && patch::memory::IsWritable(
-                    node, kNodeDirtyFlagsOffset + sizeof(std::uint32_t)) &&
-                Field<void*>(node, kNodeParentOffset) == footer &&
-                reinterpret_cast<std::uintptr_t>(Field<void*>(node, 0u)) ==
-                    g_imageBase + kPartyStatusValueVtableRva;
-        };
-        if (aspect.safeScaleX < 1.0f &&
-            footerValue(gil) && footerValue(time)) {
-            g_chromeUpdate.footerGil = gil;
-            g_chromeUpdate.footerTime = time;
-            g_chromeUpdate.footerValueOffset =
-                ff13_ui::HorizontalColumnOffset(
-                    aspect, ff13_ui::ColumnSide::Left);
-        }
-        if (aspect.safeScaleX < 1.0f && footerValue(guide)) {
-            g_chromeUpdate.footerGuide = guide;
-            g_chromeUpdate.footerGuideOffset =
-                ff13_ui::HorizontalColumnOffset(
-                    aspect, ff13_ui::ColumnSide::Right);
-        }
+
         if (aspect.safeScaleX < 1.0f) {
-            const auto backing = [](void* root) -> void* {
-                void* child = Field<void*>(root, kNodeFirstChildOffset);
-                return child && patch::memory::IsWritable(
-                        child, kNodeDirtyFlagsOffset + sizeof(std::uint32_t)) &&
-                    Field<void*>(child, kNodeParentOffset) == root &&
-                    Field<void*>(child, kNodeFirstChildOffset) == nullptr
+            const auto isFooterValue = [footer](GuiNode* node) {
+                return node && node->parent == footer &&
+                    VtableRva(node, g_imageBase) == kPartyStatusValueVtableRva;
+            };
+            if (isFooterValue(menu->gil) && isFooterValue(menu->time)) {
+                g_chromeUpdate.footerGil = menu->gil;
+                g_chromeUpdate.footerTime = menu->time;
+                g_chromeUpdate.footerValueOffset = HorizontalColumnOffset(
+                    aspect, ColumnSide::Left);
+            }
+            if (isFooterValue(menu->guide)) {
+                g_chromeUpdate.footerGuide = menu->guide;
+                g_chromeUpdate.footerGuideOffset = HorizontalColumnOffset(
+                    aspect, ColumnSide::Right);
+            }
+            const auto backingChild = [](GuiNode* root) -> GuiNode* {
+                GuiNode* child = root->firstChild;
+                return child && child->parent == root &&
+                        child->firstChild == nullptr
                     ? child : nullptr;
             };
-            g_chromeUpdate.headerBacking = backing(header);
-            g_chromeUpdate.footerBacking = backing(footer);
-            g_chromeUpdate.widthScale = 1.0f / aspect.safeScaleX;
+            g_chromeUpdate.headerBacking = backingChild(header);
+            g_chromeUpdate.footerBacking = backingChild(footer);
         }
     }
 

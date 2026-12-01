@@ -2,7 +2,7 @@
 
 namespace novafix::game::xiii2_frame_pacing_runtime {
 
-void Initialize();
+bool Initialize();
 void Pump();
 
 } // namespace novafix::game::xiii2_frame_pacing_runtime

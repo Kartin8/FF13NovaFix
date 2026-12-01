@@ -2,9 +2,11 @@
 
 namespace novafix::game::xiii2_chain_timing {
 
-void Initialize();
+bool Initialize();
 
-// Supplies real render delta above 30 FPS instead of ChainInstance's fixed 1/30 step
+// Steps ChainInstance (hair/cloth/feathers) at native 30 Hz and interpolates
+// parent-local bone transforms (SLERP rotation + LERP translation) every frame
+// above 30 FPS.
 void Pump();
 
 } // namespace novafix::game::xiii2_chain_timing

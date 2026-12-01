@@ -2,7 +2,6 @@
 
 #include "diagnostics/log.h"
 #include "display/aspect_ratio.h"
-#include "display/aspect_runtime.h"
 #include "game/core/image_view.h"
 #include "patch/detour32.h"
 #include "patch/relative_branch.h"
@@ -39,10 +38,6 @@ constexpr std::array<std::byte, 3> kFullScreenCompositeMode{
 using PresentFn = void (__thiscall*)(void*, void*, int, int);
 using PrimitiveSubmitFn = void (__cdecl*)(int, int, int, int, const void*);
 
-struct MovieDimensions {
-    std::uint32_t width{};
-    std::uint32_t height{};
-};
 struct MovieVertex {
     float x{};
     float y{};
@@ -55,23 +50,24 @@ std::unique_ptr<patch::Transaction> g_primitivePatch;
 std::unique_ptr<patch::Transaction> g_compositePatch;
 PresentFn g_present{};
 PrimitiveSubmitFn g_primitive{};
-thread_local MovieDimensions g_dimensions{};
+thread_local bool g_hasMovieDimensions{};
 
 void __fastcall PresentHook(
     void* manager, void*, void* destination, int a3, int a4) {
     const PresentFn original = g_present;
     if (!original) return;
 
-    const MovieDimensions previous = g_dimensions;
+    const bool previous = g_hasMovieDimensions;
     if (manager) {
         const auto* bytes = static_cast<const std::byte*>(manager);
-        g_dimensions.width = *reinterpret_cast<const std::uint32_t*>(
+        const auto width = *reinterpret_cast<const std::uint32_t*>(
             bytes + kMovieWidthOffset);
-        g_dimensions.height = *reinterpret_cast<const std::uint32_t*>(
+        const auto height = *reinterpret_cast<const std::uint32_t*>(
             bytes + kMovieHeightOffset);
+        g_hasMovieDimensions = (width != 0u && height != 0u);
     }
     original(manager, destination, a3, a4);
-    g_dimensions = previous;
+    g_hasMovieDimensions = previous;
 }
 
 void __cdecl PrimitiveSubmitHook(
@@ -81,8 +77,7 @@ void __cdecl PrimitiveSubmitHook(
     if (!native) return;
 
     const display::AspectRatio target = display::CurrentAspectRatio();
-    const display::AspectFitScale fit =
-        g_dimensions.width != 0u && g_dimensions.height != 0u
+    const display::AspectFitScale fit = g_hasMovieDimensions
         ? display::ResolveWideMovieScale(target.width, target.height)
         : display::AspectFitScale{};
     if (!vertices || primitiveType != 6 || enabled != 4 || stride != 20 ||

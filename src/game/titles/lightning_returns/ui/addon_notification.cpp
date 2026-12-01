@@ -4,6 +4,7 @@
 #include "compat/addons/native_notifications.h"
 #include "game/core/game_profile.h"
 #include "game/core/image_view.h"
+#include "game/shared/ui/startup_module_notification.h"
 #include "game/titles/lightning_returns/ui/message_window.h"
 #include "input/win32_input.h"
 #include "input/xinput_backend.h"
@@ -48,24 +49,9 @@ struct PendingNotification {
     bool opened{};
     bool closed{};
     bool openFailureLogged{};
+    int openFailures{};
     void* product{};
 };
-
-struct LocalizedHeading {
-    int language;
-    const wchar_t* text;
-};
-
-constexpr std::array<LocalizedHeading, 8> kHeadings{{
-    {0, L"\x6B63\x5E38\x306B\x8AAD\x307F\x8FBC\x307E\x308C\x305F\x30A2\x30C9\x30AA\x30F3:"},
-    {1, L"Successfully loaded add-ons:"},
-    {3, L"Componenti aggiuntivi caricati correttamente:"},
-    {4, L"Erfolgreich geladene Add-ons:"},
-    {5, L"Extensions chargees avec succes :"},
-    {6, L"Complementos cargados correctamente:"},
-    {8, L"\xC131\xACF5\xC801\xC73C\xB85C \xBD88\xB7EC\xC628 \xC560\xB4DC\xC628:"},
-    {10, L"\x6210\x529F\x8F09\x5165\x7684\x9644\x52A0\x5143\x4EF6\xFF1A"},
-}};
 
 INIT_ONCE g_installOnce = INIT_ONCE_STATIC_INIT;
 patch::Detour32 g_companyLogoDetour;
@@ -76,24 +62,6 @@ std::atomic_bool g_hooksReady{};
 PredicateFn g_modalState{};
 std::mutex g_mutex;
 PendingNotification g_pending;
-
-std::wstring Localize(std::wstring_view message) {
-    const int language = lr_message_window::Language();
-    const wchar_t* heading = kHeadings[1].text;
-    for (const LocalizedHeading& candidate : kHeadings) {
-        if (candidate.language == language) {
-            heading = candidate.text;
-            break;
-        }
-    }
-
-    const std::size_t details = message.find(L'\n');
-    std::wstring localized(heading);
-    if (details != std::wstring_view::npos) {
-        localized.append(message.substr(details));
-    }
-    return localized;
-}
 
 bool ConfirmInputReleased() {
     if ((GetAsyncKeyState(VK_RETURN) & 0x8000) != 0) return false;
@@ -143,7 +111,8 @@ int __fastcall CompanyLogoHook(void* companyLogo, void*) {
             logOpenDetails = !g_pending.openFailureLogged;
             pendingMessage = g_pending.message;
         }
-        messageToOpen = Localize(pendingMessage);
+        messageToOpen = startup_module_notification::LocalizeHeadingMessage(
+            pendingMessage, lr_message_window::Language());
     }
 
     if (!messageToOpen.empty()) {
@@ -154,19 +123,32 @@ int __fastcall CompanyLogoHook(void* companyLogo, void*) {
                   native.data(), "loaded-module report", logOpenDetails)
             : nullptr;
         bool logOpenFailure{};
+        bool gaveUp{};
         {
             std::scoped_lock lock(g_mutex);
             g_pending.opening = false;
             if (product) {
                 g_pending.product = product;
                 g_pending.opened = true;
-            } else if (!g_pending.openFailureLogged) {
-                g_pending.openFailureLogged = true;
-                logOpenFailure = true;
+            } else {
+                ++g_pending.openFailures;
+                if (!g_pending.openFailureLogged) {
+                    g_pending.openFailureLogged = true;
+                    logOpenFailure = true;
+                }
+                constexpr int kMaximumOpenRetries = 30;
+                if (g_pending.openFailures >= kMaximumOpenRetries) {
+                    g_pending = {};
+                    gaveUp = true;
+                }
             }
         }
         if (logOpenFailure) {
             LogWarning("LR startup notification open failed; intro transition pending retry");
+        }
+        if (gaveUp) {
+            LogWarning("LR startup notification abandoned after repeated open failures to avoid boot softlock");
+            return running;
         }
         return 1;
     }
@@ -178,8 +160,43 @@ int __fastcall CompanyLogoHook(void* companyLogo, void*) {
     return running;
 }
 
+bool CanOpenPluginNativeMessage() {
+    if (!lr_message_window::Available() || !g_modalState ||
+        g_modalState() != 0) {
+        return false;
+    }
+    return !HasPending();
+}
+
+void* OpenPluginNativeMessage(
+    std::wstring_view message,
+    const compat::native_notifications::OpenRequest& request,
+    bool reportFailure) {
+    std::vector<char> native;
+    if (!lr_message_window::ConvertText(message, native)) {
+        if (reportFailure) {
+            LogWarning("LR add-on API native status conversion failed");
+        }
+        return nullptr;
+    }
+    const bool timed =
+        request.mode == NOVAFIX_PLUGIN_NATIVE_NOTIFICATION_TIMED;
+    if (timed) {
+        return lr_message_window::Open(
+            native.data(), "add-on API", reportFailure,
+            request.exclusiveInput ? 2 : 10,
+            request.horizontalAlignment, request.verticalAlignment);
+    }
+    native.pop_back();
+    native.insert(native.end(), {'|', 'O', 'K', '\0'});
+    return lr_message_window::OpenChoice(
+        native.data(), "add-on API", reportFailure, 2,
+        request.horizontalAlignment, request.verticalAlignment);
+}
+
 int __fastcall MessageCloseHook(void* product, void*, int reason) {
-    if (compat::native_notifications::ShouldSuppressClose(product)) {
+    if (compat::native_notifications::HasActiveNotification() &&
+        compat::native_notifications::ShouldSuppressClose(product)) {
         return 0;
     }
     {
@@ -189,14 +206,16 @@ int __fastcall MessageCloseHook(void* product, void*, int reason) {
             g_pending.product = nullptr;
         }
     }
-    compat::native_notifications::NotifyClosed(product);
+    if (compat::native_notifications::HasActiveNotification()) {
+        compat::native_notifications::NotifyClosed(product);
+    }
     return g_originalMessageClose
         ? g_originalMessageClose(product, reason) : 0;
 }
 
 BOOL CALLBACK Initialize(PINIT_ONCE, PVOID, PVOID*) {
     if (CurrentProfile().title != Title::LightningReturns ||
-        !Supports(Capability::SnapshotPhotoMode)) {
+        !Supports(Capability::NativeNotifications)) {
         return TRUE;
     }
 
@@ -211,7 +230,7 @@ BOOL CALLBACK Initialize(PINIT_ONCE, PVOID, PVOID*) {
     const auto messageClose = image->At(
         kGuiMessageCloseRva, kGuiMessageClosePrefix.size());
     const auto modalState = image->At(kModalStateRva, 1u);
-    if (!companyLogo || !messageClose || !modalState ||
+    if (!messageClose || !modalState ||
         !lr_message_window::Bind(*image)) {
         LogWarning("LR post-logo module notification disabled: native contracts unavailable");
         return TRUE;
@@ -219,29 +238,31 @@ BOOL CALLBACK Initialize(PINIT_ONCE, PVOID, PVOID*) {
 
     g_modalState = reinterpret_cast<PredicateFn>(
         const_cast<std::byte*>(modalState->data()));
-    if (!g_companyLogoDetour.Install(
-            "lr-post-logo-loaded-modules",
-            const_cast<std::byte*>(companyLogo->data()),
-            reinterpret_cast<void*>(&CompanyLogoHook),
-            std::as_bytes(std::span{kCompanyLogoIsRunningPrefix}),
-            reinterpret_cast<void**>(&g_originalCompanyLogo))) {
-        g_modalState = nullptr;
-        LogWarning("LR module notification disabled: company-logo completion detour failed");
-        return TRUE;
-    }
     if (!g_messageCloseDetour.Install(
             "lr-post-logo-loaded-modules-close",
             const_cast<std::byte*>(messageClose->data()),
             reinterpret_cast<void*>(&MessageCloseHook),
             std::as_bytes(std::span{kGuiMessageClosePrefix}),
             reinterpret_cast<void**>(&g_originalMessageClose))) {
-        g_companyLogoDetour.RevertAndClear(g_originalCompanyLogo);
         g_modalState = nullptr;
         LogWarning("LR module notification disabled: message-close detour failed");
         return TRUE;
     }
 
-    g_hooksReady.store(true, std::memory_order_release);
+    compat::native_notifications::RegisterBackend({
+        &CanOpenPluginNativeMessage, &OpenPluginNativeMessage,
+        &lr_message_window::Close, &lr_message_window::FocusChoice});
+
+    if (companyLogo && g_companyLogoDetour.Install(
+            "lr-post-logo-loaded-modules",
+            const_cast<std::byte*>(companyLogo->data()),
+            reinterpret_cast<void*>(&CompanyLogoHook),
+            std::as_bytes(std::span{kCompanyLogoIsRunningPrefix}),
+            reinterpret_cast<void**>(&g_originalCompanyLogo))) {
+        g_hooksReady.store(true, std::memory_order_release);
+    } else {
+        LogWarning("LR startup module notification disabled: company-logo detour failed (add-on API notifications remain active)");
+    }
     return TRUE;
 }
 

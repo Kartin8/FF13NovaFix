@@ -54,15 +54,9 @@ bool ExternalCallable(void* target, void* proxyExport,
         !novafix::patch::memory::IsExecutable(target, 1u)) {
         return false;
     }
-    HMODULE owner{};
-    HMODULE proxy{};
-    constexpr DWORD flags = GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
-                            GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT;
-    if (!GetModuleHandleExW(flags, reinterpret_cast<LPCWSTR>(target), &owner) ||
-        !GetModuleHandleExW(flags, reinterpret_cast<LPCWSTR>(proxyExport), &proxy) ||
-        !owner || owner == proxy) {
-        return false;
-    }
+    const HMODULE owner = novafix::path::ModuleForAddress(target);
+    const HMODULE proxy = novafix::path::ModuleForAddress(proxyExport);
+    if (!owner || owner == proxy) return false;
     ownerPath = novafix::path::ModuleFile(owner);
     return !ownerPath.empty();
 }
@@ -87,11 +81,7 @@ ExternalDispatch ResolveNewAddonDispatch(const char* exportName,
         return {};
     }
 
-    HMODULE proxy{};
-    GetModuleHandleExW(
-        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
-            GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-        reinterpret_cast<LPCWSTR>(proxyExport), &proxy);
+    const HMODULE proxy = novafix::path::OwnModule();
     using GetProcAddressFn = FARPROC (WINAPI*)(HMODULE, LPCSTR);
     FARPROC resolved = reinterpret_cast<GetProcAddressFn>(resolverTarget)(
         proxy, exportName);
@@ -109,11 +99,6 @@ ExternalDispatch ResolveNewAddonDispatch(const char* exportName,
     Log("D3D export resolved via add-on resolver: %s owner=%ls",
         exportName, ownerPath.c_str());
     return {true, reinterpret_cast<void*>(resolved)};
-}
-
-bool AddonsLoadedByCurrentCall(bool initializedHere) {
-    return initializedHere &&
-        novafix::compat::addon_loader::LoadedCount() != 0u;
 }
 
 void HookFactory(IDirect3D9* d3d, bool extended) {
@@ -135,23 +120,27 @@ Function BackendOrdinal(WORD ordinal) {
         novafix::d3d9::backend::ExportOrdinal(ordinal));
 }
 
+template <typename Function>
+Function ResolveFactoryTarget(const char* exportName, void* proxyExport) {
+    const bool initializedHere = novafix::runtime::EnsureInitialized();
+    if (initializedHere &&
+        novafix::compat::addon_loader::LoadedCount() != 0u) {
+        const ExternalDispatch dispatch =
+            ResolveNewAddonDispatch(exportName, proxyExport);
+        if (dispatch.intercepted) {
+            return reinterpret_cast<Function>(dispatch.target);
+        }
+    }
+    return reinterpret_cast<Function>(novafix::d3d9::backend::Export(exportName));
+}
+
 } // namespace
 
 extern "C" IDirect3D9* WINAPI Direct3DCreate9(UINT sdkVersion) {
     using Function = IDirect3D9* (WINAPI*)(UINT);
-    const bool initializedHere = novafix::runtime::EnsureInitialized();
-    if (AddonsLoadedByCurrentCall(initializedHere)) {
-        const ExternalDispatch dispatch = ResolveNewAddonDispatch(
-            "Direct3DCreate9", reinterpret_cast<void*>(&Direct3DCreate9));
-        if (dispatch.intercepted) {
-            const auto outer = reinterpret_cast<Function>(dispatch.target);
-            IDirect3D9* d3d = outer ? outer(sdkVersion) : nullptr;
-            HookFactory(d3d, false);
-            return d3d;
-        }
-    }
-    const auto function = BackendExport<Function>("Direct3DCreate9");
-    IDirect3D9* d3d = function ? function(sdkVersion) : nullptr;
+    const auto target = ResolveFactoryTarget<Function>(
+        "Direct3DCreate9", reinterpret_cast<void*>(&Direct3DCreate9));
+    IDirect3D9* d3d = target ? target(sdkVersion) : nullptr;
     HookFactory(d3d, false);
     return d3d;
 }
@@ -164,21 +153,10 @@ extern "C" void WINAPI Direct3D9ForceHybridEnumeration(UINT enabled) {
 
 extern "C" HRESULT WINAPI Direct3DCreate9Ex(UINT sdkVersion, IDirect3D9Ex** output) {
     using Function = HRESULT (WINAPI*)(UINT, IDirect3D9Ex**);
-    const bool initializedHere = novafix::runtime::EnsureInitialized();
-    if (AddonsLoadedByCurrentCall(initializedHere)) {
-        const ExternalDispatch dispatch = ResolveNewAddonDispatch(
-            "Direct3DCreate9Ex", reinterpret_cast<void*>(&Direct3DCreate9Ex));
-        if (dispatch.intercepted) {
-            const auto outer = reinterpret_cast<Function>(dispatch.target);
-            const HRESULT result = outer
-                ? outer(sdkVersion, output) : D3DERR_NOTAVAILABLE;
-            if (SUCCEEDED(result) && output) HookFactory(*output, true);
-            return result;
-        }
-    }
-    const auto function = BackendExport<Function>("Direct3DCreate9Ex");
-    if (!function) return D3DERR_NOTAVAILABLE;
-    const HRESULT result = function(sdkVersion, output);
+    const auto target = ResolveFactoryTarget<Function>(
+        "Direct3DCreate9Ex", reinterpret_cast<void*>(&Direct3DCreate9Ex));
+    if (!target) return D3DERR_NOTAVAILABLE;
+    const HRESULT result = target(sdkVersion, output);
     if (SUCCEEDED(result) && output) HookFactory(*output, true);
     return result;
 }
@@ -186,21 +164,9 @@ extern "C" HRESULT WINAPI Direct3DCreate9Ex(UINT sdkVersion, IDirect3D9Ex** outp
 extern "C" IDirect3D9* WINAPI Direct3DCreate9On12(
     UINT sdkVersion, D3D9ON12_ARGS* overrides, UINT overrideCount) {
     using Function = IDirect3D9* (WINAPI*)(UINT, D3D9ON12_ARGS*, UINT);
-    const bool initializedHere = novafix::runtime::EnsureInitialized();
-    if (AddonsLoadedByCurrentCall(initializedHere)) {
-        const ExternalDispatch dispatch = ResolveNewAddonDispatch(
-            "Direct3DCreate9On12",
-            reinterpret_cast<void*>(&Direct3DCreate9On12));
-        if (dispatch.intercepted) {
-            const auto outer = reinterpret_cast<Function>(dispatch.target);
-            IDirect3D9* d3d = outer
-                ? outer(sdkVersion, overrides, overrideCount) : nullptr;
-            HookFactory(d3d, false);
-            return d3d;
-        }
-    }
-    const auto function = BackendExport<Function>("Direct3DCreate9On12");
-    IDirect3D9* d3d = function ? function(sdkVersion, overrides, overrideCount) : nullptr;
+    const auto target = ResolveFactoryTarget<Function>(
+        "Direct3DCreate9On12", reinterpret_cast<void*>(&Direct3DCreate9On12));
+    IDirect3D9* d3d = target ? target(sdkVersion, overrides, overrideCount) : nullptr;
     HookFactory(d3d, false);
     return d3d;
 }
@@ -209,23 +175,10 @@ extern "C" HRESULT WINAPI Direct3DCreate9On12Ex(
     UINT sdkVersion, D3D9ON12_ARGS* overrides, UINT overrideCount,
     IDirect3D9Ex** output) {
     using Function = HRESULT (WINAPI*)(UINT, D3D9ON12_ARGS*, UINT, IDirect3D9Ex**);
-    const bool initializedHere = novafix::runtime::EnsureInitialized();
-    if (AddonsLoadedByCurrentCall(initializedHere)) {
-        const ExternalDispatch dispatch = ResolveNewAddonDispatch(
-            "Direct3DCreate9On12Ex",
-            reinterpret_cast<void*>(&Direct3DCreate9On12Ex));
-        if (dispatch.intercepted) {
-            const auto outer = reinterpret_cast<Function>(dispatch.target);
-            const HRESULT result = outer
-                ? outer(sdkVersion, overrides, overrideCount, output)
-                : D3DERR_NOTAVAILABLE;
-            if (SUCCEEDED(result) && output) HookFactory(*output, true);
-            return result;
-        }
-    }
-    const auto function = BackendExport<Function>("Direct3DCreate9On12Ex");
-    if (!function) return D3DERR_NOTAVAILABLE;
-    const HRESULT result = function(sdkVersion, overrides, overrideCount, output);
+    const auto target = ResolveFactoryTarget<Function>(
+        "Direct3DCreate9On12Ex", reinterpret_cast<void*>(&Direct3DCreate9On12Ex));
+    if (!target) return D3DERR_NOTAVAILABLE;
+    const HRESULT result = target(sdkVersion, overrides, overrideCount, output);
     if (SUCCEEDED(result) && output) HookFactory(*output, true);
     return result;
 }

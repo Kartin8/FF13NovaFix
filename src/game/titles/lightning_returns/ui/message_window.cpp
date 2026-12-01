@@ -3,7 +3,6 @@
 #include "compat/addons/native_notification_text.h"
 #include "diagnostics/log.h"
 #include "game/core/image_view.h"
-#include "patch/memory_access.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -177,7 +176,7 @@ void* Open(const char* message, const char* purpose, bool logFailure,
 
     void* const product =
         api.createSystemMessage(message, nullptr, 0, 0);
-    if (!product || !patch::memory::IsReadable(product, 60u)) {
+    if (!product) {
         if (logFailure) {
             LogWarning("LR %s native status product is unavailable",
                 purpose);
@@ -192,8 +191,7 @@ void* Open(const char* message, const char* purpose, bool logFailure,
     api.setGuiLayer(product, layer);
 
     void** const vtable = *static_cast<void***>(product);
-    if (!vtable ||
-        !patch::memory::IsReadable(vtable, 80u * sizeof(void*))) {
+    if (!vtable) {
         if (logFailure) {
             LogWarning("LR %s native status vtable is unavailable",
                 purpose);
@@ -228,7 +226,7 @@ void* OpenChoice(const char* message, const char* purpose, bool logFailure,
         0, 0, 1, 1, 0, 0);
     void* const wrapper = api.productLookup(
         *api.guiManagerSlot, productId, 0);
-    if (!wrapper || !patch::memory::IsReadable(wrapper, sizeof(void*))) {
+    if (!wrapper) {
         if (logFailure) {
             LogWarning("LR %s native choice wrapper is unavailable", purpose);
         }
@@ -239,7 +237,7 @@ void* OpenChoice(const char* message, const char* purpose, bool logFailure,
     using GetProductFn = void* (__thiscall*)(void*);
     void* const product =
         reinterpret_cast<GetProductFn>(wrapperVtable[1])(wrapper);
-    if (!product || !patch::memory::IsReadable(product, 60u)) return nullptr;
+    if (!product) return nullptr;
 
     auto* const flags = reinterpret_cast<std::uint32_t*>(
         static_cast<std::byte*>(product) + 56u);
@@ -247,9 +245,7 @@ void* OpenChoice(const char* message, const char* purpose, bool logFailure,
     api.alignMessage(product, horizontalAlignment, verticalAlignment);
     api.setGuiLayer(product, layer);
     void** const vtable = *static_cast<void***>(product);
-    if (!vtable || !patch::memory::IsReadable(vtable, 80u * sizeof(void*))) {
-        return nullptr;
-    }
+    if (!vtable) return nullptr;
     using OpenGuiProductFn = void (__thiscall*)(void*, int, int);
     const auto open = reinterpret_cast<OpenGuiProductFn>(vtable[79]);
     if (!open) return nullptr;
@@ -258,14 +254,9 @@ void* OpenChoice(const char* message, const char* purpose, bool logFailure,
 }
 
 bool Close(void* product) {
-    if (!product || !patch::memory::IsReadable(product, sizeof(void*))) {
-        return false;
-    }
+    if (!product) return false;
     void** const vtable = *static_cast<void***>(product);
-    if (!vtable ||
-        !patch::memory::IsReadable(vtable, 81u * sizeof(void*))) {
-        return false;
-    }
+    if (!vtable) return false;
 
     using CloseGuiProductFn = int (__thiscall*)(void*, int);
     const auto close = reinterpret_cast<CloseGuiProductFn>(vtable[80]);
@@ -276,10 +267,7 @@ bool Close(void* product) {
 
 bool FocusChoice(void* product) {
     const NativeApi api = Api();
-    if (!product || !api.selectChoice ||
-        !patch::memory::IsReadable(product, 148u)) {
-        return false;
-    }
+    if (!product || !api.selectChoice) return false;
     const auto* const selection = reinterpret_cast<const std::int32_t*>(
         static_cast<const std::byte*>(product) + 144u);
     if (*selection >= 0) return true;

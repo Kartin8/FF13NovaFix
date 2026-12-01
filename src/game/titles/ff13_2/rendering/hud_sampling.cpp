@@ -28,6 +28,7 @@ constexpr std::array<std::uint8_t, 1> kDecrementEdi{0x4F};
 constexpr std::array<std::uint8_t, 1> kNop{0x90};
 
 INIT_ONCE g_installOnce = INIT_ONCE_STATIC_INIT;
+bool g_installed{};
 
 BOOL CALLBACK InstallOnce(PINIT_ONCE, PVOID, PVOID*) {
     if (CurrentProfile().title != Title::FinalFantasyXIII2 ||
@@ -70,13 +71,15 @@ BOOL CALLBACK InstallOnce(PINIT_ONCE, PVOID, PVOID*) {
         return TRUE;
     }
 
+    g_installed = true;
     return TRUE;
 }
 
 } // namespace
 
-void Install() {
+bool Install() {
     InitOnceExecuteOnce(&g_installOnce, &InstallOnce, nullptr, nullptr);
+    return g_installed;
 }
 
 } // namespace novafix::game::xiii2_hud_sampling

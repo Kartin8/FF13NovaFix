@@ -20,6 +20,6 @@ display::ScissorRect CorrectScissor(
     display::ScissorRect source, display::ScissorRect corrected,
     const display::AspectRatio& aspect);
 
-void Initialize();
+bool Initialize();
 
 } // namespace novafix::game::xiii2_menu_chrome
