@@ -1,10 +1,10 @@
 #pragma once
 
-#include "input/prompt_policy.h"
+#include "input/activity.h"
 
 namespace novafix::game::lr_prompts {
 
-void Pump();
+bool Initialize();
 input::NativePromptMode CurrentMode();
 bool UsesOppositeConfirmLayout();
 

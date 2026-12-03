@@ -1,7 +1,7 @@
 #include "game/titles/lightning_returns/ui/button_guides/snapshot_hud_guide.h"
 
 #include "diagnostics/log.h"
-#include "patch/memory_access.h"
+#include "game/shared/crystal_language.h"
 
 #include <array>
 #include <cstddef>
@@ -44,21 +44,16 @@ constexpr int kRightTextAlignment = 4;
 constexpr float kAuthoredOffsetX = 15.0f;
 constexpr short kMissingGameGlyph = 0x25A1;
 
-struct LocalizedGuideText {
-    int language;
-    const wchar_t* text;
-    const char* name;
-};
-
-constexpr std::array<LocalizedGuideText, 8> kLocalizedTexts{{
-    {0, L" HUD\x306E\x8868\x793A/\x975E\x8868\x793A", "Japanese"},
-    {1, L" Show/hide HUD", "English"},
-    {3, L" Mostra/nascondi HUD", "Italian"},
-    {4, L" HUD ein-/ausblenden", "German"},
-    {5, L" Afficher/masquer l'ATH", "French"},
-    {6, L" Mostrar/ocultar HUD", "Spanish"},
-    {8, L" HUD \xD45C\xC2DC/\xC228\xAE30\xAE30", "Korean"},
-    {10, L" \x986F\x793A/\x96B1\x85CF HUD", "TraditionalChinese"},
+// Ordered by settings::InterfaceLanguage (English at index 0).
+constexpr std::array<const wchar_t*, 8> kLocalizedTexts{{
+    L" Show/hide HUD",                          // English
+    L" HUD\x306E\x8868\x793A/\x975E\x8868\x793A", // Japanese
+    L" HUD ein-/ausblenden",                    // German
+    L" Afficher/masquer l'ATH",                 // French
+    L" Mostra/nascondi HUD",                    // Italian
+    L" Mostrar/ocultar HUD",                    // Spanish
+    L" HUD \xD45C\xC2DC/\xC228\xAE30\xAE30",    // Korean
+    L" \x986F\x793A/\x96B1\x85CF HUD",          // Traditional Chinese
 }};
 
 using VirtualNoArgumentFn = void* (__thiscall*)(void*);
@@ -66,25 +61,18 @@ using VirtualDestructorFn = int (__thiscall*)(void*, int);
 
 template <typename T>
 bool ReadObjectField(void* object, std::size_t offset, T& value) {
-    if (!object || !patch::memory::IsReadable(
-                       static_cast<std::byte*>(object) + offset,
-                       sizeof(value))) {
-        return false;
-    }
+    if (!object) return false;
     std::memcpy(&value, static_cast<std::byte*>(object) + offset,
                 sizeof(value));
     return true;
 }
 
 void DestroyUnattachedGuiProduct(void* product) {
-    if (!product || !patch::memory::IsReadable(product, sizeof(void*))) return;
+    if (!product) return;
 
     void* vtable{};
     std::memcpy(&vtable, product, sizeof(vtable));
-    if (!vtable || !patch::memory::IsReadable(
-                       vtable, sizeof(VirtualDestructorFn))) {
-        return;
-    }
+    if (!vtable) return;
 
     VirtualDestructorFn destructor{};
     std::memcpy(&destructor, vtable, sizeof(destructor));
@@ -92,24 +80,13 @@ void DestroyUnattachedGuiProduct(void* product) {
 }
 
 bool AttachOwnedChild(void* parent, void* child) {
-    if (!parent || !child ||
-        !patch::memory::IsReadable(
-            parent, kGuiProductNextSiblingOffset + sizeof(void*))) {
-        return false;
-    }
+    if (!parent || !child) return false;
 
     void* previousSibling{};
     std::memcpy(&previousSibling,
                 static_cast<std::byte*>(parent) +
                     kGuiProductLastChildOffset,
                 sizeof(previousSibling));
-    if (previousSibling &&
-        !patch::memory::IsReadable(
-            static_cast<std::byte*>(previousSibling) +
-                kGuiProductNextSiblingOffset,
-            sizeof(void*))) {
-        return false;
-    }
 
     auto* const childBytes = static_cast<std::byte*>(child);
     std::memcpy(childBytes + kGuiProductPreviousSiblingOffset,
@@ -131,17 +108,11 @@ bool AttachOwnedChild(void* parent, void* child) {
 }
 
 void* CallVirtualNoArgument(void* object, std::size_t methodOffset) {
-    if (!object || !patch::memory::IsReadable(object, sizeof(void*))) {
-        return nullptr;
-    }
+    if (!object) return nullptr;
 
     void* vtable{};
     std::memcpy(&vtable, object, sizeof(vtable));
-    if (!vtable || !patch::memory::IsReadable(
-                       static_cast<std::byte*>(vtable) + methodOffset,
-                       sizeof(VirtualNoArgumentFn))) {
-        return nullptr;
-    }
+    if (!vtable) return nullptr;
 
     VirtualNoArgumentFn method{};
     std::memcpy(&method, static_cast<std::byte*>(vtable) + methodOffset,
@@ -197,23 +168,19 @@ float NativeGuideRowStepX(void* lightningLabel, void* takeLabel) {
     return step >= -96.0f && step <= 96.0f ? step : 0.0f;
 }
 
-const LocalizedGuideText& CurrentGuideText(const NativeApi& api) {
+const wchar_t* CurrentGuideText(const NativeApi& api) {
     const int language = api.gameLanguage ? api.gameLanguage() : 1;
-    for (const auto& candidate : kLocalizedTexts) {
-        if (candidate.language == language) return candidate;
-    }
-    return kLocalizedTexts[1];
+    return LookupByNativeLanguageId(kLocalizedTexts, language);
 }
 
-bool BuildSource(const NativeApi& api, CreatedGuide& created,
-                 const LocalizedGuideText*& localized) {
-    localized = &CurrentGuideText(api);
+bool BuildSource(const NativeApi& api, CreatedGuide& created) {
+    const wchar_t* const localizedText = CurrentGuideText(api);
     created.source = {};
     created.sourceByteCount = 0u;
-    if (!api.wideToText || !localized->text) return false;
+    if (!api.wideToText || !localizedText) return false;
 
     const int textBytes =
-        api.wideToText(nullptr, localized->text, kMissingGameGlyph);
+        api.wideToText(nullptr, localizedText, kMissingGameGlyph);
     if (textBytes <= 0 ||
         static_cast<std::size_t>(textBytes) + 3u > created.source.size()) {
         return false;
@@ -225,7 +192,7 @@ bool BuildSource(const NativeApi& api, CreatedGuide& created,
         kButtonCode & 0xFFu)};
     const int converted = api.wideToText(
         reinterpret_cast<char*>(created.source.data() + 2u),
-        localized->text, kMissingGameGlyph);
+        localizedText, kMissingGameGlyph);
     if (converted != textBytes) {
         created.source = {};
         return false;
@@ -274,10 +241,7 @@ bool Create(void* camera, const NativeApi& api, CreatedGuide& created) {
         !api.guiComponentConstructor || !api.textLabelBaseConstructor ||
         !api.textLabelTailConstructor || !api.textLabelInitialize ||
         !api.textLabelRebuild || !api.textLabelGeometry ||
-        !api.gameLanguage || !api.wideToText ||
-        !patch::memory::IsReadable(
-            static_cast<std::byte*>(camera) + kCameraLayoutRootOffset,
-            sizeof(void*))) {
+        !api.gameLanguage || !api.wideToText) {
         return reject("constructor functions unavailable");
     }
 
@@ -296,16 +260,11 @@ bool Create(void* camera, const NativeApi& api, CreatedGuide& created) {
     void* const takeNodePayload =
         CallVirtualNoArgument(takeLayoutNode, 16u);
     void* const takeLabel = CallVirtualNoArgument(takeNodePayload, 72u);
-    if (!layoutNode || !layoutParent || !originalLabel ||
-        !patch::memory::IsReadable(
-            layoutNode,
-            kGuiProductTransformOffset + kGuiProductTransformBytes) ||
-        !patch::memory::IsReadable(originalLabel, kTextLabelObjectBytes)) {
+    if (!layoutNode || !layoutParent || !originalLabel) {
         return reject("authored guide node, parent, or source label unavailable");
     }
 
-    const LocalizedGuideText* localized{};
-    if (!BuildSource(api, created, localized)) {
+    if (!BuildSource(api, created)) {
         return reject("localized native text conversion failed");
     }
 

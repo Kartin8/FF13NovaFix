@@ -5,7 +5,6 @@
 #include "game/core/image_view.h"
 #include "game/shared/ui/prompt_source_store.h"
 #include "patch/detour32.h"
-#include "patch/memory_access.h"
 
 #include <windows.h>
 
@@ -13,7 +12,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <limits>
 #include <span>
 
 namespace novafix::game::xiii2_prompt_layout_registry {
@@ -32,7 +30,6 @@ constexpr std::size_t kTraversalCapacity = 4096u;
 constexpr std::size_t kRootCapacity = 256u;
 constexpr std::size_t kRenderTextOffset = 0xE0u;
 constexpr std::size_t kRenderTextFlagsOffset = 0x164u;
-constexpr std::size_t kRenderTextReadableSize = 0x16Cu;
 constexpr std::size_t kCapturedPromptCapacity = 1024u;
 constexpr std::size_t kCapturedPromptIndexCapacity = 2048u;
 constexpr std::size_t kMaximumCapturedSourceBytes = 2048u;
@@ -114,6 +111,7 @@ void RememberPromptSource(void* renderText, const void* source,
         captureTiming, "hook.ff13-2.prompt-source-capture", 16u);
 
     if (!containsButton) {
+        if (!g_capturedPrompts.MayContain(renderText)) return;
         AcquireSRWLockExclusive(&g_capturedPromptLock);
         g_capturedPrompts.Erase(g_capturedPrompts.Find(renderText));
         ReleaseSRWLockExclusive(&g_capturedPromptLock);
@@ -122,7 +120,9 @@ void RememberPromptSource(void* renderText, const void* source,
 
     std::array<std::byte, kMaximumCapturedSourceBytes> copy;
     std::uint16_t byteCount{};
-    if (!CopyBoundedPromptSource(source, copy, byteCount)) return;
+    if (!CopyBoundedPromptSource(source, copy, byteCount)) {
+        return;
+    }
 
     AcquireSRWLockExclusive(&g_capturedPromptLock);
     const CapturedPromptLookup lookup = g_capturedPrompts.Find(renderText);
@@ -149,41 +149,41 @@ int __cdecl ButtonControlClassifierHook(unsigned int encodedCode) {
 
 bool RebuildCapturedPrompt(void* widget, void* renderText,
                            int preserveMode) {
-    if (!widget || !renderText || !g_textLayoutRebuild ||
-        !patch::memory::IsReadable(widget, kRenderTextOffset + 1u)) {
+    if (!widget || !renderText || !g_textLayoutRebuild) {
         return false;
     }
 
-    bool rebuilt = false;
+    // Grab the permanent fixed-address buffer inside PromptSourceStore under
+    // lock, then release BEFORE calling g_textLayoutRebuild so re-entrant hooks
+    // cannot deadlock while [renderText + 0x168] retains a valid pointer.
+    const void* stableSource{};
     AcquireSRWLockShared(&g_capturedPromptLock);
     const CapturedPromptLookup lookup = g_capturedPrompts.Find(renderText);
     if (lookup.found()) {
         const CapturedPromptSource& captured =
             g_capturedPrompts.At(lookup.record);
         if (captured.byteCount != 0u) {
-            std::array<std::byte, 12> sourceState{};
-            const void* stableSource = captured.bytes.data();
-            const std::uint16_t sourceFlags =
-                preserveMode != 0 ? 1u : 0u;
-            const std::int16_t sourceOffset = 0;
-            std::memcpy(sourceState.data(), &stableSource,
-                        sizeof(stableSource));
-            std::memcpy(sourceState.data() + 8u, &sourceFlags,
-                        sizeof(sourceFlags));
-            std::memcpy(sourceState.data() + 10u, &sourceOffset,
-                        sizeof(sourceOffset));
-
-            g_replayingCapturedPrompt = true;
-            g_textLayoutRebuild(widget, sourceState.data());
-            g_replayingCapturedPrompt = false;
-            rebuilt = true;
+            stableSource = captured.bytes.data();
         }
     }
     ReleaseSRWLockShared(&g_capturedPromptLock);
-    return rebuilt;
+    if (!stableSource) return false;
+
+    std::array<std::byte, 12> sourceState{};
+    const std::uint16_t sourceFlags = preserveMode != 0 ? 1u : 0u;
+    const std::int16_t sourceOffset = 0;
+    std::memcpy(sourceState.data(), &stableSource, sizeof(stableSource));
+    std::memcpy(sourceState.data() + 8u, &sourceFlags, sizeof(sourceFlags));
+    std::memcpy(sourceState.data() + 10u, &sourceOffset, sizeof(sourceOffset));
+
+    g_replayingCapturedPrompt = true;
+    g_textLayoutRebuild(widget, sourceState.data());
+    g_replayingCapturedPrompt = false;
+    return true;
 }
 
 bool HasCapturedPrompt(void* renderText) {
+    if (!g_capturedPrompts.MayContain(renderText)) return false;
     AcquireSRWLockShared(&g_capturedPromptLock);
     const CapturedPromptLookup lookup = g_capturedPrompts.Find(renderText);
     const bool captured = lookup.found() &&
@@ -195,20 +195,14 @@ bool HasCapturedPrompt(void* renderText) {
 int __fastcall RenderTextRebuildHook(void* renderText, void*,
                                      const void* source,
                                      int preserveMode) {
-    static const auto totalPoint = hook_profiler::RegisterDynamicPoint(
-        "hook.ff13-2.prompt-render-text-total");
-    static const auto originalPoint = hook_profiler::RegisterDynamicPoint(
-        "hook.ff13-2.prompt-render-text-original");
-    thread_local std::uint32_t totalSampleCounter{};
-    hook_profiler::Scope totalTiming(
-        totalPoint, (totalSampleCounter++ & 15u) == 0u, 16u);
+    NOVAFIX_PROFILE_SAMPLED_NAMED_SCOPE(
+        totalTiming, "hook.ff13-2.prompt-render-text-total", 16u);
     RenderTextRebuildFn original = g_originalRenderTextRebuild;
     if (!original) return 0;
 
-    thread_local std::uint32_t originalSampleCounter{};
-    const bool selected = (originalSampleCounter++ & 15u) == 0u;
     if (g_replayingCapturedPrompt) {
-        hook_profiler::Scope originalTiming(originalPoint, selected, 16u);
+        NOVAFIX_PROFILE_SAMPLED_NAMED_SCOPE(
+            originalTiming, "hook.ff13-2.prompt-render-text-original", 16u);
         return original(renderText, source, preserveMode);
     }
 
@@ -218,77 +212,14 @@ int __fastcall RenderTextRebuildHook(void* renderText, void*,
     g_promptParseObservation = &observation;
     int result{};
     {
-        hook_profiler::Scope originalTiming(originalPoint, selected, 16u);
+        NOVAFIX_PROFILE_SAMPLED_NAMED_SCOPE(
+            originalTiming, "hook.ff13-2.prompt-render-text-original", 16u);
         result = original(renderText, source, preserveMode);
     }
     g_promptParseObservation = previousObservation;
     RememberPromptSource(renderText, source, observation.containsButton);
     return result;
 }
-
-class ReadableRegionCache {
-public:
-    bool Contains(const void* address, std::size_t size) {
-        if (!address || size == 0u) return false;
-        const auto begin = reinterpret_cast<std::uintptr_t>(address);
-        if (begin > (std::numeric_limits<std::uintptr_t>::max)() - size) {
-            return false;
-        }
-        const std::uintptr_t end = begin + size;
-        for (const Region& region : regions_) {
-            if (begin >= region.begin && end <= region.end) return true;
-        }
-
-        MEMORY_BASIC_INFORMATION information{};
-        if (VirtualQuery(address, &information, sizeof(information)) !=
-                sizeof(information) ||
-            information.State != MEM_COMMIT ||
-            !ReadableProtection(information.Protect)) {
-            return false;
-        }
-        const auto regionBegin = reinterpret_cast<std::uintptr_t>(
-            information.BaseAddress);
-        if (regionBegin >
-            (std::numeric_limits<std::uintptr_t>::max)() -
-                information.RegionSize) {
-            return false;
-        }
-        const std::uintptr_t regionEnd = regionBegin +
-            static_cast<std::uintptr_t>(information.RegionSize);
-        if (begin < regionBegin || end > regionEnd) {
-            return patch::memory::IsReadable(address, size);
-        }
-        regions_[nextRegion_] = {regionBegin, regionEnd};
-        nextRegion_ = (nextRegion_ + 1u) % regions_.size();
-        return true;
-    }
-
-private:
-    struct Region {
-        std::uintptr_t begin{};
-        std::uintptr_t end{};
-    };
-
-    static bool ReadableProtection(DWORD protection) {
-        if ((protection & (PAGE_GUARD | PAGE_NOACCESS)) != 0u) {
-            return false;
-        }
-        switch (protection & 0xFFu) {
-        case PAGE_READONLY:
-        case PAGE_READWRITE:
-        case PAGE_WRITECOPY:
-        case PAGE_EXECUTE_READ:
-        case PAGE_EXECUTE_READWRITE:
-        case PAGE_EXECUTE_WRITECOPY:
-            return true;
-        default:
-            return false;
-        }
-    }
-
-    std::array<Region, 64u> regions_{};
-    std::size_t nextRegion_{};
-};
 
 std::size_t ReflowRoot(void* root) {
     if (!root || !g_originalRenderTextRebuild ||
@@ -303,15 +234,11 @@ std::size_t ReflowRoot(void* root) {
     pending[0] = root;
     std::size_t visited = 0;
     std::size_t refreshed = 0;
-    ReadableRegionCache readableRegions;
 
     while (pendingCount != 0 && visited < kTraversalCapacity) {
         void* const node = pending[--pendingCount];
         ++visited;
-        if (!readableRegions.Contains(
-                node, kNodeNextSiblingOffset + sizeof(void*))) {
-            continue;
-        }
+        if (!node) continue;
 
         auto* const bytes = static_cast<std::byte*>(node);
         void* firstChild{};
@@ -328,10 +255,7 @@ std::size_t ReflowRoot(void* root) {
         }
 
         auto* const renderText = bytes + kRenderTextOffset;
-        if (!HasCapturedPrompt(renderText) ||
-            !readableRegions.Contains(renderText, kRenderTextReadableSize)) {
-            continue;
-        }
+        if (!HasCapturedPrompt(renderText)) continue;
 
         void* embeddedVtable{};
         std::memcpy(&embeddedVtable, renderText, sizeof(embeddedVtable));
@@ -364,19 +288,12 @@ std::size_t ReflowRoot(void* root) {
 }
 
 int __fastcall GuiDrawHook(void* owner, void*, int layer) {
-    static const auto totalPoint = hook_profiler::RegisterDynamicPoint(
-        "hook.ff13-2.prompt-gui-draw-total");
-    static const auto originalPoint = hook_profiler::RegisterDynamicPoint(
-        "hook.ff13-2.prompt-gui-draw-original");
-    thread_local std::uint32_t totalSampleCounter{};
-    hook_profiler::Scope totalTiming(
-        totalPoint, (totalSampleCounter++ & 15u) == 0u, 16u);
+    NOVAFIX_PROFILE_SAMPLED_NAMED_SCOPE(
+        totalTiming, "hook.ff13-2.prompt-gui-draw-total", 16u);
     GuiDrawFn original = g_originalGuiDraw;
     if (!original) return 0;
 
-    if (g_reflowPending && owner &&
-        patch::memory::IsReadable(
-            owner, kGuiRootOffset + sizeof(void*))) {
+    if (g_reflowPending && owner) {
         void* root{};
         std::memcpy(&root, static_cast<std::byte*>(owner) + kGuiRootOffset,
                     sizeof(root));
@@ -389,9 +306,8 @@ int __fastcall GuiDrawHook(void* owner, void*, int layer) {
         }
     }
 
-    thread_local std::uint32_t originalSampleCounter{};
-    hook_profiler::Scope originalTiming(
-        originalPoint, (originalSampleCounter++ & 15u) == 0u, 16u);
+    NOVAFIX_PROFILE_SAMPLED_NAMED_SCOPE(
+        originalTiming, "hook.ff13-2.prompt-gui-draw-original", 16u);
     return original(owner, layer);
 }
 
@@ -405,7 +321,7 @@ void ClearState() {
     g_reflowedRenderTexts = {};
     g_reflowedRenderTextCount = 0u;
     AcquireSRWLockExclusive(&g_capturedPromptLock);
-    g_capturedPrompts = {};
+    g_capturedPrompts.Clear();
     ReleaseSRWLockExclusive(&g_capturedPromptLock);
 }
 

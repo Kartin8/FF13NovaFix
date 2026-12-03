@@ -5,6 +5,7 @@
 #include "diagnostics/hook_profiler.h"
 #include "game/core/image_view.h"
 #include "patch/detour32.h"
+#include "patch/memory_access.h"
 #include "patch/relative_branch.h"
 #include "patch/transaction.h"
 
@@ -14,10 +15,12 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <span>
 #include <utility>
+#include <vector>
 
 namespace novafix::game::lr_prompt_guides {
 namespace {
@@ -42,14 +45,18 @@ constexpr std::size_t kMaximumCapturedGuides = 512u;
 static_assert((kMaximumCapturedGuides & (kMaximumCapturedGuides - 1u)) == 0u);
 constexpr std::size_t kGuideIndexBuckets = 1024u;
 static_assert((kGuideIndexBuckets & (kGuideIndexBuckets - 1u)) == 0u);
+constexpr std::size_t kGuideHintBuckets = 256u;
+static_assert((kGuideHintBuckets & (kGuideHintBuckets - 1u)) == 0u);
 
 struct GuideAssignCallSite {
     std::uint32_t rva;
     std::array<std::uint8_t, 5> expected;
 };
 
-constexpr std::array<GuideAssignCallSite, 3> kGuideAssignCalls{{
-    {0x0008DD96u, {0xE8, 0x25, 0x6C, 0x3F, 0x00}},
+constexpr GuideAssignCallSite kSaveLoadGuideAssignCall{
+    0x0008DD96u, {0xE8, 0x25, 0x6C, 0x3F, 0x00},
+};
+constexpr std::array<GuideAssignCallSite, 2> kSnapshotGuideAssignCalls{{
     {0x00048BE1u, {0xE8, 0xDA, 0xBD, 0x43, 0x00}},
     {0x00048C9Bu, {0xE8, 0x20, 0xBD, 0x43, 0x00}},
 }};
@@ -143,7 +150,8 @@ patch::Detour32 g_textLabelDestructorDetour;
 patch::Detour32 g_textLabelRebuildDetour;
 patch::Detour32 g_buttonGlyphMeasureDetour;
 patch::Detour32 g_snsCameraModeConstructorDetour;
-std::unique_ptr<patch::Transaction> g_guideAssignPatch;
+std::unique_ptr<patch::Transaction> g_saveLoadGuidePatch;
+std::unique_ptr<patch::Transaction> g_snapshotGuidePatch;
 TextLabelDestructorFn g_originalTextLabelDestructor{};
 TextLabelRebuildFn g_textLabelRebuild{};
 TextLabelWrapperFn g_textLabelWrapper{};
@@ -160,13 +168,17 @@ void* g_guiTextLabelVtable{};
 GameLanguageFn g_gameLanguage{};
 GameWideToTextFn g_gameWideToText{};
 SRWLOCK g_guideLock = SRWLOCK_INIT;
-std::array<CapturedGuide, kMaximumCapturedGuides> g_guides{};
+// std::deque keeps every CapturedGuide::bytes buffer at a permanent, fixed
+// address while avoiding megabytes of static BSS at startup.
+std::deque<CapturedGuide> g_guides;
+std::array<std::uint16_t, kMaximumCapturedGuides> g_freeGuideSlots{};
+std::size_t g_freeGuideCount{};
 std::array<GuideIndexEntry, kGuideIndexBuckets> g_guideIndex{};
-std::size_t g_guideCount{};
+std::array<std::atomic<std::uint32_t>, kGuideHintBuckets> g_guideHints{};
 std::recursive_mutex g_nativeGuideMutex;
 std::atomic_uint64_t g_activeRefreshGeneration{};
-void* g_snapshotStandaloneLabel{};
-void* g_snapshotAlignmentReferenceLabel{};
+std::atomic<void*> g_snapshotStandaloneLabel{};
+std::atomic<void*> g_snapshotAlignmentReferenceLabel{};
 
 struct PendingLabelCapture {
     bool containsButton{};
@@ -174,20 +186,26 @@ struct PendingLabelCapture {
 
 thread_local PendingLabelCapture* g_pendingLabelCapture{};
 
-bool IsLiveGuide(const CapturedGuide& guide) {
-    return guide.label != nullptr;
-}
-
 std::size_t GuideBucket(void* label) {
     const auto value = reinterpret_cast<std::uintptr_t>(label);
     return (value >> 4u) & (g_guideIndex.size() - 1u);
 }
 
+std::size_t HintBucket(void* label) {
+    const auto value = reinterpret_cast<std::uintptr_t>(label);
+    return ((value >> 4u) ^ (value >> 12u)) & (kGuideHintBuckets - 1u);
+}
+
+bool MayContain(void* label) {
+    return label &&
+        g_guideHints[HintBucket(label)].load(std::memory_order_acquire) != 0u;
+}
+
 void InsertGuideIndexLocked(void* label, std::size_t guideIndex) {
+    const std::size_t mask = g_guideIndex.size() - 1u;
     const std::size_t start = GuideBucket(label);
     for (std::size_t probe = 0u; probe < g_guideIndex.size(); ++probe) {
-        GuideIndexEntry& candidate =
-            g_guideIndex[(start + probe) & (g_guideIndex.size() - 1u)];
+        GuideIndexEntry& candidate = g_guideIndex[(start + probe) & mask];
         if (!candidate.label) {
             candidate.label = label;
             candidate.guideIndex = static_cast<std::uint16_t>(guideIndex);
@@ -196,66 +214,121 @@ void InsertGuideIndexLocked(void* label, std::size_t guideIndex) {
     }
 }
 
-void RebuildGuideIndexLocked() {
-    g_guideIndex = {};
-    for (std::size_t index = 0u; index < g_guideCount; ++index) {
-        InsertGuideIndexLocked(g_guides[index].label, index);
+void EraseGuideIndexLocked(void* label) {
+    const std::size_t mask = g_guideIndex.size() - 1u;
+    const std::size_t start = GuideBucket(label);
+    for (std::size_t probe = 0u; probe < g_guideIndex.size(); ++probe) {
+        const std::size_t current = (start + probe) & mask;
+        if (!g_guideIndex[current].label) return;
+        if (g_guideIndex[current].label != label) continue;
+
+        std::size_t hole = current;
+        std::size_t next = (hole + 1u) & mask;
+        while (g_guideIndex[next].label) {
+            const std::size_t ideal = GuideBucket(g_guideIndex[next].label);
+            if (((next - ideal) & mask) >= ((next - hole) & mask)) {
+                g_guideIndex[hole] = g_guideIndex[next];
+                hole = next;
+            }
+            next = (next + 1u) & mask;
+        }
+        g_guideIndex[hole] = {};
+        return;
     }
 }
 
-CapturedGuide* FindGuideLocked(void* label) {
-    if (!label) return nullptr;
+std::size_t FindGuideIndexLocked(void* label) {
+    if (!label) return kMaximumCapturedGuides;
 
+    const std::size_t mask = g_guideIndex.size() - 1u;
     const std::size_t start = GuideBucket(label);
     for (std::size_t probe = 0u; probe < g_guideIndex.size(); ++probe) {
-        const GuideIndexEntry& candidate =
-            g_guideIndex[(start + probe) & (g_guideIndex.size() - 1u)];
-        if (!candidate.label) return nullptr;
+        const GuideIndexEntry& candidate = g_guideIndex[(start + probe) & mask];
+        if (!candidate.label) return kMaximumCapturedGuides;
         if (candidate.label == label &&
-            candidate.guideIndex < g_guideCount) {
-            CapturedGuide& guide = g_guides[candidate.guideIndex];
-            return guide.label == label ? &guide : nullptr;
+            candidate.guideIndex < g_guides.size()) {
+            const CapturedGuide& guide = g_guides[candidate.guideIndex];
+            return guide.label == label ? candidate.guideIndex
+                                        : kMaximumCapturedGuides;
         }
     }
-    return nullptr;
+    return kMaximumCapturedGuides;
+}
+
+CapturedGuide* FindGuideLocked(void* label) {
+    const std::size_t index = FindGuideIndexLocked(label);
+    return index < g_guides.size() ? &g_guides[index] : nullptr;
 }
 
 CapturedGuide* ReserveGuideLocked(void* label) {
     if (!label) return nullptr;
     if (CapturedGuide* existing = FindGuideLocked(label)) return existing;
-    if (g_guideCount >= g_guides.size()) return nullptr;
 
-    const std::size_t index = g_guideCount++;
+    std::size_t index = kMaximumCapturedGuides;
+    if (g_freeGuideCount != 0u) {
+        index = g_freeGuideSlots[--g_freeGuideCount];
+    } else if (g_guides.size() < kMaximumCapturedGuides) {
+        index = g_guides.size();
+        g_guides.emplace_back();
+    }
+    if (index >= kMaximumCapturedGuides) return nullptr;
+
     CapturedGuide& guide = g_guides[index];
-    guide = {};
     guide.label = label;
+    guide.vtable = nullptr;
+    guide.preserveMode = 0;
+    guide.byteCount = 0u;
+    guide.kind = CapturedGuide::Kind::None;
+    guide.alignmentContainer = nullptr;
+    guide.alignmentReferenceLabel = nullptr;
+    guide.alignmentBaseX = 0.0f;
+    guide.alignmentRowStepX = 0.0f;
+    guide.refreshGeneration = 0u;
     InsertGuideIndexLocked(label, index);
+    g_guideHints[HintBucket(label)].fetch_add(1u, std::memory_order_release);
     return &guide;
 }
 
-void ForgetGuideLocked(CapturedGuide& guide) {
-    const auto index = static_cast<std::size_t>(&guide - g_guides.data());
-    if (index >= g_guideCount) return;
+void ForgetGuideAtLocked(std::size_t index) {
+    if (index >= g_guides.size()) return;
+    CapturedGuide& guide = g_guides[index];
+    if (!guide.label) return;
 
-    const std::size_t last = g_guideCount - 1u;
-    if (index != last) {
-        g_guides[index] = std::move(g_guides[last]);
+    void* const removedLabel = guide.label;
+    EraseGuideIndexLocked(removedLabel);
+    g_guideHints[HintBucket(removedLabel)].fetch_sub(
+        1u, std::memory_order_release);
+
+    guide.label = nullptr;
+    guide.vtable = nullptr;
+    guide.byteCount = 0u;
+    guide.kind = CapturedGuide::Kind::None;
+    guide.alignmentContainer = nullptr;
+    guide.alignmentReferenceLabel = nullptr;
+    if (g_freeGuideCount < g_freeGuideSlots.size()) {
+        g_freeGuideSlots[g_freeGuideCount++] =
+            static_cast<std::uint16_t>(index);
     }
-    g_guides[last] = {};
-    --g_guideCount;
-    RebuildGuideIndexLocked();
+}
+
+void ForgetGuideLocked(CapturedGuide& guide) {
+    const std::size_t index = FindGuideIndexLocked(guide.label);
+    if (index < g_guides.size()) {
+        ForgetGuideAtLocked(index);
+    }
 }
 
 bool CopyRawSource(
     const void* source,
-    std::array<std::byte, kMaximumCapturedSourceBytes>& output,
+    std::byte* output,
+    std::size_t capacity,
     std::uint16_t& byteCount) {
     byteCount = 0u;
     if (!source) return false;
 
     const auto* const bytes = static_cast<const std::byte*>(source);
     std::size_t offset = 0u;
-    while (offset < output.size()) {
+    while (offset < capacity) {
         const auto first = std::to_integer<unsigned char>(bytes[offset]);
         output[offset] = bytes[offset];
         if (first == 0u) {
@@ -266,7 +339,7 @@ bool CopyRawSource(
             ++offset;
             continue;
         }
-        if (offset + 1u >= output.size()) return false;
+        if (offset + 1u >= capacity) return false;
 
         output[offset + 1u] = bytes[offset + 1u];
         offset += 2u;
@@ -290,13 +363,15 @@ int __fastcall TextLabelRebuildHook(void* label, void*, const void* source,
     if (!original) return 0;
 
     // Capture inline controls before the native parser consumes them.
-    std::array<std::byte, kMaximumCapturedSourceBytes> sourceCopy{};
+    // Intentionally uninitialized: CopyRawSource writes 0..byteCount-1.
+    std::byte sourceCopy[kMaximumCapturedSourceBytes];
     std::uint16_t byteCount{};
     bool sourceCopyReady = false;
     {
         hook_profiler::Scope profile(
             hook_profiler::Point::LrPromptCapturedSourceCopy);
-        sourceCopyReady = CopyRawSource(source, sourceCopy, byteCount);
+        sourceCopyReady = CopyRawSource(
+            source, sourceCopy, sizeof(sourceCopy), byteCount);
     }
 
     PendingLabelCapture pending{};
@@ -311,9 +386,13 @@ int __fastcall TextLabelRebuildHook(void* label, void*, const void* source,
     g_pendingLabelCapture = previousPending;
     if (!label) return result;
 
+    const bool captureReady = pending.containsButton && sourceCopyReady;
+    if (!captureReady && !MayContain(label)) {
+        return result;
+    }
+
     hook_profiler::Scope bookkeeping(
         hook_profiler::Point::LrPromptLabelBookkeeping);
-    const bool captureReady = pending.containsButton && sourceCopyReady;
     void* vtable{};
     if (captureReady) {
         std::memcpy(&vtable, label, sizeof(vtable));
@@ -329,25 +408,12 @@ int __fastcall TextLabelRebuildHook(void* label, void*, const void* source,
 
     if (!captured) captured = ReserveGuideLocked(label);
     if (captured) {
-        const CapturedGuide::Kind kind = captured->kind;
-        void* const alignmentContainer = captured->alignmentContainer;
-        void* const alignmentReferenceLabel =
-            captured->alignmentReferenceLabel;
-        const float alignmentBaseX = captured->alignmentBaseX;
-        const float alignmentRowStepX = captured->alignmentRowStepX;
-        *captured = {};
-        captured->label = label;
         captured->vtable = vtable;
         captured->preserveMode = preserveMode;
         captured->byteCount = byteCount;
-        captured->kind = kind;
-        captured->alignmentContainer = alignmentContainer;
-        captured->alignmentReferenceLabel = alignmentReferenceLabel;
-        captured->alignmentBaseX = alignmentBaseX;
-        captured->alignmentRowStepX = alignmentRowStepX;
         captured->refreshGeneration =
             g_activeRefreshGeneration.load(std::memory_order_acquire);
-        std::memcpy(captured->bytes.data(), sourceCopy.data(), byteCount);
+        std::memcpy(captured->bytes.data(), sourceCopy, byteCount);
     }
     ReleaseSRWLockExclusive(&g_guideLock);
     return result;
@@ -355,18 +421,16 @@ int __fastcall TextLabelRebuildHook(void* label, void*, const void* source,
 
 void ForgetPreviousSnapshotGuides() {
     AcquireSRWLockExclusive(&g_guideLock);
-    std::size_t index = 0u;
-    while (index < g_guideCount) {
-        CapturedGuide& captured = g_guides[index];
-        if (captured.kind == CapturedGuide::Kind::Snapshot ||
-            captured.kind == CapturedGuide::Kind::StandaloneSnapshotHud) {
-            ForgetGuideLocked(captured);
-        } else {
-            ++index;
+    for (std::size_t index = 0u; index < g_guides.size(); ++index) {
+        if (!g_guides[index].label) continue;
+        const CapturedGuide::Kind kind = g_guides[index].kind;
+        if (kind == CapturedGuide::Kind::Snapshot ||
+            kind == CapturedGuide::Kind::StandaloneSnapshotHud) {
+            ForgetGuideAtLocked(index);
         }
     }
-    g_snapshotStandaloneLabel = nullptr;
-    g_snapshotAlignmentReferenceLabel = nullptr;
+    g_snapshotStandaloneLabel.store(nullptr, std::memory_order_release);
+    g_snapshotAlignmentReferenceLabel.store(nullptr, std::memory_order_release);
     ReleaseSRWLockExclusive(&g_guideLock);
 }
 
@@ -377,6 +441,7 @@ void AssignAndCaptureGuide(void* label, const void* stringObject,
 
     original(label, stringObject);
 
+    if (!MayContain(label)) return;
     AcquireSRWLockExclusive(&g_guideLock);
     if (CapturedGuide* captured = FindGuideLocked(label)) {
         captured->kind = kind;
@@ -402,7 +467,8 @@ void __fastcall SnapshotGuideAssignHook(void* label, void*,
 
 bool CreateAndRegisterSnapshotHudGuide(void* camera) {
     AcquireSRWLockShared(&g_guideLock);
-    const bool hasCaptureSlot = g_guideCount < g_guides.size();
+    const bool hasCaptureSlot =
+        (g_guides.size() - g_freeGuideCount) < kMaximumCapturedGuides;
     ReleaseSRWLockShared(&g_guideLock);
     if (!hasCaptureSlot) {
         LogWarning("LR standalone Snapshot HUD guide rejected: persistent-guide registry is full");
@@ -425,38 +491,28 @@ bool CreateAndRegisterSnapshotHudGuide(void* camera) {
     snapshot_hud_guide::CreatedGuide created;
     if (!snapshot_hud_guide::Create(camera, api, created)) return false;
 
-    CapturedGuide* reserved = nullptr;
     AcquireSRWLockExclusive(&g_guideLock);
-    reserved = ReserveGuideLocked(created.label);
-    if (reserved) {
-        *reserved = {};
-        reserved->label = created.label;
-    }
-    ReleaseSRWLockExclusive(&g_guideLock);
+    CapturedGuide* const reserved = ReserveGuideLocked(created.label);
     if (!reserved) {
-        LogWarning("LR standalone Snapshot HUD guide rejected: persistent-guide slot disappeared");
+        ReleaseSRWLockExclusive(&g_guideLock);
+        LogWarning("LR standalone Snapshot HUD guide rejected: persistent-guide registry is full");
         return false;
     }
-
-    AcquireSRWLockExclusive(&g_guideLock);
-    if (reserved->label == created.label) {
-        reserved->vtable = created.vtable;
-        reserved->preserveMode = 0;
-        reserved->byteCount = created.sourceByteCount;
-        reserved->kind = CapturedGuide::Kind::StandaloneSnapshotHud;
-        reserved->alignmentContainer = created.alignmentContainer;
-        reserved->alignmentReferenceLabel =
-            created.alignmentReferenceLabel;
-        reserved->alignmentBaseX = created.alignmentBaseX;
-        reserved->alignmentRowStepX = created.alignmentRowStepX;
-        reserved->refreshGeneration =
-            g_activeRefreshGeneration.load(std::memory_order_acquire);
-        std::memcpy(reserved->bytes.data(), created.source.data(),
-                    created.sourceByteCount);
-        g_snapshotStandaloneLabel = created.label;
-        g_snapshotAlignmentReferenceLabel =
-            created.alignmentReferenceLabel;
-    }
+    reserved->vtable = created.vtable;
+    reserved->preserveMode = 0;
+    reserved->byteCount = created.sourceByteCount;
+    reserved->kind = CapturedGuide::Kind::StandaloneSnapshotHud;
+    reserved->alignmentContainer = created.alignmentContainer;
+    reserved->alignmentReferenceLabel = created.alignmentReferenceLabel;
+    reserved->alignmentBaseX = created.alignmentBaseX;
+    reserved->alignmentRowStepX = created.alignmentRowStepX;
+    reserved->refreshGeneration =
+        g_activeRefreshGeneration.load(std::memory_order_acquire);
+    std::memcpy(reserved->bytes.data(), created.source.data(),
+                created.sourceByteCount);
+    g_snapshotStandaloneLabel.store(created.label, std::memory_order_release);
+    g_snapshotAlignmentReferenceLabel.store(
+        created.alignmentReferenceLabel, std::memory_order_release);
     ReleaseSRWLockExclusive(&g_guideLock);
     return true;
 }
@@ -479,184 +535,186 @@ int __fastcall SnsCameraModeConstructorHook(void* camera, void*, int owner,
 int __fastcall TextLabelDestructorHook(void* label, void*, int destroyFlags) {
     hook_profiler::Scope totalTiming(
         hook_profiler::Point::LrPromptLabelDestroyOwn);
-    // The recursive lock covers the native destructor call.
+    TextLabelDestructorFn original = g_originalTextLabelDestructor;
+
+    const bool possiblyTracked = MayContain(label) ||
+        g_snapshotAlignmentReferenceLabel.load(std::memory_order_acquire) == label ||
+        g_snapshotStandaloneLabel.load(std::memory_order_acquire) == label;
+    if (!possiblyTracked) {
+        hook_profiler::Scope profile(
+            hook_profiler::Point::LrPromptLabelDestroyOriginal);
+        return original ? original(label, destroyFlags) : 0;
+    }
+
+    // The recursive lock covers the native destructor call so RebuildMissing
+    // cannot concurrently rebuild a label mid-destruction.
     std::scoped_lock nativeLock(g_nativeGuideMutex);
     AcquireSRWLockExclusive(&g_guideLock);
     if (CapturedGuide* captured = FindGuideLocked(label)) {
         ForgetGuideLocked(*captured);
     }
-    if (g_snapshotAlignmentReferenceLabel == label) {
-        if (CapturedGuide* standalone =
-                FindGuideLocked(g_snapshotStandaloneLabel)) {
+    if (g_snapshotAlignmentReferenceLabel.load(std::memory_order_relaxed) == label) {
+        void* const standaloneLabel =
+            g_snapshotStandaloneLabel.load(std::memory_order_relaxed);
+        if (CapturedGuide* standalone = FindGuideLocked(standaloneLabel)) {
             standalone->alignmentReferenceLabel = nullptr;
         }
-        g_snapshotAlignmentReferenceLabel = nullptr;
+        g_snapshotAlignmentReferenceLabel.store(
+            nullptr, std::memory_order_release);
     }
-    if (g_snapshotStandaloneLabel == label) {
-        g_snapshotStandaloneLabel = nullptr;
+    if (g_snapshotStandaloneLabel.load(std::memory_order_relaxed) == label) {
+        g_snapshotStandaloneLabel.store(nullptr, std::memory_order_release);
     }
     ReleaseSRWLockExclusive(&g_guideLock);
 
-    TextLabelDestructorFn original = g_originalTextLabelDestructor;
     hook_profiler::Scope profile(
         hook_profiler::Point::LrPromptLabelDestroyOriginal);
     return original ? original(label, destroyFlags) : 0;
 }
 
-bool ValidateCallSites(const ImageView& image) {
-    for (const GuideAssignCallSite& site : kGuideAssignCalls) {
-        const auto range = image.At(site.rva, site.expected.size());
-        if (!range ||
-            std::memcmp(range->data(), site.expected.data(),
-                        site.expected.size()) != 0) {
-            return false;
-        }
-    }
-    return true;
+bool ValidateCallSite(const ImageView& image, const GuideAssignCallSite& site) {
+    const auto range = image.At(site.rva, site.expected.size());
+    return range && std::memcmp(range->data(), site.expected.data(),
+                                site.expected.size()) == 0;
 }
 
-} // namespace
+template <std::size_t Size>
+std::byte* MatchPrefix(const ImageView& image, std::uint32_t rva,
+                       const std::array<std::uint8_t, Size>& prefix) {
+    const auto range = image.At(rva, prefix.size());
+    if (!range || std::memcmp(range->data(), prefix.data(), prefix.size()) != 0) {
+        return nullptr;
+    }
+    return const_cast<std::byte*>(range->data());
+}
 
-bool Install(const ImageView& image) {
-    const auto textLabelDestructorRange = image.At(
-        kTextLabelDestructorRva, kTextLabelDestructorPrefix.size());
-    const auto textLabelRebuildRange = image.At(
-        kTextLabelRebuildRva, kTextLabelRebuildPrefix.size());
-    const auto textLabelWrapperRange = image.At(
-        kTextLabelWrapperRva, kTextLabelWrapperPrefix.size());
-    const auto buttonGlyphMeasureRange = image.At(
-        kButtonGlyphMeasureRva, kButtonGlyphMeasurePrefix.size());
-    const auto snsCameraModeConstructorRange = image.At(
-        kSnsCameraModeConstructorRva,
-        kSnsCameraModeConstructorPrefix.size());
-    const auto layoutNodeFindRange = image.At(
-        kLayoutNodeFindRva, kLayoutNodeFindPrefix.size());
-    const auto gameAllocateRange = image.At(
-        kGameAllocateRva, kGameAllocatePrefix.size());
-    const auto textLabelBaseConstructorRange = image.At(
-        kTextLabelBaseConstructorRva,
-        kTextLabelBaseConstructorPrefix.size());
-    const auto textLabelTailConstructorRange = image.At(
-        kTextLabelTailConstructorRva,
-        kTextLabelTailConstructorPrefix.size());
-    const auto textLabelInitializeRange = image.At(
-        kTextLabelInitializeRva, kTextLabelInitializePrefix.size());
-    const auto textLabelGeometryRange = image.At(
-        kTextLabelGeometryRva, kTextLabelGeometryPrefix.size());
-    const auto guiComponentConstructorRange = image.At(
-        kGuiComponentConstructorRva,
-        kGuiComponentConstructorPrefix.size());
+void InstallSnapshotHudGuidesBestEffort(
+    const ImageView& image, std::byte* textLabelDestructor) {
+    std::byte* const snsCameraModeConstructor = MatchPrefix(
+        image, kSnsCameraModeConstructorRva, kSnsCameraModeConstructorPrefix);
+    std::byte* const layoutNodeFind = MatchPrefix(
+        image, kLayoutNodeFindRva, kLayoutNodeFindPrefix);
+    std::byte* const gameAllocate = MatchPrefix(
+        image, kGameAllocateRva, kGameAllocatePrefix);
+    std::byte* const textLabelBaseConstructor = MatchPrefix(
+        image, kTextLabelBaseConstructorRva, kTextLabelBaseConstructorPrefix);
+    std::byte* const textLabelTailConstructor = MatchPrefix(
+        image, kTextLabelTailConstructorRva, kTextLabelTailConstructorPrefix);
+    std::byte* const textLabelInitialize = MatchPrefix(
+        image, kTextLabelInitializeRva, kTextLabelInitializePrefix);
+    std::byte* const textLabelGeometry = MatchPrefix(
+        image, kTextLabelGeometryRva, kTextLabelGeometryPrefix);
+    std::byte* const guiComponentConstructor = MatchPrefix(
+        image, kGuiComponentConstructorRva, kGuiComponentConstructorPrefix);
     const auto guiTextLabelVtable = image.Address32(
         kGuiTextLabelVtableRva, sizeof(void*));
-    const auto gameLanguageRange = image.At(
-        kGameLanguageRva, kGameLanguagePrefix.size());
-    const auto gameWideToTextRange = image.At(
-        kGameWideToTextRva, kGameWideToTextPrefix.size());
-    if (!ValidateCallSites(image) || !textLabelDestructorRange ||
-        !textLabelRebuildRange || !textLabelWrapperRange ||
-        !buttonGlyphMeasureRange || !snsCameraModeConstructorRange ||
-        !layoutNodeFindRange || !gameAllocateRange ||
-        !textLabelBaseConstructorRange || !textLabelTailConstructorRange ||
-        !textLabelInitializeRange || !textLabelGeometryRange ||
-        !guiComponentConstructorRange || !guiTextLabelVtable ||
-        !gameLanguageRange || !gameWideToTextRange) {
-        LogWarning("LR dynamic prompts disabled: persistent guide RVA contract is outside the image");
-        return false;
+    std::byte* const gameLanguage = MatchPrefix(
+        image, kGameLanguageRva, kGameLanguagePrefix);
+    std::byte* const gameWideToText = MatchPrefix(
+        image, kGameWideToTextRva, kGameWideToTextPrefix);
+
+    bool callSitesMatch = true;
+    for (const GuideAssignCallSite& site : kSnapshotGuideAssignCalls) {
+        if (!ValidateCallSite(image, site)) {
+            callSitesMatch = false;
+            break;
+        }
+    }
+    if (!callSitesMatch || !snsCameraModeConstructor || !layoutNodeFind ||
+        !gameAllocate || !textLabelBaseConstructor ||
+        !textLabelTailConstructor || !textLabelInitialize ||
+        !textLabelGeometry || !guiComponentConstructor ||
+        !guiTextLabelVtable || !gameLanguage || !gameWideToText) {
+        LogWarning("LR Snapshot HUD button guide disabled (executable conflict); core dynamic prompts remain active");
+        return;
     }
 
-    std::byte* const textLabelDestructor =
-        const_cast<std::byte*>(textLabelDestructorRange->data());
-    std::byte* const textLabelRebuild =
-        const_cast<std::byte*>(textLabelRebuildRange->data());
-    std::byte* const textLabelWrapper =
-        const_cast<std::byte*>(textLabelWrapperRange->data());
-    std::byte* const buttonGlyphMeasure =
-        const_cast<std::byte*>(buttonGlyphMeasureRange->data());
-    std::byte* const snsCameraModeConstructor =
-        const_cast<std::byte*>(snsCameraModeConstructorRange->data());
-    std::byte* const layoutNodeFind =
-        const_cast<std::byte*>(layoutNodeFindRange->data());
-    std::byte* const gameAllocate =
-        const_cast<std::byte*>(gameAllocateRange->data());
-    std::byte* const textLabelBaseConstructor =
-        const_cast<std::byte*>(textLabelBaseConstructorRange->data());
-    std::byte* const textLabelTailConstructor =
-        const_cast<std::byte*>(textLabelTailConstructorRange->data());
-    std::byte* const textLabelInitialize =
-        const_cast<std::byte*>(textLabelInitializeRange->data());
-    std::byte* const textLabelGeometry =
-        const_cast<std::byte*>(textLabelGeometryRange->data());
-    std::byte* const guiComponentConstructor =
-        const_cast<std::byte*>(guiComponentConstructorRange->data());
-    std::byte* const gameLanguage =
-        const_cast<std::byte*>(gameLanguageRange->data());
-    std::byte* const gameWideToText =
-        const_cast<std::byte*>(gameWideToTextRange->data());
     void* const guiTextLabelVtableAddress = reinterpret_cast<void*>(
         static_cast<std::uintptr_t>(*guiTextLabelVtable));
     void* guiTextLabelDestructor{};
     std::memcpy(&guiTextLabelDestructor, guiTextLabelVtableAddress,
                 sizeof(guiTextLabelDestructor));
-    if (std::memcmp(textLabelDestructor,
-                    kTextLabelDestructorPrefix.data(),
-                    kTextLabelDestructorPrefix.size()) != 0 ||
-        std::memcmp(textLabelRebuild, kTextLabelRebuildPrefix.data(),
-                    kTextLabelRebuildPrefix.size()) != 0 ||
-        std::memcmp(textLabelWrapper, kTextLabelWrapperPrefix.data(),
-                    kTextLabelWrapperPrefix.size()) != 0 ||
-        std::memcmp(buttonGlyphMeasure,
-                    kButtonGlyphMeasurePrefix.data(),
-                    kButtonGlyphMeasurePrefix.size()) != 0 ||
-        std::memcmp(snsCameraModeConstructor,
-                    kSnsCameraModeConstructorPrefix.data(),
-                    kSnsCameraModeConstructorPrefix.size()) != 0 ||
-        std::memcmp(layoutNodeFind, kLayoutNodeFindPrefix.data(),
-                    kLayoutNodeFindPrefix.size()) != 0 ||
-        std::memcmp(gameAllocate, kGameAllocatePrefix.data(),
-                    kGameAllocatePrefix.size()) != 0 ||
-        std::memcmp(textLabelBaseConstructor,
-                    kTextLabelBaseConstructorPrefix.data(),
-                    kTextLabelBaseConstructorPrefix.size()) != 0 ||
-        std::memcmp(textLabelTailConstructor,
-                    kTextLabelTailConstructorPrefix.data(),
-                    kTextLabelTailConstructorPrefix.size()) != 0 ||
-        std::memcmp(textLabelInitialize,
-                    kTextLabelInitializePrefix.data(),
-                    kTextLabelInitializePrefix.size()) != 0 ||
-        std::memcmp(textLabelGeometry, kTextLabelGeometryPrefix.data(),
-                    kTextLabelGeometryPrefix.size()) != 0 ||
-        std::memcmp(guiComponentConstructor,
-                    kGuiComponentConstructorPrefix.data(),
-                    kGuiComponentConstructorPrefix.size()) != 0 ||
-        std::memcmp(gameLanguage, kGameLanguagePrefix.data(),
-                    kGameLanguagePrefix.size()) != 0 ||
-        std::memcmp(gameWideToText, kGameWideToTextPrefix.data(),
-                    kGameWideToTextPrefix.size()) != 0 ||
-        guiTextLabelDestructor != textLabelDestructor) {
-        LogWarning("LR dynamic prompts disabled: persistent guide executable contract mismatch");
-        return false;
+    if (guiTextLabelDestructor != textLabelDestructor) {
+        LogWarning("LR Snapshot HUD button guide disabled (vtable mismatch); core dynamic prompts remain active");
+        return;
     }
 
     g_layoutNodeFind = reinterpret_cast<LayoutNodeFindFn>(layoutNodeFind);
     g_gameAllocate = reinterpret_cast<GameAllocateFn>(gameAllocate);
     g_textLabelBaseConstructor =
-        reinterpret_cast<TextLabelBaseConstructorFn>(
-            textLabelBaseConstructor);
+        reinterpret_cast<TextLabelBaseConstructorFn>(textLabelBaseConstructor);
     g_textLabelTailConstructor =
-        reinterpret_cast<TextLabelTailConstructorFn>(
-            textLabelTailConstructor);
+        reinterpret_cast<TextLabelTailConstructorFn>(textLabelTailConstructor);
     g_textLabelInitialize =
         reinterpret_cast<TextLabelInitializeFn>(textLabelInitialize);
     g_textLabelGeometry =
         reinterpret_cast<TextLabelGeometryFn>(textLabelGeometry);
     g_guiComponentConstructor =
-        reinterpret_cast<GuiComponentConstructorFn>(
-            guiComponentConstructor);
+        reinterpret_cast<GuiComponentConstructorFn>(guiComponentConstructor);
     g_guiTextLabelVtable = guiTextLabelVtableAddress;
     g_gameLanguage = reinterpret_cast<GameLanguageFn>(gameLanguage);
     g_gameWideToText = reinterpret_cast<GameWideToTextFn>(gameWideToText);
-    g_textLabelWrapper =
-        reinterpret_cast<TextLabelWrapperFn>(textLabelWrapper);
+
+    const auto imageBytes = image.Bytes();
+    auto snapshotPatch = std::make_unique<patch::Transaction>(
+        "lr-snapshot-guide-assignments",
+        std::span<std::byte>(const_cast<std::byte*>(imageBytes.data()),
+                             imageBytes.size()),
+        patch::registry::Kind::Detour);
+    bool callsDefined = true;
+    for (const GuideAssignCallSite& site : kSnapshotGuideAssignCalls) {
+        const auto call = image.At(site.rva, site.expected.size());
+        const auto replacement = call
+            ? patch::EncodeRelativeCall32(
+                  reinterpret_cast<std::uintptr_t>(call->data()),
+                  reinterpret_cast<std::uintptr_t>(&SnapshotGuideAssignHook))
+            : std::nullopt;
+        if (!replacement ||
+            !snapshotPatch->Add(
+                site.rva, std::as_bytes(std::span{site.expected}),
+                *replacement)) {
+            callsDefined = false;
+            break;
+        }
+    }
+    if (!callsDefined ||
+        snapshotPatch->Apply() != patch::ApplyStatus::Applied) {
+        LogWarning("LR Snapshot HUD button guide call-site patch skipped; core dynamic prompts remain active");
+        return;
+    }
+
+    if (!g_snsCameraModeConstructorDetour.Install(
+            "lr-snapshot-native-hud-guide-object",
+            snsCameraModeConstructor,
+            reinterpret_cast<void*>(&SnsCameraModeConstructorHook),
+            std::as_bytes(std::span{kSnsCameraModeConstructorPrefix}),
+            reinterpret_cast<void**>(&g_originalSnsCameraModeConstructor))) {
+        (void)snapshotPatch->Revert();
+        LogWarning("LR Snapshot HUD button guide constructor hook skipped; core dynamic prompts remain active");
+        return;
+    }
+
+    g_snapshotGuidePatch = std::move(snapshotPatch);
+}
+
+} // namespace
+
+bool Install(const ImageView& image) {
+    std::byte* const textLabelDestructor = MatchPrefix(
+        image, kTextLabelDestructorRva, kTextLabelDestructorPrefix);
+    std::byte* const textLabelRebuild = MatchPrefix(
+        image, kTextLabelRebuildRva, kTextLabelRebuildPrefix);
+    std::byte* const textLabelWrapper = MatchPrefix(
+        image, kTextLabelWrapperRva, kTextLabelWrapperPrefix);
+    std::byte* const buttonGlyphMeasure = MatchPrefix(
+        image, kButtonGlyphMeasureRva, kButtonGlyphMeasurePrefix);
+    if (!textLabelDestructor || !textLabelRebuild || !textLabelWrapper ||
+        !buttonGlyphMeasure || !ValidateCallSite(image, kSaveLoadGuideAssignCall)) {
+        LogWarning("LR dynamic prompts disabled: core button-guide executable contract mismatch");
+        return false;
+    }
+
+    g_textLabelWrapper = reinterpret_cast<TextLabelWrapperFn>(textLabelWrapper);
 
     if (!g_buttonGlyphMeasureDetour.Install(
             "lr-button-glyph-observer", buttonGlyphMeasure,
@@ -689,62 +747,51 @@ bool Install(const ImageView& image) {
     }
 
     const auto imageBytes = image.Bytes();
-    auto guideAssignPatch = std::make_unique<patch::Transaction>(
-        "lr-persistent-guide-assignments",
+    auto saveLoadPatch = std::make_unique<patch::Transaction>(
+        "lr-saveload-guide-assignment",
         std::span<std::byte>(const_cast<std::byte*>(imageBytes.data()),
                              imageBytes.size()),
         patch::registry::Kind::Detour);
-    bool guideCallsDefined = true;
-    for (std::size_t index = 0u; index < kGuideAssignCalls.size(); ++index) {
-        const GuideAssignCallSite& site = kGuideAssignCalls[index];
-        const auto call = image.At(site.rva, site.expected.size());
-        if (!call) {
-            guideCallsDefined = false;
-            break;
-        }
-        const auto replacement = patch::EncodeRelativeCall32(
-            reinterpret_cast<std::uintptr_t>(call->data()),
-            reinterpret_cast<std::uintptr_t>(
-                index == 0u ? &SaveLoadGuideAssignHook
-                            : &SnapshotGuideAssignHook));
-        if (!replacement ||
-            !guideAssignPatch->Add(
-                site.rva, std::as_bytes(std::span{site.expected}),
-                *replacement)) {
-            guideCallsDefined = false;
-            break;
-        }
-    }
-    if (!guideCallsDefined ||
-        guideAssignPatch->Apply() != patch::ApplyStatus::Applied) {
+    const auto saveLoadCall = image.At(
+        kSaveLoadGuideAssignCall.rva, kSaveLoadGuideAssignCall.expected.size());
+    const auto saveLoadReplacement = saveLoadCall
+        ? patch::EncodeRelativeCall32(
+              reinterpret_cast<std::uintptr_t>(saveLoadCall->data()),
+              reinterpret_cast<std::uintptr_t>(&SaveLoadGuideAssignHook))
+        : std::nullopt;
+    if (!saveLoadReplacement ||
+        !saveLoadPatch->Add(
+            kSaveLoadGuideAssignCall.rva,
+            std::as_bytes(std::span{kSaveLoadGuideAssignCall.expected}),
+            *saveLoadReplacement) ||
+        saveLoadPatch->Apply() != patch::ApplyStatus::Applied) {
         Revert();
-        LogWarning("LR dynamic prompts disabled: persistent guide call-site hooks failed");
+        LogWarning("LR dynamic prompts disabled: SaveLoad guide call-site hook failed");
         return false;
     }
-    g_guideAssignPatch = std::move(guideAssignPatch);
+    g_saveLoadGuidePatch = std::move(saveLoadPatch);
 
-    if (!g_snsCameraModeConstructorDetour.Install(
-            "lr-snapshot-native-hud-guide-object",
-            snsCameraModeConstructor,
-            reinterpret_cast<void*>(&SnsCameraModeConstructorHook),
-            std::as_bytes(std::span{kSnsCameraModeConstructorPrefix}),
-            reinterpret_cast<void**>(&g_originalSnsCameraModeConstructor))) {
-        Revert();
-        LogWarning("LR dynamic prompts disabled: Snapshot guide object hook failed");
-        return false;
-    }
-
+    // Best-effort: isolate Snapshot HUD guide hooks so a mod touching Snapshot
+    // (e.g. Savior's Patch) never disables core LR dynamic prompts or notifications.
+    InstallSnapshotHudGuidesBestEffort(image, textLabelDestructor);
     return true;
 }
 
 bool Revert() {
     std::scoped_lock nativeLock(g_nativeGuideMutex);
-    if (g_guideAssignPatch) {
-        if (!g_guideAssignPatch->Revert()) {
-            LogError("LR persistent guide call-site rollback refused: live bindings retained");
+    if (g_snapshotGuidePatch) {
+        if (!g_snapshotGuidePatch->Revert()) {
+            LogError("LR Snapshot guide call-site rollback refused: live bindings retained");
             return false;
         }
-        g_guideAssignPatch.reset();
+        g_snapshotGuidePatch.reset();
+    }
+    if (g_saveLoadGuidePatch) {
+        if (!g_saveLoadGuidePatch->Revert()) {
+            LogError("LR SaveLoad guide call-site rollback refused: live bindings retained");
+            return false;
+        }
+        g_saveLoadGuidePatch.reset();
     }
     if (!g_snsCameraModeConstructorDetour.RevertAndClear(
             g_originalSnsCameraModeConstructor)) {
@@ -779,11 +826,15 @@ bool Revert() {
     g_gameWideToText = nullptr;
     g_activeRefreshGeneration.store(0u, std::memory_order_release);
     AcquireSRWLockExclusive(&g_guideLock);
-    g_guides = {};
+    g_guides.clear();
+    g_freeGuideSlots = {};
+    g_freeGuideCount = 0u;
     g_guideIndex = {};
-    g_guideCount = 0u;
-    g_snapshotStandaloneLabel = nullptr;
-    g_snapshotAlignmentReferenceLabel = nullptr;
+    for (auto& hint : g_guideHints) {
+        hint.store(0u, std::memory_order_release);
+    }
+    g_snapshotStandaloneLabel.store(nullptr, std::memory_order_release);
+    g_snapshotAlignmentReferenceLabel.store(nullptr, std::memory_order_release);
     ReleaseSRWLockExclusive(&g_guideLock);
     return true;
 }
@@ -799,27 +850,52 @@ std::size_t RebuildMissing(std::uint64_t generation) {
     if (!rebuild) return 0u;
 
     std::scoped_lock nativeLock(g_nativeGuideMutex);
-    std::size_t rebuilt = 0u;
-    std::size_t index = 0u;
-    for (;;) {
-        CapturedGuide captured;
-        AcquireSRWLockShared(&g_guideLock);
-        if (index >= g_guideCount) {
-            ReleaseSRWLockShared(&g_guideLock);
-            break;
-        }
-        captured = g_guides[index];
-        ReleaseSRWLockShared(&g_guideLock);
-        if (!IsLiveGuide(captured) || captured.byteCount == 0u ||
-            captured.refreshGeneration == generation) {
-            ++index;
-            continue;
-        }
 
+    // Snapshot lightweight metadata + permanent pinned buffer pointers under
+    // lock, then release before invoking rebuild() so re-entrant hooks cannot
+    // deadlock while the native label retains a valid source pointer.
+    struct ReplayGuide {
+        void* label{};
+        void* vtable{};
+        int preserveMode{};
+        const void* source{};
+        CapturedGuide::Kind kind{CapturedGuide::Kind::None};
+        void* alignmentContainer{};
+        void* alignmentReferenceLabel{};
+        float alignmentBaseX{};
+        float alignmentRowStepX{};
+    };
+    std::vector<ReplayGuide> snapshot;
+    AcquireSRWLockShared(&g_guideLock);
+    snapshot.reserve(g_guides.size());
+    for (const CapturedGuide& guide : g_guides) {
+        if (guide.label && guide.byteCount != 0u &&
+            guide.refreshGeneration != generation) {
+            snapshot.push_back({
+                guide.label,
+                guide.vtable,
+                guide.preserveMode,
+                guide.bytes.data(),
+                guide.kind,
+                guide.alignmentContainer,
+                guide.alignmentReferenceLabel,
+                guide.alignmentBaseX,
+                guide.alignmentRowStepX,
+            });
+        }
+    }
+    ReleaseSRWLockShared(&g_guideLock);
+
+    std::size_t rebuilt = 0u;
+    for (const ReplayGuide& captured : snapshot) {
         auto* const labelBytes = static_cast<std::byte*>(captured.label);
         void* currentVtable{};
-        std::memcpy(&currentVtable, labelBytes, sizeof(currentVtable));
-        if (currentVtable != captured.vtable) {
+        const bool readable = patch::memory::IsReadable(
+            labelBytes, sizeof(currentVtable));
+        if (readable) {
+            std::memcpy(&currentVtable, labelBytes, sizeof(currentVtable));
+        }
+        if (!readable || currentVtable != captured.vtable) {
             AcquireSRWLockExclusive(&g_guideLock);
             if (CapturedGuide* stale = FindGuideLocked(captured.label)) {
                 ForgetGuideLocked(*stale);
@@ -828,7 +904,7 @@ std::size_t RebuildMissing(std::uint64_t generation) {
             continue;
         }
 
-        rebuild(captured.label, captured.bytes.data(), captured.preserveMode);
+        rebuild(captured.label, captured.source, captured.preserveMode);
         if (captured.kind == CapturedGuide::Kind::StandaloneSnapshotHud &&
             captured.alignmentContainer &&
             captured.alignmentReferenceLabel) {
@@ -838,7 +914,6 @@ std::size_t RebuildMissing(std::uint64_t generation) {
                 captured.alignmentRowStepX);
         }
         ++rebuilt;
-        ++index;
     }
     return rebuilt;
 }

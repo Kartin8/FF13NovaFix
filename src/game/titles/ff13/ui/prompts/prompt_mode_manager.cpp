@@ -2,12 +2,12 @@
 #include "game/titles/ff13/ui/prompts/prompt_layout_registry.h"
 
 #include "compat/addons/native_notifications.h"
+#include "d3d9/device/redundant_state_filter.h"
 #include "diagnostics/hook_profiler.h"
 #include "diagnostics/log.h"
 #include "game/core/game_profile.h"
 #include "game/core/image_view.h"
 #include "input/activity.h"
-#include "input/prompt_policy.h"
 #include "patch/detour32.h"
 #include "patch/memory_access.h"
 #include "patch/signature.h"
@@ -116,24 +116,11 @@ void CacheButtonAtlas(void* atlas) {
 }
 
 void* CachedButtonAtlas() {
-    void* cached = g_cachedButtonAtlas.load(
-        std::memory_order_acquire);
-    if (cached && patch::memory::IsReadable(cached, sizeof(void*))) {
-        return cached;
-    }
-    if (cached) {
-        g_cachedButtonAtlas.compare_exchange_strong(
-            cached, nullptr,
-            std::memory_order_acq_rel);
-    }
-    return nullptr;
+    return g_cachedButtonAtlas.load(std::memory_order_acquire);
 }
 
 bool AtlasReady() {
-    return g_controllerAtlasBackup &&
-           patch::memory::IsReadable(
-               g_controllerAtlasBackup, sizeof(void*)) &&
-           *g_controllerAtlasBackup != nullptr;
+    return g_controllerAtlasBackup && *g_controllerAtlasBackup != nullptr;
 }
 
 IDirect3DSurface9* ResolveControllerBackupSurface() {
@@ -333,7 +320,8 @@ void ApplyPendingMode() {
 
     // Save the original controller atlas in system memory before Reset can destroy it,
     // even if no prompt switch is pending.
-    if (AtlasReady()) {
+    if (!g_controllerBackupSnapshot.load(std::memory_order_acquire) &&
+        AtlasReady()) {
         EnsureControllerBackupSnapshot();
     }
 
@@ -394,8 +382,9 @@ void ApplyPendingMode() {
         InterlockedExchange(g_nativePromptFlag, 0);
     }
     ReleaseSRWLockExclusive(&g_atlasMutationLock);
+    d3d9::redundant_state_filter::Invalidate();
 
-    (void)ff13_prompt_layout_registry::Refresh();
+    ff13_prompt_layout_registry::Refresh();
     g_atlasRecoveryPending.store(false, std::memory_order_release);
 }
 
@@ -588,14 +577,16 @@ BOOL CALLBACK Initialize(PINIT_ONCE, PVOID, PVOID*) {
         LogWarning("XIII prompt RenderText lifecycle observer unavailable: stale capture entries reclaimed only on object reuse");
     }
 
+    compat::native_notifications::SetDedicatedPumpActive(true);
     g_available.store(true, std::memory_order_release);
     return TRUE;
 }
 
 } // namespace
 
-void Pump() {
+bool Initialize() {
     InitOnceExecuteOnce(&g_initializeOnce, &Initialize, nullptr, nullptr);
+    return g_available.load(std::memory_order_acquire);
 }
 
 void BeforeDeviceReset() {

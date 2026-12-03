@@ -9,10 +9,8 @@
 #include "game/titles/lightning_returns/ui/button_guides/registry.h"
 #include "game/titles/lightning_returns/ui/text_editor/editor.h"
 #include "input/activity.h"
-#include "input/prompt_policy.h"
 #include "overlay/overlay.h"
 #include "patch/detour32.h"
-#include "patch/memory_access.h"
 #include "settings/input_settings.h"
 
 #include <windows.h>
@@ -212,9 +210,7 @@ char __fastcall PromptRefreshHook(void* state, void*) {
     const NativeMode previous =
         g_selectedMode.load(std::memory_order_acquire);
     const bool switchRequested = desired != NativeMode::Unknown &&
-        desired != previous && state &&
-        patch::memory::IsReadable(
-            static_cast<std::byte*>(state) + kRefreshInitializedOffset, 1u);
+        desired != previous && state != nullptr;
     bool switched = false;
     std::uint64_t refreshGeneration = 0u;
 
@@ -322,14 +318,16 @@ BOOL CALLBACK Initialize(PINIT_ONCE, PVOID, PVOID*) {
         return TRUE;
     }
 
+    compat::native_notifications::SetDedicatedPumpActive(true);
     InstallXInputActivityHook();
     return TRUE;
 }
 
 } // namespace
 
-void Pump() {
+bool Initialize() {
     InitOnceExecuteOnce(&g_initializeOnce, &Initialize, nullptr, nullptr);
+    return g_promptRefreshDetour.IsInstalled();
 }
 
 input::NativePromptMode CurrentMode() {
@@ -342,9 +340,7 @@ input::NativePromptMode CurrentMode() {
 }
 
 bool UsesOppositeConfirmLayout() {
-    return g_nativeConfirmLayout && patch::memory::IsReadable(
-        g_nativeConfirmLayout, sizeof(std::byte)) &&
-        *g_nativeConfirmLayout != std::byte{0};
+    return g_nativeConfirmLayout && *g_nativeConfirmLayout != std::byte{0};
 }
 
 } // namespace novafix::game::lr_prompts

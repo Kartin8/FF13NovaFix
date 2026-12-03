@@ -6,7 +6,7 @@
 #include "game/shared/ui/prompt_source_store.h"
 #include "patch/detour32.h"
 #include "patch/memory_access.h"
-#include "patch/vtable_hook.h"
+#include "patch/pointer_hook.h"
 
 #include <windows.h>
 #include <intrin.h>
@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <cstring>
 #include <span>
+#include <vector>
 
 namespace novafix::game::ff13_prompt_layout_registry {
 namespace {
@@ -99,19 +100,26 @@ void RememberPromptSource(void* renderText, const void* source,
                           bool layoutOwned) {
     if (!renderText) return;
 
-    std::array<std::byte, kMaximumCapturedSourceBytes> copy;
-    std::uint16_t byteCount{};
-    const bool captureReady = containsButton &&
-        CopyBoundedPromptSource(source, copy, byteCount);
-
-    AcquireSRWLockExclusive(&g_capturedPromptLock);
-    const CapturedPromptLookup lookup = g_capturedPrompts.Find(renderText);
-    if (!captureReady) {
-        g_capturedPrompts.Erase(lookup);
+    if (!containsButton) {
+        if (!g_capturedPrompts.MayContain(renderText)) return;
+        AcquireSRWLockExclusive(&g_capturedPromptLock);
+        g_capturedPrompts.Erase(g_capturedPrompts.Find(renderText));
         ReleaseSRWLockExclusive(&g_capturedPromptLock);
         return;
     }
 
+    std::array<std::byte, kMaximumCapturedSourceBytes> copy;
+    std::uint16_t byteCount{};
+    if (!CopyBoundedPromptSource(source, copy, byteCount)) {
+        if (!g_capturedPrompts.MayContain(renderText)) return;
+        AcquireSRWLockExclusive(&g_capturedPromptLock);
+        g_capturedPrompts.Erase(g_capturedPrompts.Find(renderText));
+        ReleaseSRWLockExclusive(&g_capturedPromptLock);
+        return;
+    }
+
+    AcquireSRWLockExclusive(&g_capturedPromptLock);
+    const CapturedPromptLookup lookup = g_capturedPrompts.Find(renderText);
     CapturedPromptSource* const destination =
         g_capturedPrompts.Insert(renderText, lookup);
     if (destination) {
@@ -125,7 +133,7 @@ void RememberPromptSource(void* renderText, const void* source,
 }
 
 void ErasePromptSource(void* renderText) {
-    if (!renderText) return;
+    if (!renderText || !g_capturedPrompts.MayContain(renderText)) return;
     AcquireSRWLockExclusive(&g_capturedPromptLock);
     g_capturedPrompts.Erase(g_capturedPrompts.Find(renderText));
     ReleaseSRWLockExclusive(&g_capturedPromptLock);
@@ -200,7 +208,7 @@ void ClearState() {
     g_textLayoutRebuild = nullptr;
     g_renderTextVtable = nullptr;
     AcquireSRWLockExclusive(&g_capturedPromptLock);
-    g_capturedPrompts = {};
+    g_capturedPrompts.Clear();
     ReleaseSRWLockExclusive(&g_capturedPromptLock);
 }
 
@@ -294,11 +302,10 @@ bool Revert() {
     return clean;
 }
 
-RefreshResult Refresh() {
-    RefreshResult result{};
+void Refresh() {
     if (!g_originalRenderTextRebuild || !g_textLayoutRebuild ||
         !g_renderTextVtable) {
-        return result;
+        return;
     }
     NOVAFIX_PROFILE_NAMED_SCOPE(
         refreshTiming, "hook.ff13.prompt-registry-refresh");
@@ -306,14 +313,48 @@ RefreshResult Refresh() {
     // A3B920 -> A80090 gives the owner as RenderText - 0xE0.
     // Refresh captured owners directly because bottom guides sit outside the GUI tree.
     // Standalone labels call A80090 again; destructor tracking filters dead objects.
+    // Snapshot lightweight metadata + permanent pinned buffer pointers under lock
+    // and release before invoking game rebuild callbacks (RenderTextDestructorHook
+    // acquires g_capturedPromptLock exclusively, while RenderText stores the raw
+    // source pointer internally).
+    struct ReplayEntry {
+        void* renderText{};
+        const void* source{};
+        int rebuildMode{};
+        bool layoutOwned{};
+    };
+    std::vector<ReplayEntry> snapshot;
     AcquireSRWLockShared(&g_capturedPromptLock);
-    g_replayingCapturedPrompt = true;
-    for (std::size_t index = 0u;
-         index < g_capturedPrompts.AllocatedCount();
-         ++index) {
+    const std::size_t allocated = g_capturedPrompts.AllocatedCount();
+    snapshot.reserve(allocated);
+    for (std::size_t index = 0u; index < allocated; ++index) {
         const CapturedPromptSource& captured = g_capturedPrompts.At(index);
-        if (!captured.renderText || captured.byteCount == 0u ||
-            !patch::memory::IsReadable(captured.renderText,
+        if (captured.renderText && captured.byteCount != 0u) {
+            snapshot.push_back({
+                captured.renderText,
+                captured.bytes.data(),
+                captured.rebuildMode,
+                captured.layoutOwned,
+            });
+        }
+    }
+    ReleaseSRWLockShared(&g_capturedPromptLock);
+
+    struct TextSourceState {
+        std::uint32_t reserved0;
+        const void* source;
+        std::uint32_t reserved8;
+        std::uint16_t flags;
+        std::int16_t offset;
+    };
+    static_assert(sizeof(TextSourceState) == 16u);
+    static_assert(offsetof(TextSourceState, source) == 4u);
+    static_assert(offsetof(TextSourceState, flags) == 12u);
+    static_assert(offsetof(TextSourceState, offset) == 14u);
+
+    g_replayingCapturedPrompt = true;
+    for (const ReplayEntry& captured : snapshot) {
+        if (!patch::memory::IsReadable(captured.renderText,
                                        kRenderTextReadableSize)) {
             continue;
         }
@@ -332,29 +373,18 @@ RefreshResult Refresh() {
                 continue;
             }
 
-            std::array<std::byte, 16> sourceState{};
-            const void* stableSource = captured.bytes.data();
-            const std::uint16_t sourceFlags =
-                captured.rebuildMode != 0 ? 1u : 0u;
-            const std::int16_t sourceOffset = 0;
-            std::memcpy(sourceState.data() + 4u, &stableSource,
-                        sizeof(stableSource));
-            std::memcpy(sourceState.data() + 12u, &sourceFlags,
-                        sizeof(sourceFlags));
-            std::memcpy(sourceState.data() + 14u, &sourceOffset,
-                        sizeof(sourceOffset));
-            g_textLayoutRebuild(widget, sourceState.data());
-            ++result.layoutOwned;
+            TextSourceState sourceState{};
+            sourceState.source = captured.source;
+            sourceState.flags = captured.rebuildMode != 0 ? 1u : 0u;
+            sourceState.offset = 0;
+            g_textLayoutRebuild(widget, &sourceState);
         } else {
             g_originalRenderTextRebuild(
-                captured.renderText, captured.bytes.data(),
+                captured.renderText, captured.source,
                 captured.rebuildMode);
-            ++result.direct;
         }
     }
     g_replayingCapturedPrompt = false;
-    ReleaseSRWLockShared(&g_capturedPromptLock);
-    return result;
 }
 
 } // namespace novafix::game::ff13_prompt_layout_registry
