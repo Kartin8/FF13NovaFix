@@ -2,16 +2,12 @@
 
 #include "diagnostics/hook_profiler.h"
 #include "diagnostics/log.h"
-#include "compat/addons/native_notifications.h"
 #include "game/core/game_profile.h"
 #include "game/core/image_view.h"
 #include "game/titles/lightning_returns/snapshot/capture_pipeline.h"
 #include "game/titles/lightning_returns/snapshot/message_editor_redirect.h"
 #include "game/titles/lightning_returns/snapshot/outerworld_menu.h"
 #include "game/titles/lightning_returns/ui/message_window.h"
-#include "game/titles/lightning_returns/ui/addon_notification.h"
-#include "game/titles/lightning_returns/ui/text_editor/editor.h"
-#include "game/titles/lightning_returns/ui/text_editor/native_api.h"
 #include "patch/relative_branch.h"
 #include "patch/transaction.h"
 
@@ -19,12 +15,10 @@
 #include <d3d9.h>
 
 #include <array>
-#include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <span>
-#include <string>
-#include <vector>
 
 namespace novafix::game::lr_snapshot {
 namespace {
@@ -39,17 +33,16 @@ constexpr std::array<patch::RelativeCallSite, 6> kAvailabilityCalls{{
     {0x3F4508u, {0xE8, 0x83, 0x90, 0xFA, 0xFF}},
 }};
 
+// Restore the Lightning Message field alert ($m_res_atcr_sn + SnsPlate)
+// without requiring the dead Outerworld online flag (sub_9243A0(16)).
+constexpr std::array<patch::RelativeCallSite, 1> kLightningMessageAlertCalls{{
+    {0x1BB174u, {0xE8, 0xA7, 0x22, 0x1E, 0x00}},
+}};
+
 constexpr std::uint32_t kModalStateRva = 0x395C50u;
 constexpr std::uint32_t kFieldConditionRva = 0x276B00u;
 constexpr std::uint32_t kGameStateSlotRva = 0x1F50974u;
 constexpr std::uint32_t kSnapshotContextSlotRva = 0x1F4F130u;
-constexpr std::uint32_t kGameTextToWideRva = 0x003BE260u;
-constexpr std::uint32_t kCreateSystemMessageRva = 0x003C1500u;
-constexpr std::uint32_t kSetGuiLayerRva = 0x0044D540u;
-constexpr std::uint32_t kGameLanguageRva = 0x00353E00u;
-constexpr std::uint32_t kGameWideToTextRva = 0x003BE2C0u;
-constexpr std::uint32_t kGameStringAssignRva = 0x003BAF00u;
-constexpr std::uint32_t kTextLabelWrapperRva = 0x004849C0u;
 
 using PredicateFn = int (__cdecl*)();
 using FieldConditionFn = int (__cdecl*)(int);
@@ -60,38 +53,37 @@ FieldConditionFn g_fieldCondition{};
 std::uintptr_t* g_gameStateSlot{};
 std::uintptr_t* g_snapshotContextSlot{};
 
-bool CanOpenPluginNativeMessage() {
-    if (!lr_message_window::Available() || !g_modalState ||
-        g_modalState() != 0) {
-        return false;
+bool AvailabilityCallsMatch(const ImageView& image) {
+    for (const patch::RelativeCallSite& site : kAvailabilityCalls) {
+        const auto bytes = image.At(site.rva, site.expected.size());
+        if (!bytes || std::memcmp(bytes->data(), site.expected.data(),
+                                  site.expected.size()) != 0) {
+            return false;
+        }
     }
-    return !lr_addon_notification::HasPending();
+    return true;
 }
 
-void* OpenPluginNativeMessage(
-    std::wstring_view message,
-    const compat::native_notifications::OpenRequest& request,
-    bool reportFailure) {
-    std::vector<char> native;
-    if (!lr_message_window::ConvertText(message, native)) {
-        if (reportFailure) {
-            LogWarning("LR add-on API native status conversion failed");
-        }
-        return nullptr;
+bool LightningMessageAlertCallMatches(const ImageView& image) {
+    const auto& site = kLightningMessageAlertCalls[0];
+    const auto bytes = image.At(site.rva, site.expected.size());
+    return bytes &&
+           std::memcmp(bytes->data(), site.expected.data(),
+                       site.expected.size()) == 0;
+}
+
+int __cdecl LightningMessageAlertAvailabilityHook() {
+    const std::uintptr_t gameState =
+        g_gameStateSlot ? *g_gameStateSlot : 0u;
+    if (!gameState) return 0;
+    if (*reinterpret_cast<const std::uintptr_t*>(
+            gameState + 736u * 4u) == 0u) {
+        return 0;
     }
-    const bool timed =
-        request.mode == NOVAFIX_PLUGIN_NATIVE_NOTIFICATION_TIMED;
-    if (timed) {
-        return lr_message_window::Open(
-            native.data(), "add-on API", reportFailure,
-            request.exclusiveInput ? 2 : 10,
-            request.horizontalAlignment, request.verticalAlignment);
+    if (!g_snapshotContextSlot || *g_snapshotContextSlot == 0u) {
+        return 0;
     }
-    native.pop_back();
-    native.insert(native.end(), {'|', 'O', 'K', '\0'});
-    return lr_message_window::OpenChoice(
-        native.data(), "add-on API", reportFailure, 2,
-        request.horizontalAlignment, request.verticalAlignment);
+    return (g_fieldCondition && g_fieldCondition(3) != 0) ? 1 : 0;
 }
 
 int __cdecl SnapshotAvailabilityHook() {
@@ -127,7 +119,6 @@ void ClearBindings() {
     g_snapshotContextSlot = nullptr;
     outerworld_menu::ClearBindings();
     lr_snapshot_message_editor::ClearBindings();
-    lr_text_editor::Configure({});
 }
 
 void RollBackInitialization(patch::Transaction& redirects) {
@@ -147,6 +138,8 @@ void RollBackInitialization(patch::Transaction& redirects) {
     }
 }
 
+bool g_installed{};
+
 BOOL CALLBACK Initialize(PINIT_ONCE, PVOID, PVOID*) {
     if (CurrentProfile().title != Title::LightningReturns ||
         !Supports(Capability::SnapshotPhotoMode)) {
@@ -165,23 +158,14 @@ BOOL CALLBACK Initialize(PINIT_ONCE, PVOID, PVOID*) {
         image->At(kGameStateSlotRva, sizeof(std::uintptr_t));
     const auto snapshotContextSlot =
         image->At(kSnapshotContextSlotRva, sizeof(std::uintptr_t));
-    const auto gameTextToWide = image->At(kGameTextToWideRva, 1u);
-    const auto gameLanguage = image->At(kGameLanguageRva, 1u);
-    const auto gameWideToText = image->At(kGameWideToTextRva, 1u);
-    const auto gameStringAssign = image->At(kGameStringAssignRva, 1u);
-    const auto textLabelWrapper = image->At(kTextLabelWrapperRva, 1u);
-    const auto createSystemMessage =
-        image->At(kCreateSystemMessageRva, 1u);
-    const auto setGuiLayer = image->At(kSetGuiLayerRva, 1u);
     if (!modalState || !fieldCondition || !gameStateSlot ||
-        !snapshotContextSlot || !gameTextToWide || !gameLanguage ||
-        !gameWideToText || !gameStringAssign || !textLabelWrapper ||
-        !createSystemMessage || !setGuiLayer ||
+        !snapshotContextSlot ||
+        !AvailabilityCallsMatch(*image) ||
         !outerworld_menu::HasExpectedContract(*image) ||
         !capture_pipeline::HasExpectedContract(*image) ||
         !lr_snapshot_message_editor::HasExpectedContract(*image) ||
         !lr_message_window::Bind(*image)) {
-        LogWarning("LR Snapshot disabled: native contracts unavailable");
+        LogWarning("LR Snapshot disabled: native contracts unavailable or modified by another mod");
         return TRUE;
     }
 
@@ -206,37 +190,19 @@ BOOL CALLBACK Initialize(PINIT_ONCE, PVOID, PVOID*) {
         return TRUE;
     }
 
-    lr_text_editor::Configure({
-        reinterpret_cast<lr_text_editor::GameTextToWideFn>(
-            const_cast<std::byte*>(gameTextToWide->data())),
-        reinterpret_cast<lr_text_editor::CreateSystemMessageFn>(
-            const_cast<std::byte*>(createSystemMessage->data())),
-        reinterpret_cast<lr_text_editor::SetGuiLayerFn>(
-            const_cast<std::byte*>(setGuiLayer->data())),
-        reinterpret_cast<lr_text_editor::GameLanguageFn>(
-            const_cast<std::byte*>(gameLanguage->data())),
-        reinterpret_cast<lr_text_editor::GameWideToTextFn>(
-            const_cast<std::byte*>(gameWideToText->data())),
-        reinterpret_cast<lr_text_editor::GameStringAssignFn>(
-            const_cast<std::byte*>(gameStringAssign->data())),
-        reinterpret_cast<lr_text_editor::TextLabelWrapperFn>(
-            const_cast<std::byte*>(textLabelWrapper->data())),
-    });
-
-    // Add-on messages always need the close callback.
-    lr_addon_notification::Install();
-    compat::native_notifications::RegisterBackend({
-        &CanOpenPluginNativeMessage, &OpenPluginNativeMessage,
-        &lr_message_window::Close, &lr_message_window::FocusChoice});
-
     const bool availabilityDefined = patch::AddRelativeCalls(
         callPatch, *image, kAvailabilityCalls,
         reinterpret_cast<const void*>(&SnapshotAvailabilityHook));
+    const bool alertDefined = !LightningMessageAlertCallMatches(*image) ||
+        patch::AddRelativeCalls(
+            callPatch, *image, kLightningMessageAlertCalls,
+            reinterpret_cast<const void*>(
+                &LightningMessageAlertAvailabilityHook));
     const bool outerworldDefined =
         outerworld_menu::AddRedirects(callPatch, *image);
     const bool composeMessageDefined =
         lr_snapshot_message_editor::AddRedirects(callPatch, *image);
-    if (!availabilityDefined || !outerworldDefined ||
+    if (!availabilityDefined || !alertDefined || !outerworldDefined ||
         !composeMessageDefined ||
         callPatch.Apply() != patch::ApplyStatus::Applied) {
         ClearBindings();
@@ -250,13 +216,15 @@ BOOL CALLBACK Initialize(PINIT_ONCE, PVOID, PVOID*) {
         return TRUE;
     }
 
+    g_installed = true;
     return TRUE;
 }
 
 } // namespace
 
-void Pump() {
+bool Initialize() {
     InitOnceExecuteOnce(&g_initializeOnce, &Initialize, nullptr, nullptr);
+    return g_installed;
 }
 
 void OnPresent(IDirect3DDevice9* device) {

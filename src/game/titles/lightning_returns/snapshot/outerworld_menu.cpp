@@ -3,9 +3,9 @@
 #include "diagnostics/hook_profiler.h"
 #include "diagnostics/log.h"
 #include "game/core/image_view.h"
+#include "game/shared/crystal_language.h"
 #include "game/titles/lightning_returns/ui/message_window.h"
 #include "patch/detour32.h"
-#include "patch/memory_access.h"
 #include "patch/relative_branch.h"
 #include "patch/transaction.h"
 
@@ -13,6 +13,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <span>
 #include <vector>
 
@@ -75,29 +76,36 @@ std::atomic_bool g_snsMenuClosing{false};
 constexpr std::array<unsigned char, 2> kXboxXGlyph{{0xF1u, 0x42u}};
 
 struct LocalizedOuterworldText {
-    int language;
     const wchar_t* shortMessage;
     const wchar_t* snapshotPrefix;
     const wchar_t* snapshotSuffix;
 };
 
-// Use LR language IDs, not Windows locales; keep X as a native inline glyph
+// Ordered by settings::InterfaceLanguage; keep X as a native inline glyph.
 constexpr std::array<LocalizedOuterworldText, 8> kOuterworldTexts{{
-    {0, L"\x3044\x3064\x304B\x306F\x3002\x4ECA\x65E5\x3067\x306F\x3042\x308A\x307E\x305B\x3093\x3002",
-     L"\x30DD\x30FC\x30BA\x30E1\x30CB\x30E5\x30FC\x3067", L"\x3092\x62BC\x3059\x3068\x3001\x30B9\x30CA\x30C3\x30D7\x30B7\x30E7\x30C3\x30C8\x30E2\x30FC\x30C9\x3092\x958B\x3051\x307E\x3059\x3002\x3053\x306E\x65E7Outerworld\x30AA\x30D7\x30B7\x30E7\x30F3\x306F\x73FE\x5728\x5229\x7528\x3067\x304D\x307E\x305B\x3093\x304C\x3001\x5C06\x6765\x8AB0\x304B\x304C\x5FA9\x5143\x3067\x304D\x308B\x3088\x3046\x306B\x6B8B\x3055\x308C\x3066\x3044\x307E\x3059\x3002"},
-    {1, L"Maybe someday. Not today.",
+    // English
+    {L"Maybe someday. Not today.",
      L"Press ", L" in the pause menu to open Snapshot mode. This original Outerworld option is currently unavailable, but has been preserved in case someone restores it in the future."},
-    {3, L"Forse un giorno. Non oggi.",
-     L"Premi ", L" nel menu di pausa per aprire la modalita Istantanea. Questa vecchia opzione Outerworld non e disponibile, ma e stata conservata nel caso qualcuno la ripristini in futuro."},
-    {4, L"Vielleicht irgendwann. Heute nicht.",
+    // Japanese
+    {L"\x3044\x3064\x304B\x306F\x3002\x4ECA\x65E5\x3067\x306F\x3042\x308A\x307E\x305B\x3093\x3002",
+     L"\x30DD\x30FC\x30BA\x30E1\x30CB\x30E5\x30FC\x3067", L"\x3092\x62BC\x3059\x3068\x3001\x30B9\x30CA\x30C3\x30D7\x30B7\x30E7\x30C3\x30C8\x30E2\x30FC\x30C9\x3092\x958B\x3051\x307E\x3059\x3002\x3053\x306E\x65E7Outerworld\x30AA\x30D7\x30B7\x30E7\x30F3\x306F\x73FE\x5728\x5229\x7528\x3067\x304D\x307E\x305B\x3093\x304C\x3001\x5C06\x6765\x8AB0\x304B\x304C\x5FA9\x5143\x3067\x304D\x308B\x3088\x3046\x306B\x6B8B\x3055\x308C\x3066\x3044\x307E\x3059\x3002"},
+    // German
+    {L"Vielleicht irgendwann. Heute nicht.",
      L"Drucke im Pausenmenu ", L", um den Schnappschussmodus zu offnen. Diese alte Outerworld-Option ist derzeit nicht verfugbar, wurde aber fur eine mogliche spatere Wiederherstellung beibehalten."},
-    {5, L"Peut-etre un jour. Pas aujourd'hui.",
+    // French
+    {L"Peut-etre un jour. Pas aujourd'hui.",
      L"Appuyez sur ", L" dans le menu de pause pour ouvrir le mode Photo. Cette ancienne option Outerworld est indisponible, mais elle a ete conservee au cas ou quelqu'un la restaurerait un jour."},
-    {6, L"Quizas algun dia. Hoy no.",
+    // Italian
+    {L"Forse un giorno. Non oggi.",
+     L"Premi ", L" nel menu di pausa per aprire la modalita Istantanea. Questa vecchia opzione Outerworld non e disponibile, ma e stata conservata nel caso qualcuno la ripristini in futuro."},
+    // Spanish
+    {L"Quizas algun dia. Hoy no.",
      L"Pulsa ", L" en el menu de pausa para abrir el modo Instantanea. Esta antigua opcion de Outerworld no esta disponible, pero se ha conservado por si alguien la restaura en el futuro."},
-    {8, L"\xC5B8\xC820\xAC00\xB294 \xB420\xACA0\xC9C0\xB9CC\xB2E4. \xC624\xB298\xC740 \xC544\xB2D9\xB2E4.",
+    // Korean
+    {L"\xC5B8\xC820\xAC00\xB294 \xB420\xACA0\xC9C0\xB9CC\xB2E4. \xC624\xB298\xC740 \xC544\xB2D9\xB2E4.",
      L"\xC77C\xC2DC \xC815\xC9C0 \xBA54\xB274\xC5D0\xC11C ", L"\xB97C \xB204\xB974\xBA74 \xC2A4\xB0C5\xC0C \xBAA8\xB4DC\xB97C \xC5F4 \xC218 \xC788\xC2B5\xB2C8\xB2E4. \xC774 \xC608\xC804 Outerworld \xC635\xC158\xC740 \xD604\xC7AC \xC0AC\xC6A9\xD560 \xC218 \xC5C6\xC9C0\xB9CC, \xBBF8\xB0C0\xC5D0 \xB204\xAD70\xAC00 \xBCF5\xC6D0\xD560 \xC218 \xC788\xB3C4\xB85D \xB0A8\xACA8 \xB450\xC5C8\xC2B5\xB2C8\xB2E4."},
-    {10, L"\x4E5F\x8A31\x6709\x4E00\x5929\x3002\x4F46\x4E0D\x662F\x4ECA\x5929\x3002",
+    // Traditional Chinese
+    {L"\x4E5F\x8A31\x6709\x4E00\x5929\x3002\x4F46\x4E0D\x662F\x4ECA\x5929\x3002",
      L"\x5728\x66AB\x505C\x9078\x55AE\x4E2D\x6309\x4E0B", L"\x5373\x53EF\x958B\x555F\x5FEB\x7167\x6A21\x5F0F\x3002\x6B64\x820A Outerworld \x9078\x9805\x76EE\x524D\x7121\x6CD5\x4F7F\x7528\xFF0C\x4F46\x4ECD\x4FDD\x7559\x4EE5\x4FBF\x672A\x4F86\x6709\x4EBA\x80FD\x5920\x5FA9\x539F\x6B64\x529F\x80FD\x3002"},
 }};
 
@@ -111,21 +119,14 @@ bool IsOfflineSnapshotMenu(void* menu) {
 }
 
 int SelectedSnsMenuCommand(void* menu) {
-    if (!menu || !patch::memory::IsReadable(
-            menu, kSnsMenuActiveListOffset + sizeof(void*))) {
-        return -1;
-    }
+    if (!menu) return -1;
 
     auto* const bytes = static_cast<std::byte*>(menu);
     void* const mainList = *reinterpret_cast<void**>(
         bytes + kSnsMenuMainListOffset);
     void* const activeList = *reinterpret_cast<void**>(
         bytes + kSnsMenuActiveListOffset);
-    if (!mainList || activeList != mainList ||
-        !patch::memory::IsReadable(
-            mainList, kSnsListSelectionOffset + sizeof(std::int32_t))) {
-        return -1;
-    }
+    if (!mainList || activeList != mainList) return -1;
 
     const auto* const listBytes = static_cast<const std::byte*>(mainList);
     const std::int32_t selection =
@@ -154,6 +155,8 @@ int __fastcall SnsMenuUpdateHook(void* menu, void*, int a2, int a3) {
     }
     if (IsOfflineSnapshotMenu(menu)) {
         g_offlineSnapshotMenu.store(menu, std::memory_order_release);
+    } else if (menu && g_offlineSnapshotMenu.load(std::memory_order_acquire) == menu) {
+        g_offlineSnapshotMenu.store(nullptr, std::memory_order_release);
     }
     return original(menu, a2, a3);
 }
@@ -175,14 +178,16 @@ void __fastcall SnsMenuCloseHook(void* menu, void*, int playSound) {
         SnsMenuField(menu, kSnsMenuPostFinishedOffset) = 1;
     }
     original(menu, playSound);
+    if (menu) {
+        void* expected = menu;
+        g_offlineSnapshotMenu.compare_exchange_strong(
+            expected, nullptr, std::memory_order_acq_rel);
+    }
 }
 
 const LocalizedOuterworldText& CurrentOuterworldText() {
-    const int language = lr_message_window::Language();
-    for (const auto& candidate : kOuterworldTexts) {
-        if (candidate.language == language) return candidate;
-    }
-    return kOuterworldTexts[1];
+    return LookupByNativeLanguageId(
+        kOuterworldTexts, lr_message_window::Language());
 }
 
 bool AppendGameText(std::vector<char>& destination, const wchar_t* text) {
@@ -246,12 +251,24 @@ void __cdecl SuppressPauseBackupRefreshHook() {
     if (g_originalPauseBackupRefresh) g_originalPauseBackupRefresh();
 }
 
+template <std::size_t Size>
+bool PrefixMatches(const ImageView& image, std::uint32_t rva,
+                   const std::array<std::uint8_t, Size>& expected) {
+    const auto bytes = image.At(rva, expected.size());
+    return bytes && std::memcmp(bytes->data(), expected.data(),
+                                expected.size()) == 0;
+}
+
 template <std::size_t Count>
 bool HasCallSites(
     const ImageView& image,
     const std::array<patch::RelativeCallSite, Count>& sites) {
     for (const patch::RelativeCallSite& site : sites) {
-        if (!image.At(site.rva, site.expected.size())) return false;
+        const auto bytes = image.At(site.rva, site.expected.size());
+        if (!bytes || std::memcmp(bytes->data(), site.expected.data(),
+                                  site.expected.size()) != 0) {
+            return false;
+        }
     }
     return true;
 }
@@ -259,8 +276,8 @@ bool HasCallSites(
 } // namespace
 
 bool HasExpectedContract(const ImageView& image) {
-    return image.At(kSnsMenuUpdateRva, kSnsMenuUpdatePrefix.size()) &&
-        image.At(kSnsMenuCloseRva, kSnsMenuClosePrefix.size()) &&
+    return PrefixMatches(image, kSnsMenuUpdateRva, kSnsMenuUpdatePrefix) &&
+        PrefixMatches(image, kSnsMenuCloseRva, kSnsMenuClosePrefix) &&
         image.At(kSnsMenuCommandRva, 1u) &&
         image.At(kPauseBackupRefreshRva, 1u) &&
         HasCallSites(image, kOuterworldSubmitCalls) &&

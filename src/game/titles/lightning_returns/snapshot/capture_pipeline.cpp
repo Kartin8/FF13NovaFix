@@ -18,11 +18,10 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <filesystem>
+#include <cstring>
 #include <mutex>
 #include <span>
-#include <string>
-#include <system_error>
+#include <utility>
 
 namespace novafix::game::lr_snapshot::capture_pipeline {
 namespace {
@@ -80,8 +79,26 @@ volatile LONG g_guiSuppressionUpdateBudget{};
 std::atomic_bool g_photoModeHudHidden{false};
 bool g_photoModeYWasDown{};
 std::mutex g_captureStateMutex;
-std::string g_lastSavedRelativePath;
-std::filesystem::path g_nativeFallbackPath;
+capture::CapturedImage g_pendingNativeFallback;
+
+template <std::size_t Size>
+bool PrefixMatches(const ImageView& image, std::uint32_t rva,
+                   const std::array<std::uint8_t, Size>& expected) {
+    const auto bytes = image.At(rva, expected.size());
+    return bytes && std::memcmp(bytes->data(), expected.data(),
+                                expected.size()) == 0;
+}
+
+void FlushNativeFallbackAsync() {
+    capture::CapturedImage fallback;
+    {
+        std::scoped_lock lock(g_captureStateMutex);
+        if (g_pendingNativeFallback.Empty()) return;
+        fallback = std::move(g_pendingNativeFallback);
+        g_pendingNativeFallback = {};
+    }
+    capture::SaveAsync(std::move(fallback), false);
+}
 
 void ResetPhotoModeHud() {
     g_photoModeYWasDown = false;
@@ -155,7 +172,7 @@ void __fastcall CameraAcceptHook(void* camera, void*) {
     if (idle && outerworld_menu::HasOfflineSnapshotMenu()) {
         {
             std::scoped_lock lock(g_captureStateMutex);
-            g_nativeFallbackPath.clear();
+            g_pendingNativeFallback = {};
         }
         g_highResolutionCaptureSucceeded.store(false,
                                                 std::memory_order_release);
@@ -200,12 +217,14 @@ void __fastcall CameraUpdateHook(void* camera, void*,
         // has actually passed through the GUI suppression gate
         if (InterlockedDecrement(&g_guiSuppressionUpdateBudget) >= 0) return;
 
-        g_highResolutionCaptureRequested.store(false,
-                                                std::memory_order_release);
-        InterlockedAnd(&g_guiSuppressionReasons,
-                       ~kGuiSuppressionCapture);
-        InterlockedExchange(&g_suppressedGuiDrawObserved, 0);
-        Log("LR GUI-less capture window expired: native 1280x720 fallback retained");
+        if (g_highResolutionCaptureRequested.exchange(
+                false, std::memory_order_acq_rel)) {
+            InterlockedAnd(&g_guiSuppressionReasons,
+                           ~kGuiSuppressionCapture);
+            InterlockedExchange(&g_suppressedGuiDrawObserved, 0);
+            Log("LR GUI-less capture window expired: saving native 1280x720 fallback");
+            FlushNativeFallbackAsync();
+        }
     }
     original(camera, deltaSeconds);
     if (camera &&
@@ -229,41 +248,46 @@ int __fastcall TextureStreamReadHook(void* stream, void*, void* listener,
         return result;
     }
 
-    std::filesystem::path savedPath;
-    if (!capture::SaveNative(listener, savedPath)) {
-        LogError("LR could not save the native #backup pixel buffer");
-        overlay::ShowNotification(
-            "Snapshot could not be saved\nSee NovaFix.log for details.");
+    capture::CapturedImage nativeImage;
+    if (!capture::CaptureNativePixels(listener, nativeImage)) {
+        LogError("LR could not read the native #backup pixel buffer");
+        if (!g_highResolutionCaptureRequested.load(std::memory_order_acquire) &&
+            !g_highResolutionCaptureSucceeded.load(std::memory_order_acquire)) {
+            overlay::ShowNotification(
+                "Snapshot could not be saved\nSee NovaFix.log for details.");
+        }
         return result;
     }
 
-    const std::string relative =
-        "snapshots\\" + savedPath.filename().string();
-    if (g_highResolutionCaptureSucceeded.load(
-            std::memory_order_acquire)) {
-        std::error_code ignored;
-        std::filesystem::remove(savedPath, ignored);
-        return result;
-    }
+    bool saveImmediately = false;
     {
         std::scoped_lock lock(g_captureStateMutex);
-        g_lastSavedRelativePath = relative;
-        g_nativeFallbackPath = savedPath;
+        if (g_highResolutionCaptureSucceeded.load(
+                std::memory_order_acquire)) {
+            return result;
+        }
+        if (g_highResolutionCaptureRequested.load(
+                std::memory_order_acquire)) {
+            // Buffer in RAM until the 1..4-frame full-res capture finishes or expires.
+            g_pendingNativeFallback = std::move(nativeImage);
+        } else {
+            saveImmediately = true;
+        }
     }
-    Log("LR native Snapshot saved: %ls", savedPath.c_str());
-    overlay::ShowNotification("Snapshot saved\n" + relative);
+    if (saveImmediately) {
+        capture::SaveAsync(std::move(nativeImage), false);
+    }
     return result;
 }
 
 } // namespace
 
 bool HasExpectedContract(const ImageView& image) {
-    return image.At(kCameraAcceptRva, kCameraAcceptPrefix.size()) &&
-        image.At(kCameraCancelRva, kCameraCancelPrefix.size()) &&
-        image.At(kCameraUpdateRva, kCameraUpdatePrefix.size()) &&
-        image.At(kGuiDrawRva, kGuiDrawPrefix.size()) &&
-        image.At(kTextureStreamReadRva,
-                 kTextureStreamReadPrefix.size());
+    return PrefixMatches(image, kCameraAcceptRva, kCameraAcceptPrefix) &&
+        PrefixMatches(image, kCameraCancelRva, kCameraCancelPrefix) &&
+        PrefixMatches(image, kCameraUpdateRva, kCameraUpdatePrefix) &&
+        PrefixMatches(image, kGuiDrawRva, kGuiDrawPrefix) &&
+        PrefixMatches(image, kTextureStreamReadRva, kTextureStreamReadPrefix);
 }
 
 bool InstallHooks(const ImageView& image) {
@@ -361,32 +385,21 @@ void OnPresent(IDirect3DDevice9* device) {
     InterlockedAnd(&g_guiSuppressionReasons, ~kGuiSuppressionCapture);
     InterlockedExchange(&g_suppressedGuiDrawObserved, 0);
 
-    std::filesystem::path savedPath;
-    if (!capture::SaveBackBuffer(device, savedPath)) {
-        Log("LR retained the native 1280x720 Snapshot fallback");
+    capture::CapturedImage hiResImage;
+    if (!capture::CaptureBackBufferPixels(device, hiResImage)) {
+        Log("LR full-resolution Snapshot failed: falling back to native 1280x720");
+        FlushNativeFallbackAsync();
         return;
     }
 
-    g_highResolutionCaptureSucceeded.store(true,
-                                            std::memory_order_release);
     g_nativeCaptureRequested.store(false, std::memory_order_release);
-    const std::string relative =
-        "snapshots\\" + savedPath.filename().string();
-    std::filesystem::path fallbackPath;
     {
         std::scoped_lock lock(g_captureStateMutex);
-        fallbackPath = std::move(g_nativeFallbackPath);
-        g_nativeFallbackPath.clear();
-        g_lastSavedRelativePath = relative;
+        g_highResolutionCaptureSucceeded.store(true,
+                                               std::memory_order_release);
+        g_pendingNativeFallback = {};
     }
-    if (!fallbackPath.empty() && fallbackPath != savedPath) {
-        std::error_code ignored;
-        std::filesystem::remove(fallbackPath, ignored);
-    }
-
-    Log("LR full-resolution Snapshot saved: %ls",
-        savedPath.c_str());
-    overlay::ShowNotification("Snapshot saved\n" + relative);
+    capture::SaveAsync(std::move(hiResImage), true);
 }
 
 } // namespace novafix::game::lr_snapshot::capture_pipeline

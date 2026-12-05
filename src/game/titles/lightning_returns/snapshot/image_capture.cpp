@@ -1,17 +1,21 @@
 #include "game/titles/lightning_returns/snapshot/image_capture.h"
 
+#include "common/module_path.h"
 #include "diagnostics/log.h"
-#include "patch/memory_access.h"
+#include "overlay/overlay.h"
 
 #include <windows.h>
 #include <wincodec.h>
 
-#include <array>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <ctime>
+#include <filesystem>
+#include <memory>
+#include <string>
 #include <system_error>
+#include <utility>
 #include <vector>
 
 namespace novafix::game::lr_snapshot::capture {
@@ -29,18 +33,12 @@ void ReleaseCom(T*& object) {
     object = nullptr;
 }
 
-std::filesystem::path ExecutableDirectory() {
-    std::array<wchar_t, 32768> path{};
-    const DWORD length = GetModuleFileNameW(
-        nullptr, path.data(), static_cast<DWORD>(path.size()));
-    if (!length || length >= path.size()) return {};
-    return std::filesystem::path(
-               path.data(), path.data() + length).parent_path();
-}
-
 std::filesystem::path MakePath() {
+    const std::wstring exeDir =
+        novafix::path::Directory(novafix::path::ModuleFile(nullptr));
+    if (exeDir.empty()) return {};
     const std::filesystem::path directory =
-        ExecutableDirectory() / L"snapshots";
+        std::filesystem::path(exeDir) / L"snapshots";
     std::error_code error;
     std::filesystem::create_directories(directory, error);
     if (error) return {};
@@ -131,58 +129,77 @@ bool EncodePng(const std::filesystem::path& path, UINT width, UINT height,
     return saved;
 }
 
+struct AsyncSaveJob {
+    CapturedImage image;
+    bool highResolution{};
+};
+
+void ExecuteSaveJob(const AsyncSaveJob& job) {
+    const std::filesystem::path savedPath = MakePath();
+    const bool saved = !savedPath.empty() && EncodePng(
+        savedPath, job.image.width, job.image.height, job.image.pixels);
+    if (!saved) {
+        if (!savedPath.empty()) {
+            std::error_code ignored;
+            std::filesystem::remove(savedPath, ignored);
+        }
+        LogError("LR %s Snapshot PNG encode failed",
+                 job.highResolution ? "full-resolution" : "native");
+        overlay::ShowNotification(
+            "Snapshot could not be saved\nSee NovaFix.log for details.");
+        return;
+    }
+
+    const std::string relative =
+        "snapshots\\" + savedPath.filename().string();
+    Log("LR %s Snapshot saved: %ls",
+        job.highResolution ? "full-resolution" : "native",
+        savedPath.c_str());
+    overlay::ShowNotification("Snapshot saved\n" + relative);
+}
+
+DWORD WINAPI AsyncSaveWorker(LPVOID param) {
+    std::unique_ptr<AsyncSaveJob> job(static_cast<AsyncSaveJob*>(param));
+    if (job) ExecuteSaveJob(*job);
+    return 0;
+}
+
 } // namespace
 
-bool SaveNative(void* listener, std::filesystem::path& savedPath) {
-    if (!listener || !patch::memory::IsReadable(listener, 24u)) return false;
+bool CaptureNativePixels(void* listener, CapturedImage& out) {
+    out = {};
+    if (!listener) return false;
 
-    auto* listenerBytes = static_cast<std::byte*>(listener);
+    auto* const listenerBytes = static_cast<std::byte*>(listener);
     void* const buffer =
         *reinterpret_cast<void**>(listenerBytes + sizeof(void*));
     const std::uint32_t bufferSize =
         *reinterpret_cast<const std::uint32_t*>(listenerBytes + 20u);
-    if (!buffer || bufferSize != kNativeBytes ||
-        !patch::memory::IsReadable(buffer, sizeof(void*))) {
-        return false;
-    }
+    if (!buffer || bufferSize != kNativeBytes) return false;
 
     void** const vtable = *reinterpret_cast<void***>(buffer);
-    if (!vtable ||
-        !patch::memory::IsReadable(vtable, 2u * sizeof(void*)) ||
-        !patch::memory::IsExecutable(vtable[1], 1u)) {
-        return false;
-    }
+    if (!vtable || !vtable[1]) return false;
     using BufferDataFn = void* (__thiscall*)(void*);
-    const auto data = reinterpret_cast<BufferDataFn>(vtable[1])(buffer);
-    if (!data || !patch::memory::IsReadable(data, kNativeBytes)) {
-        return false;
-    }
+    const void* const data = reinterpret_cast<BufferDataFn>(vtable[1])(buffer);
+    if (!data) return false;
 
-    std::vector<std::uint8_t> pixels(kNativeBytes);
-    std::memcpy(pixels.data(), data, pixels.size());
-    for (std::size_t offset = 3u; offset < pixels.size(); offset += 4u) {
-        pixels[offset] = 0xFFu;
+    out.width = static_cast<UINT>(kNativeWidth);
+    out.height = static_cast<UINT>(kNativeHeight);
+    out.pixels.resize(kNativeBytes);
+    std::memcpy(out.pixels.data(), data, out.pixels.size());
+    for (std::size_t offset = 3u; offset < out.pixels.size(); offset += 4u) {
+        out.pixels[offset] = 0xFFu;
     }
-
-    savedPath = MakePath();
-    const bool saved = !savedPath.empty() && EncodePng(
-        savedPath, static_cast<UINT>(kNativeWidth),
-        static_cast<UINT>(kNativeHeight), pixels);
-    if (!saved && !savedPath.empty()) {
-        std::error_code ignored;
-        std::filesystem::remove(savedPath, ignored);
-    }
-    return saved;
+    return true;
 }
 
-bool SaveBackBuffer(IDirect3DDevice9* device,
-                    std::filesystem::path& savedPath) {
+bool CaptureBackBufferPixels(IDirect3DDevice9* device, CapturedImage& out) {
+    out = {};
     if (!device) return false;
 
     IDirect3DSurface9* backBuffer{};
     IDirect3DSurface9* resolved{};
     IDirect3DSurface9* systemMemory{};
-    bool saved = false;
 
     HRESULT result = device->GetBackBuffer(
         0, 0, D3DBACKBUFFER_TYPE_MONO, &backBuffer);
@@ -221,7 +238,7 @@ bool SaveBackBuffer(IDirect3DDevice9* device,
 
     D3DLOCKED_RECT locked{};
     bool isLocked = false;
-    std::vector<std::uint8_t> pixels;
+    bool captured = false;
     if (SUCCEEDED(result)) {
         result = systemMemory->LockRect(&locked, nullptr, D3DLOCK_READONLY);
         isLocked = SUCCEEDED(result);
@@ -229,36 +246,44 @@ bool SaveBackBuffer(IDirect3DDevice9* device,
     if (SUCCEEDED(result)) {
         const std::size_t rowBytes =
             static_cast<std::size_t>(description.Width) * 4u;
-        pixels.resize(rowBytes * description.Height);
+        out.width = description.Width;
+        out.height = description.Height;
+        out.pixels.resize(rowBytes * description.Height);
         for (UINT y = 0; y < description.Height; ++y) {
             const auto* source =
                 static_cast<const std::uint8_t*>(locked.pBits) +
                 static_cast<std::ptrdiff_t>(y) * locked.Pitch;
-            auto* destination = pixels.data() +
+            auto* destination = out.pixels.data() +
                 static_cast<std::size_t>(y) * rowBytes;
             std::memcpy(destination, source, rowBytes);
             for (std::size_t x = 3u; x < rowBytes; x += 4u) {
                 destination[x] = 0xFFu;
             }
         }
-        savedPath = MakePath();
-        saved = !savedPath.empty() && EncodePng(
-            savedPath, description.Width, description.Height, pixels);
+        captured = true;
     }
     if (isLocked) systemMemory->UnlockRect();
     ReleaseCom(systemMemory);
     ReleaseCom(resolved);
     ReleaseCom(backBuffer);
 
-    if (!saved) {
+    if (!captured) {
+        out = {};
         LogError("LR full-resolution back-buffer capture failed: 0x%08lX",
             static_cast<unsigned long>(result));
-        if (!savedPath.empty()) {
-            std::error_code ignored;
-            std::filesystem::remove(savedPath, ignored);
-        }
     }
-    return saved;
+    return captured;
+}
+
+void SaveAsync(CapturedImage image, bool highResolution) {
+    if (image.Empty()) return;
+    auto job = std::make_unique<AsyncSaveJob>(
+        AsyncSaveJob{std::move(image), highResolution});
+    if (QueueUserWorkItem(&AsyncSaveWorker, job.get(), WT_EXECUTELONGFUNCTION)) {
+        job.release();
+        return;
+    }
+    ExecuteSaveJob(*job);
 }
 
 } // namespace novafix::game::lr_snapshot::capture
