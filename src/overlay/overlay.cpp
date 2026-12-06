@@ -2,15 +2,12 @@
 #include "overlay/overlay_style.h"
 
 #include "diagnostics/log.h"
-#include "compat/compatibility.h"
-#include "display/aspect_runtime.h"
-#include "game/core/game_profile.h"
-#include "game/shared/ui/scissor_fix.h"
+#include "display/aspect_ratio.h"
+#include "game/titles/ff13/ui/scissor_fix.h"
 #include "notifications/sounds.h"
 #include "overlay/input/overlay_gamepad.h"
 #include "overlay/input/overlay_hotkey.h"
 #include "input/win32_input.h"
-#include "patch/registry.h"
 #include "settings/performance_settings.h"
 #include "settings/input_settings.h"
 #include "overlay/settings_window.h"
@@ -19,6 +16,7 @@
 #include <d3d9.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <mutex>
 #include <optional>
@@ -62,7 +60,6 @@ std::atomic_bool g_navigationFocusRequested{false};
 std::atomic_bool g_centerPanelRequested{false};
 bool g_mainPanelVisible = false;
 float g_uiScale = 1.0f;
-std::optional<ui::state::WindowGeometry> g_initialGeometry;
 std::mutex g_textNotificationMutex;
 std::string g_textNotification;
 ULONGLONG g_textNotificationExpires{};
@@ -101,8 +98,9 @@ bool Initialize(IDirect3DDevice9* device) {
     io.LogFilename = nullptr;
     io.MouseDrawCursor = false;
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableGamepad;
+    io.KeyRepeatDelay = 0.24f;
+    io.KeyRepeatRate = 0.055f;
     g_uiScale = style::ResolveUiScale(g_window);
-    g_initialGeometry = ui::state::SavedWindowGeometry(g_uiScale);
     style::ConfigureFonts(io, g_uiScale);
     style::ConfigureStyle(g_uiScale);
     ui::RestoreSettingsWindowState();
@@ -163,7 +161,6 @@ void ToggleIfRequested() {
     if (!open) {
         std::scoped_lock contextLock(g_contextMutex);
         ui::FinishSettingsEdits();
-        ui::state::SaveObservedWindowGeometry();
     }
     g_open.store(open, std::memory_order_relaxed);
     notifications::sounds::PlayMenuTransition(open);
@@ -176,7 +173,7 @@ void ToggleIfRequested() {
     if (!open) input::overlay_gamepad::HoldUntilReleased();
     if (open) {
         ClipCursor(nullptr);
-        ReleaseCapture();
+        input::RequestOverlayReleaseCapture();
     }
 }
 
@@ -272,20 +269,15 @@ void DrawPanelWindow() {
     const ImVec2 preferred{760.0f * g_uiScale, 540.0f * g_uiScale};
     const ImVec2 initial{std::min(preferred.x, display.x),
                          std::min(preferred.y, display.y)};
-    const auto& saved = g_initialGeometry;
     const ImVec2 minimum{std::min(680.0f * g_uiScale, display.x),
                          std::min(360.0f * g_uiScale, display.y)};
-    ImGui::SetNextWindowSize(
-        saved ? saved->size : initial,
-        saved ? ImGuiCond_Once : ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSize(initial, ImGuiCond_FirstUseEver);
     const bool centerRequested = g_centerPanelRequested.exchange(
         false, std::memory_order_acq_rel);
     if (centerRequested) {
         ImGui::SetNextWindowPos(
             ImVec2(display.x * 0.5f, display.y * 0.5f),
             ImGuiCond_Always, ImVec2(0.5f, 0.5f));
-    } else if (saved) {
-        ImGui::SetNextWindowPos(saved->position, ImGuiCond_Once);
     } else {
         ImGui::SetNextWindowPos(
             ImVec2(std::max(0.0f, (display.x - initial.x) * 0.5f),
@@ -304,12 +296,9 @@ void DrawPanelWindow() {
     if (requestNavigationFocus) ImGui::SetNavCursorVisible(true);
     if (drawContents) ui::DrawSettingsWindow(g_window);
     ClampCurrentWindow();
-    ui::state::ObserveWindowGeometry(
-        ImGui::GetWindowPos(), ImGui::GetWindowSize(), g_uiScale);
     ImGui::End();
     if (!g_mainPanelVisible) {
         ui::FinishSettingsEdits();
-        ui::state::SaveObservedWindowGeometry();
         if (g_open.exchange(false, std::memory_order_acq_rel)) {
             notifications::sounds::PlayMenuTransition(false);
         }
@@ -322,8 +311,6 @@ void DrawOverlay(bool drawPanel, bool drawCounter,
     ImGui_ImplWin32_NewFrame();
     ImGuiIO& io = ImGui::GetIO();
     const auto framebuffer = display::CurrentAspectRatio();
-    float mouseScaleX = 1.0f;
-    float mouseScaleY = 1.0f;
     if (framebuffer.valid && framebuffer.width >= 640u &&
         framebuffer.height >= 480u && io.DisplaySize.x > 0.0f &&
         io.DisplaySize.y > 0.0f) {
@@ -331,20 +318,11 @@ void DrawOverlay(bool drawPanel, bool drawCounter,
             static_cast<float>(framebuffer.width) / io.DisplaySize.x;
         const float scaleY =
             static_cast<float>(framebuffer.height) / io.DisplaySize.y;
-        if (scaleX > 1.0f || scaleY > 1.0f) {
-            io.DisplaySize = ImVec2(
-                static_cast<float>(framebuffer.width),
-                static_cast<float>(framebuffer.height));
-            io.DisplayFramebufferScale = ImVec2(1.0f, 1.0f);
-            mouseScaleX = scaleX;
-            mouseScaleY = scaleY;
-        } else {
-            io.DisplayFramebufferScale = ImVec2(scaleX, scaleY);
-        }
+        io.DisplayFramebufferScale = ImVec2(scaleX, scaleY);
     } else {
         io.DisplayFramebufferScale = ImVec2(1.0f, 1.0f);
     }
-    if (drawPanel) input::FeedOverlayMouse(mouseScaleX, mouseScaleY);
+    if (drawPanel) input::FeedOverlayMouse();
     if (drawPanel) input::overlay_gamepad::FeedNavigation();
     ImGui::NewFrame();
 
@@ -352,7 +330,7 @@ void DrawOverlay(bool drawPanel, bool drawCounter,
         nullptr, ImGuiPopupFlags_AnyPopupId |
                  ImGuiPopupFlags_AnyPopupLevel);
     if (drawPanel && !anyPopupOpen && !ImGui::IsAnyItemActive() &&
-        ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false)) {
+        ImGui::IsKeyPressed(ImGuiKey_GamepadFaceUp, false)) {
         ui::FinishSettingsEdits();
         if (g_open.exchange(false, std::memory_order_acq_rel)) {
             notifications::sounds::PlayMenuTransition(false);
@@ -379,7 +357,6 @@ void DrawOverlay(bool drawPanel, bool drawCounter,
 void SelectPresentationWindow(HWND window) {
     if (!window || !IsWindow(window)) return;
     g_window = window;
-    LogDebug("Presentation window has no WndProc subclass: hwnd=%p", window);
 }
 
 HWND PresentationWindow() {
@@ -397,23 +374,22 @@ bool IsOpen() {
     return g_open.load(std::memory_order_relaxed);
 }
 
-bool WantsInput() {
-    return IsOpen();
-}
-
 bool CapturesInput() {
-    return WantsInput() && IsWindowActive();
+    return IsOpen() && IsWindowActive();
 }
 
 bool CapturesControllerInput() {
     return IsWindowActive() &&
-        (WantsInput() || input::overlay_gamepad::CapturesInput());
+        (IsOpen() || input::overlay_gamepad::CapturesInput());
 }
 
 void CloseForFocusLoss() {
+    if (!g_open.load(std::memory_order_relaxed) &&
+        !input::overlay_gamepad::CapturesInput()) {
+        return;
+    }
     input::overlay_gamepad::ClearCapture();
     g_navigationFocusRequested.store(false, std::memory_order_release);
-    ui::state::SaveObservedWindowGeometry();
     (void)g_open.exchange(false, std::memory_order_relaxed);
 }
 
@@ -427,24 +403,60 @@ void PrepareForApplicationClose() {
                current, deadline, std::memory_order_release,
                std::memory_order_relaxed)) {}
 
-    ui::state::SaveObservedWindowGeometry();
     (void)g_open.exchange(false, std::memory_order_acq_rel);
     input::overlay_gamepad::ClearCapture();
     g_navigationFocusRequested.store(false, std::memory_order_release);
 }
 
-bool ForwardWin32InputMessage(HWND window, UINT message, WPARAM wParam,
-                              LPARAM lParam) {
-    std::scoped_lock contextLock(g_contextMutex);
-    const bool topologyMessage = message == WM_DEVICECHANGE;
-    if (!g_imguiReady || !ImGui::GetCurrentContext() ||
-        (!CapturesInput() && !topologyMessage)) {
-        return false;
+struct PendingWin32Message {
+    HWND window{};
+    UINT message{};
+    WPARAM wParam{};
+    LPARAM lParam{};
+};
+
+constexpr std::size_t kPendingWin32MessageCapacity = 128u;
+SRWLOCK g_win32MessageLock = SRWLOCK_INIT;
+std::array<PendingWin32Message, kPendingWin32MessageCapacity> g_pendingWin32Messages{};
+std::size_t g_pendingWin32MessageCount{};
+
+void ClearPendingWin32Messages() {
+    AcquireSRWLockExclusive(&g_win32MessageLock);
+    g_pendingWin32MessageCount = 0u;
+    ReleaseSRWLockExclusive(&g_win32MessageLock);
+}
+
+void DrainPendingWin32MessagesLocked() {
+    std::array<PendingWin32Message, kPendingWin32MessageCapacity> local{};
+    std::size_t count = 0u;
+    AcquireSRWLockExclusive(&g_win32MessageLock);
+    count = g_pendingWin32MessageCount;
+    for (std::size_t i = 0u; i < count; ++i) {
+        local[i] = g_pendingWin32Messages[i];
     }
-    if (!window) window = g_window;
-    if (!window) return false;
-    ImGui_ImplWin32_WndProcHandler(window, message, wParam, lParam);
-    return true;
+    g_pendingWin32MessageCount = 0u;
+    ReleaseSRWLockExclusive(&g_win32MessageLock);
+
+    if (!g_imguiReady || !ImGui::GetCurrentContext()) return;
+    for (std::size_t i = 0u; i < count; ++i) {
+        HWND target = local[i].window ? local[i].window : g_window;
+        if (!target) continue;
+        ImGui_ImplWin32_WndProcHandler(
+            target, local[i].message, local[i].wParam, local[i].lParam);
+    }
+}
+
+void ForwardWin32InputMessage(HWND window, UINT message, WPARAM wParam,
+                              LPARAM lParam) {
+    // Never take g_contextMutex here: PeekMessage runs on the window thread while
+    // OnPresent holds g_contextMutex on the render thread (AB-BA deadlock hazard).
+    if (!CapturesInput()) return;
+    AcquireSRWLockExclusive(&g_win32MessageLock);
+    if (g_pendingWin32MessageCount < kPendingWin32MessageCapacity) {
+        g_pendingWin32Messages[g_pendingWin32MessageCount++] = {
+            window, message, wParam, lParam};
+    }
+    ReleaseSRWLockExclusive(&g_win32MessageLock);
 }
 
 void OnPresent(IDirect3DDevice9* device) {
@@ -502,10 +514,9 @@ void OnPresent(IDirect3DDevice9* device) {
         !windowActive) return;
     if (!g_device && !Initialize(device)) return;
     if (device != g_device || !g_imguiReady) return;
-    // Use the Win32 cursor so its movement is not tied to frame rate
-    ImGui::GetIO().MouseDrawCursor = false;
     if (device->TestCooperativeLevel() != D3D_OK) return;
 
+    DrainPendingWin32MessagesLocked();
     if (drawPanel) ClipCursor(nullptr);
     DrawOverlay(drawPanel, drawCounter, textNotification);
 }
@@ -519,16 +530,15 @@ void DetachDevice(IDirect3DDevice9* device) {
     std::scoped_lock contextLock(g_contextMutex);
     if (!g_imguiReady || g_device != device) return;
     ui::FinishSettingsEdits();
-    ui::state::SaveObservedWindowGeometry();
 
     // Mark detached before ImGui's Release re-enters the hook, avoiding a second detach
     g_imguiReady = false;
     g_device = nullptr;
     g_open.store(false, std::memory_order_release);
+    ClearPendingWin32Messages();
     input::overlay_gamepad::ClearCapture();
     g_navigationFocusRequested.store(false, std::memory_order_release);
     input::SetOverlayNativeCursorVisible(false);
-    ImGui::GetIO().MouseDrawCursor = false;
     ImGui_ImplDX9_Shutdown();
     ImGui_ImplWin32_Shutdown();
     ImGui::DestroyContext();

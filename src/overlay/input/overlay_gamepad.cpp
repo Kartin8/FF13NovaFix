@@ -1,6 +1,5 @@
 #include "overlay/input/overlay_gamepad.h"
 
-#include "overlay/input/overlay_hotkey.h"
 #include "input/xinput_backend.h"
 
 #include <windows.h>
@@ -20,12 +19,24 @@ struct HotkeyState {
         settings::OverlayGamepadHotkey::Disabled};
     xinput::GamepadState state{};
     ULONGLONG nextPoll{};
+    unsigned activeSlot{};
+    std::uint8_t connectedMask{};
     bool connected{};
     bool wasDown{};
 };
 
 HotkeyState g_hotkey;
 std::atomic_bool g_releasePending{false};
+std::atomic_bool g_topologyDirty{true};
+
+bool IsToggleChordDown(std::uint16_t buttons) {
+    constexpr std::uint16_t stickClicks =
+        XINPUT_GAMEPAD_LEFT_THUMB | XINPUT_GAMEPAD_RIGHT_THUMB;
+    constexpr std::uint16_t viewMenu =
+        XINPUT_GAMEPAD_BACK | XINPUT_GAMEPAD_START;
+    return ((buttons & stickClicks) == stickClicks) ||
+           ((buttons & viewMenu) == viewMenu);
+}
 
 } // namespace
 
@@ -40,22 +51,57 @@ bool PollToggle(settings::OverlayGamepadHotkey binding, bool menuOpen) {
     }
 
     const ULONGLONG now = GetTickCount64();
-    if (now < g_hotkey.nextPoll) return false;
+    const bool topologyChanged = g_topologyDirty.exchange(false, std::memory_order_acq_rel);
+    if (!topologyChanged && now < g_hotkey.nextPoll) return false;
 
-    g_hotkey.connected = xinput::GetState(0u, g_hotkey.state);
+    // Only scan all 4 slots after a device-topology event or when none are connected;
+    // avoid polling 3 disconnected slots at 125 Hz on the Present thread.
+    const std::uint8_t pollMask = (topologyChanged || g_hotkey.connectedMask == 0u)
+        ? 0x0Fu : g_hotkey.connectedMask;
+    std::uint8_t nextConnectedMask = 0u;
+    bool anyConnected = false;
+    bool anyDown = false;
+    bool anyButtonsHeld = false;
+    bool activeConnected = false;
+    xinput::GamepadState activeState{};
+    unsigned chosenSlot = g_hotkey.activeSlot;
+
+    for (unsigned slot = 0u; slot < 4u; ++slot) {
+        if ((pollMask & (1u << slot)) == 0u) continue;
+        xinput::GamepadState candidate{};
+        if (!xinput::GetState(slot, candidate)) continue;
+        nextConnectedMask |= static_cast<std::uint8_t>(1u << slot);
+        if (!anyConnected) {
+            anyConnected = true;
+            if (!activeConnected) {
+                activeState = candidate;
+                chosenSlot = slot;
+            }
+        }
+        if (slot == g_hotkey.activeSlot) {
+            activeConnected = true;
+            activeState = candidate;
+            chosenSlot = slot;
+        }
+        if (candidate.buttons != 0u) anyButtonsHeld = true;
+        if (enabled && IsToggleChordDown(candidate.buttons)) {
+            anyDown = true;
+            activeConnected = true;
+            activeState = candidate;
+            chosenSlot = slot;
+        }
+    }
+
+    g_hotkey.connectedMask = nextConnectedMask;
+    g_hotkey.connected = anyConnected;
+    g_hotkey.activeSlot = chosenSlot;
+    g_hotkey.state = anyConnected ? activeState : xinput::GamepadState{};
     g_hotkey.nextPoll = now + (g_hotkey.connected ? 8u : 1000u);
-    if (CapturesInput() &&
-        (!g_hotkey.connected || g_hotkey.state.buttons == 0u)) {
+    if (CapturesInput() && (!g_hotkey.connected || !anyButtonsHeld)) {
         g_releasePending.store(false, std::memory_order_release);
     }
 
-    constexpr std::uint16_t stickClicks =
-        XINPUT_GAMEPAD_LEFT_THUMB | XINPUT_GAMEPAD_RIGHT_THUMB;
-    constexpr std::uint16_t viewMenu =
-        XINPUT_GAMEPAD_BACK | XINPUT_GAMEPAD_START;
-    const bool down = enabled &&
-        (((g_hotkey.state.buttons & stickClicks) == stickClicks) ||
-         ((g_hotkey.state.buttons & viewMenu) == viewMenu));
+    const bool down = enabled && anyDown;
     if (g_hotkey.binding != binding) {
         g_hotkey.binding = binding;
         g_hotkey.wasDown = down;
@@ -92,7 +138,8 @@ void FeedNavigation() {
 
     button(ImGuiKey_GamepadStart, XINPUT_GAMEPAD_START);
     button(ImGuiKey_GamepadBack, XINPUT_GAMEPAD_BACK);
-    button(ImGuiKey_GamepadFaceLeft, XINPUT_GAMEPAD_X);
+    // Intentionally omit GamepadFaceLeft (X): Dear ImGui binds X to its
+    // window-move/resize/windowing chord, which hijacks normal gamepad nav.
     button(ImGuiKey_GamepadFaceRight, XINPUT_GAMEPAD_B);
     button(ImGuiKey_GamepadFaceUp, XINPUT_GAMEPAD_Y);
     button(ImGuiKey_GamepadFaceDown, XINPUT_GAMEPAD_A);
@@ -116,14 +163,20 @@ void FeedNavigation() {
            XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE, 32767.0f);
     analog(ImGuiKey_GamepadLStickDown, state.leftY,
            -XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE, -32768.0f);
-    analog(ImGuiKey_GamepadRStickLeft, state.rightX,
-           -XINPUT_GAMEPAD_RIGHT_THUMB_DEADZONE, -32768.0f);
-    analog(ImGuiKey_GamepadRStickRight, state.rightX,
-           XINPUT_GAMEPAD_RIGHT_THUMB_DEADZONE, 32767.0f);
-    analog(ImGuiKey_GamepadRStickUp, state.rightY,
-           XINPUT_GAMEPAD_RIGHT_THUMB_DEADZONE, 32767.0f);
-    analog(ImGuiKey_GamepadRStickDown, state.rightY,
-           -XINPUT_GAMEPAD_RIGHT_THUMB_DEADZONE, -32768.0f);
+}
+
+float RightStickScrollY() {
+    if (!g_hotkey.connected) return 0.0f;
+    const float raw = static_cast<float>(g_hotkey.state.rightY);
+    constexpr float deadzone =
+        static_cast<float>(XINPUT_GAMEPAD_RIGHT_THUMB_DEADZONE);
+    if (raw > deadzone) {
+        return -std::clamp((raw - deadzone) / (32767.0f - deadzone), 0.0f, 1.0f);
+    }
+    if (raw < -deadzone) {
+        return std::clamp((-raw - deadzone) / (32768.0f - deadzone), 0.0f, 1.0f);
+    }
+    return 0.0f;
 }
 
 void HoldUntilReleased() {
@@ -136,6 +189,10 @@ bool CapturesInput() {
 
 void ClearCapture() {
     g_releasePending.store(false, std::memory_order_release);
+}
+
+void NotifyDeviceTopologyChanged() {
+    g_topologyDirty.store(true, std::memory_order_release);
 }
 
 } // namespace novafix::input::overlay_gamepad

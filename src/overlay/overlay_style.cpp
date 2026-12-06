@@ -1,7 +1,9 @@
 #include "overlay/overlay_style.h"
 
+#include "common/module_path.h"
 #include "compat/platform.h"
 #include "diagnostics/log.h"
+#include "resource_ids.h"
 
 #include <algorithm>
 #include <atomic>
@@ -16,52 +18,9 @@
 namespace novafix::overlay::style {
 namespace {
 
-constexpr int kEmbeddedUiFontResource = 101;
-constexpr ImWchar kUiGlyphRanges[]{
-    0x0020, 0x00FF,
-    0x0400, 0x052F, // cyrillic
-    0x25A2, 0x25A2, // square
-    0x25B3, 0x25B3, // triangle
-    0x25CB, 0x25CB, // circle
-    0,
-};
-constexpr ImWchar kJapaneseGlyphRanges[]{
-    0x3000, 0x30FF,
-    0x31F0, 0x31FF,
-    0x3400, 0x4DBF,
-    0x4E00, 0x9FFF,
-    0xF900, 0xFAFF,
-    0,
-};
-constexpr ImWchar kKoreanGlyphRanges[]{
-    0x1100, 0x11FF,
-    0x3130, 0x318F,
-    0xA960, 0xA97F,
-    0xAC00, 0xD7AF,
-    0,
-};
-constexpr ImWchar kChineseGlyphRanges[]{
-    0x3000, 0x303F,
-    0x3100, 0x312F,
-    0x3400, 0x4DBF,
-    0x4E00, 0x9FFF,
-    0xF900, 0xFAFF,
-    0,
-};
+constexpr int kEmbeddedUiFontResource = IDR_NOVAFIX_UI_FONT;
 std::atomic_bool g_fontFallbackLogged{};
 ImFont* g_pluginTitleFont = nullptr;
-
-std::string Utf8(std::wstring_view value) {
-    if (value.empty()) return {};
-    const int required = WideCharToMultiByte(
-        CP_UTF8, 0, value.data(), static_cast<int>(value.size()),
-        nullptr, 0, nullptr, nullptr);
-    if (required <= 0) return {};
-    std::string result(static_cast<std::size_t>(required), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, value.data(), static_cast<int>(value.size()),
-                        result.data(), required, nullptr, nullptr);
-    return result;
-}
 
 std::wstring WindowsFontsDirectory() {
     wchar_t windowsDirectory[MAX_PATH]{};
@@ -73,7 +32,7 @@ std::wstring WindowsFontsDirectory() {
 bool AddFirstAvailableFont(ImGuiIO& io, const std::wstring& fontsDirectory,
                            const wchar_t* const* candidates,
                            std::size_t candidateCount, float scale,
-                           const ImWchar* glyphRanges, bool merge) {
+                           bool merge) {
     if (fontsDirectory.empty()) return false;
     ImFontConfig config{};
     config.MergeMode = merge;
@@ -82,10 +41,10 @@ bool AddFirstAvailableFont(ImGuiIO& io, const std::wstring& fontsDirectory,
     for (std::size_t index = 0; index < candidateCount; ++index) {
         const std::wstring path = fontsDirectory + candidates[index];
         if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) continue;
-        const std::string utf8Path = Utf8(path);
+        const std::string utf8Path = path::WideToUtf8(path);
         if (!utf8Path.empty() &&
             io.Fonts->AddFontFromFileTTF(utf8Path.c_str(), 15.0f * scale,
-                                         &config, glyphRanges)) {
+                                         &config)) {
             return true;
         }
     }
@@ -100,67 +59,53 @@ bool AddSystemUiFont(ImGuiIO& io, float scale) {
         L"arial.ttf",
     };
     return AddFirstAvailableFont(
-        io, fontsDirectory, candidates, std::size(candidates), scale,
-        kUiGlyphRanges, false);
+        io, fontsDirectory, candidates, std::size(candidates), scale, false);
 }
 
 void AddSystemLanguageFallbacks(ImGuiIO& io, float scale) {
+    // Only load CJK fallback font matching the active OS/user UI language
+    // instead of pinning ~45 MB of unused TTC/TTF data in 32-bit VA space.
+    const LANGID userLang = PRIMARYLANGID(GetUserDefaultUILanguage());
+    const LANGID systemLang = PRIMARYLANGID(GetSystemDefaultUILanguage());
+    const auto wants = [&](LANGID primary) {
+        return userLang == primary || systemLang == primary;
+    };
+
     const std::wstring fontsDirectory = WindowsFontsDirectory();
-    constexpr const wchar_t* japaneseCandidates[]{
-        L"YuGothR.ttc",
-        L"meiryo.ttc",
-        L"msgothic.ttc",
-    };
-    constexpr const wchar_t* koreanCandidates[]{
-        L"malgun.ttf",
-        L"gulim.ttc",
-    };
-    constexpr const wchar_t* chineseCandidates[]{
-        L"msyh.ttc",
-        L"simsun.ttc",
-        L"mingliu.ttc",
-    };
-    AddFirstAvailableFont(
-        io, fontsDirectory, japaneseCandidates,
-        std::size(japaneseCandidates), scale, kJapaneseGlyphRanges, true);
-    AddFirstAvailableFont(
-        io, fontsDirectory, koreanCandidates,
-        std::size(koreanCandidates), scale, kKoreanGlyphRanges, true);
-    AddFirstAvailableFont(
-        io, fontsDirectory, chineseCandidates,
-        std::size(chineseCandidates), scale, kChineseGlyphRanges, true);
+    if (wants(LANG_JAPANESE)) {
+        constexpr const wchar_t* japaneseCandidates[]{
+            L"YuGothR.ttc",
+            L"meiryo.ttc",
+            L"msgothic.ttc",
+        };
+        AddFirstAvailableFont(
+            io, fontsDirectory, japaneseCandidates,
+            std::size(japaneseCandidates), scale, true);
+    }
+    if (wants(LANG_KOREAN)) {
+        constexpr const wchar_t* koreanCandidates[]{
+            L"malgun.ttf",
+            L"gulim.ttc",
+        };
+        AddFirstAvailableFont(
+            io, fontsDirectory, koreanCandidates,
+            std::size(koreanCandidates), scale, true);
+    }
+    if (wants(LANG_CHINESE)) {
+        constexpr const wchar_t* chineseCandidates[]{
+            L"msyh.ttc",
+            L"simsun.ttc",
+            L"mingliu.ttc",
+        };
+        AddFirstAvailableFont(
+            io, fontsDirectory, chineseCandidates,
+            std::size(chineseCandidates), scale, true);
+    }
 }
 
-bool AddEmbeddedUiFont(ImGuiIO& io, float scale) {
-    MEMORY_BASIC_INFORMATION memory{};
-    if (!VirtualQuery(&kEmbeddedUiFontResource, &memory, sizeof(memory)) ||
-        !memory.AllocationBase) {
-        return false;
-    }
-    const HMODULE module = static_cast<HMODULE>(memory.AllocationBase);
-    const HRSRC resource = FindResourceW(
-        module, MAKEINTRESOURCEW(kEmbeddedUiFontResource), RT_RCDATA);
-    if (!resource) return false;
-    const HGLOBAL loaded = LoadResource(module, resource);
-    const DWORD size = SizeofResource(module, resource);
-    void* data = loaded ? LockResource(loaded) : nullptr;
-    if (!data || !size) return false;
-
-    ImFontConfig config{};
-    // Resource data is owned by the module; ImGui must not free it
-    config.FontDataOwnedByAtlas = false;
-    return io.Fonts->AddFontFromMemoryTTF(
-               data, static_cast<int>(size), 15.0f * scale, &config,
-               kUiGlyphRanges) != nullptr;
-}
-
-ImFont* AddEmbeddedPluginTitleFont(ImGuiIO& io, float scale) {
-    MEMORY_BASIC_INFORMATION memory{};
-    if (!VirtualQuery(&kEmbeddedUiFontResource, &memory, sizeof(memory)) ||
-        !memory.AllocationBase) {
-        return nullptr;
-    }
-    const HMODULE module = static_cast<HMODULE>(memory.AllocationBase);
+ImFont* AddEmbeddedFont(ImGuiIO& io, float pixelSize) {
+    const HMODULE module = path::OwnModule();
+    if (!module) return nullptr;
     const HRSRC resource = FindResourceW(
         module, MAKEINTRESOURCEW(kEmbeddedUiFontResource), RT_RCDATA);
     if (!resource) return nullptr;
@@ -170,10 +115,10 @@ ImFont* AddEmbeddedPluginTitleFont(ImGuiIO& io, float scale) {
     if (!data || !size) return nullptr;
 
     ImFontConfig config{};
+    // Resource data is owned by the module; ImGui must not free it
     config.FontDataOwnedByAtlas = false;
     return io.Fonts->AddFontFromMemoryTTF(
-        data, static_cast<int>(size), 16.5f * scale, &config,
-        kUiGlyphRanges);
+        data, static_cast<int>(size), pixelSize, &config);
 }
 
 } // namespace
@@ -206,10 +151,12 @@ void ConfigureFonts(ImGuiIO& io, float scale) {
     g_pluginTitleFont = nullptr;
     const bool underWine =
         compat::CurrentEnvironment().host != compat::Host::Windows;
-    const bool embeddedFont = underWine && AddEmbeddedUiFont(io, scale);
+    const bool embeddedFont = underWine &&
+        AddEmbeddedFont(io, 15.0f * scale) != nullptr;
     const bool systemFont = !embeddedFont && AddSystemUiFont(io, scale);
     const bool lateEmbeddedFont =
-        !embeddedFont && !systemFont && AddEmbeddedUiFont(io, scale);
+        !embeddedFont && !systemFont &&
+        AddEmbeddedFont(io, 15.0f * scale) != nullptr;
     if (!embeddedFont && !systemFont && !lateEmbeddedFont) {
         ImFontConfig fontConfig{};
         fontConfig.SizePixels = 15.0f * scale;
@@ -220,7 +167,7 @@ void ConfigureFonts(ImGuiIO& io, float scale) {
         }
     }
     AddSystemLanguageFallbacks(io, scale);
-    g_pluginTitleFont = AddEmbeddedPluginTitleFont(io, scale);
+    g_pluginTitleFont = AddEmbeddedFont(io, 16.5f * scale);
 }
 
 ImFont* PluginTitleFont(const char* utf8Text) {
@@ -276,6 +223,7 @@ void ConfigureStyle(float scale) {
     colors[ImGuiCol_TabSelected] = ImVec4(0.11f, 0.26f, 0.43f, 1.0f);
     colors[ImGuiCol_CheckMark] = ImVec4(0.35f, 0.68f, 1.0f, 1.0f);
     colors[ImGuiCol_SliderGrab] = ImVec4(0.30f, 0.60f, 0.92f, 1.0f);
+    colors[ImGuiCol_NavCursor] = ImVec4(0.42f, 0.78f, 1.0f, 1.0f);
     style.ScaleAllSizes(scale);
 }
 
