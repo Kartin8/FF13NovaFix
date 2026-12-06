@@ -503,30 +503,32 @@ bool PatchMenusOnWindowThread(HWND window) {
     return true;
 }
 
+struct WindowSearchState {
+    DWORD processId;
+    HWND found;
+};
+
+BOOL CALLBACK EnumOwnGameWindow(HWND hwnd, LPARAM lParam) {
+    auto* s = reinterpret_cast<WindowSearchState*>(lParam);
+    DWORD pid = 0u;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid != s->processId || !GetMenu(hwnd)) return TRUE;
+    wchar_t title[128]{};
+    if (GetWindowTextW(hwnd, title, static_cast<int>(std::size(title))) > 0 &&
+        std::wstring_view(title) == L"LIGHTNING RETURNS: FINAL FANTASY XIII") {
+        s->found = hwnd;
+        return FALSE;
+    }
+    return TRUE;
+}
+
 HWND FindOwnGameWindow() {
     if (const HWND presentation = overlay::PresentationWindow();
         presentation && IsWindow(presentation)) {
         return presentation;
     }
-    struct SearchState {
-        DWORD processId;
-        HWND found;
-    } state{GetCurrentProcessId(), nullptr};
-    EnumWindows(
-        [](HWND hwnd, LPARAM lParam) -> BOOL {
-            auto* s = reinterpret_cast<SearchState*>(lParam);
-            DWORD pid = 0u;
-            GetWindowThreadProcessId(hwnd, &pid);
-            if (pid != s->processId || !GetMenu(hwnd)) return TRUE;
-            wchar_t title[128]{};
-            if (GetWindowTextW(hwnd, title, static_cast<int>(std::size(title))) > 0 &&
-                std::wstring_view(title) == L"LIGHTNING RETURNS: FINAL FANTASY XIII") {
-                s->found = hwnd;
-                return FALSE;
-            }
-            return TRUE;
-        },
-        reinterpret_cast<LPARAM>(&state));
+    WindowSearchState state{GetCurrentProcessId(), nullptr};
+    EnumWindows(&EnumOwnGameWindow, reinterpret_cast<LPARAM>(&state));
     return state.found;
 }
 
