@@ -2,6 +2,6 @@
 
 namespace novafix::game::xiii2_prompts {
 
-void Pump();
+bool Initialize();
 
 } // namespace novafix::game::xiii2_prompts

@@ -1,14 +1,15 @@
 #include "game/titles/ff13_2/ui/prompt_mode_manager.h"
 
 #include "compat/addons/native_notifications.h"
+#include "d3d9/device/redundant_state_filter.h"
 #include "diagnostics/hook_profiler.h"
 #include "diagnostics/log.h"
 #include "game/core/game_profile.h"
 #include "game/core/image_view.h"
+#include "game/titles/ff13_2/rendering/stream_binding_opt.h"
 #include "game/titles/ff13_2/ui/prompt_layout_registry.h"
 #include "game/titles/ff13_2/ui/qte/qte_prompt_lifecycle.h"
 #include "input/activity.h"
-#include "input/prompt_policy.h"
 #include "patch/detour32.h"
 #include "patch/memory_access.h"
 #include "settings/input_settings.h"
@@ -32,13 +33,18 @@ constexpr std::uint32_t kReplaceKeyboardAtlasRva = 0x003A1440u;
 constexpr std::uint32_t kRestoreControllerAtlasRva = 0x003A1630u;
 constexpr std::uint32_t kPromptWrapperRva = 0x003A19B0u;
 constexpr std::uint32_t kSettingGetterRva = 0x00554830u;
+constexpr std::uint32_t kResourceUnwrapRva = 0x0082FA30u;
 constexpr std::uint32_t kTextureManagerGlobalRva = 0x04D4E2B0u;
 constexpr std::uint32_t kNativePromptFlagRva = 0x04D4E2B8u;
 constexpr std::uint32_t kSecurityCookieRva = 0x01FA90DCu;
 constexpr std::uint32_t kInputObserverGlobalRva = 0x02129F2Cu;
+constexpr std::uint32_t kTextureContainerOffset = 0x64u;
 constexpr std::uint32_t kLoadedTextureStateOffset = 104u;
+constexpr std::uint32_t kInnerResourceOffset = 0x30u;
+constexpr std::uint32_t kWrappedD3DSurfaceOffset = 0x20u;
 constexpr std::uint32_t kLoadedTextureState = 3u;
 constexpr char kButtonAtlasName[] = "button_set01";
+constexpr char kCinemaAtlasName[] = "cinema_parts02";
 
 constexpr std::array<std::uint8_t, 13> kReplaceKeyboardPrefix{
     0x8B, 0x44, 0x24, 0x04, 0x83, 0xEC, 0x34,
@@ -53,8 +59,9 @@ using FindTextureFn = void* (__thiscall*)(void* manager, const char* name,
                                           const void* fallback, int loadIfMissing);
 using ReplaceKeyboardAtlasFn = void* (__cdecl*)(int force);
 using RestoreControllerAtlasFn = int (__cdecl*)();
-using PromptWrapperFn = char* (__cdecl*)(int forceKeyboard);
+using PromptWrapperFn = int (__cdecl*)(int forceKeyboard);
 using SettingGetterFn = int (__cdecl*)(int settingIndex);
+using ResourceUnwrapFn = void* (__cdecl*)(void* resource, int unused);
 
 INIT_ONCE g_initializeOnce = INIT_ONCE_STATIC_INIT;
 patch::Detour32 g_inputUpdateDetour;
@@ -62,6 +69,7 @@ patch::Detour32 g_promptWrapperDetour;
 InputUpdateFn g_originalInputUpdate{};
 PromptWrapperFn g_originalPromptWrapper{};
 SettingGetterFn g_settingGetter{};
+ResourceUnwrapFn g_resourceUnwrap{};
 FindTextureFn g_findTexture{};
 ReplaceKeyboardAtlasFn g_replaceKeyboardAtlas{};
 RestoreControllerAtlasFn g_restoreControllerAtlas{};
@@ -70,6 +78,7 @@ volatile LONG* g_nativePromptFlag{};
 std::atomic_bool g_available{false};
 NativeMode g_automaticPromptCandidate{NativeMode::Unknown};
 ULONGLONG g_automaticPromptCandidateSince{};
+bool g_keyboardBypassMissingCinema{false};
 
 std::array<std::byte, 8> AbsoluteLoadPrefix(
     const std::array<std::byte, 4>& opcode,
@@ -118,6 +127,50 @@ AtlasStatus QueryAtlas(const char* name) {
     return {atlas, state};
 }
 
+void* ResolveAtlasRawTexture(const char* name) {
+    if (!g_resourceUnwrap) return nullptr;
+    const AtlasStatus status = QueryAtlas(name);
+    if (!status.ready()) return nullptr;
+    void* container = nullptr;
+    std::memcpy(&container,
+                static_cast<const std::byte*>(status.object) + kTextureContainerOffset,
+                sizeof(container));
+    if (!container) return nullptr;
+    void* inner = nullptr;
+    std::memcpy(&inner,
+                static_cast<const std::byte*>(container) + kInnerResourceOffset,
+                sizeof(inner));
+    if (!inner) return nullptr;
+    void* wrappedSurface = nullptr;
+    std::memcpy(&wrappedSurface,
+                static_cast<const std::byte*>(inner) + kWrappedD3DSurfaceOffset,
+                sizeof(wrappedSurface));
+    if (!wrappedSurface) return nullptr;
+    auto* const surface = static_cast<IDirect3DSurface9*>(
+        g_resourceUnwrap(wrappedSurface, 1));
+    if (!surface) return nullptr;
+    IDirect3DTexture9* texture = nullptr;
+    if (FAILED(surface->GetContainer(IID_IDirect3DTexture9,
+                                     reinterpret_cast<void**>(&texture))) ||
+        !texture) {
+        return nullptr;
+    }
+    texture->Release();
+    return texture;
+}
+
+void SyncKeyboardAtlasBypass(NativeMode mode) {
+    if (mode == NativeMode::Keyboard) {
+        void* const btnTex = ResolveAtlasRawTexture(kButtonAtlasName);
+        void* const cinemaTex = ResolveAtlasRawTexture(kCinemaAtlasName);
+        g_keyboardBypassMissingCinema = (cinemaTex == nullptr);
+        xiii2_stream_binding_opt::SetDirectRawTextures(btnTex, cinemaTex);
+    } else {
+        g_keyboardBypassMissingCinema = false;
+        xiii2_stream_binding_opt::SetDirectRawTextures(nullptr, nullptr);
+    }
+}
+
 void ApplyQteMode(NativeMode mode) {
     if (mode == NativeMode::Unknown || !g_replaceKeyboardAtlas ||
         !g_restoreControllerAtlas || !g_nativePromptFlag) {
@@ -132,13 +185,15 @@ void ApplyQteMode(NativeMode mode) {
         g_restoreControllerAtlas();
         InterlockedExchange(g_nativePromptFlag, 0);
     }
+    SyncKeyboardAtlasBypass(mode);
+    d3d9::redundant_state_filter::Invalidate();
 
     if (previous != mode) {
         xiii2_prompt_layout_registry::QueueVisibleReflow();
     }
 }
 
-char* __cdecl PromptWrapperHook(int forceKeyboard) {
+int __cdecl PromptWrapperHook(int forceKeyboard) {
     static const auto totalPoint = hook_profiler::RegisterDynamicPoint(
         "hook.ff13-2.prompt-native-wrapper-total");
     static const auto originalPoint = hook_profiler::RegisterDynamicPoint(
@@ -146,18 +201,26 @@ char* __cdecl PromptWrapperHook(int forceKeyboard) {
     hook_profiler::Scope totalTiming(totalPoint);
 
     PromptWrapperFn original = g_originalPromptWrapper;
-    if (!original) return nullptr;
+    if (!original) return 0;
 
     const NativeMode desired = DesiredModeNow();
     if (g_available.load(std::memory_order_acquire) &&
         desired != NativeMode::Unknown && desired == ReadActualMode() &&
         g_settingGetter) {
-        return reinterpret_cast<char*>(
-            static_cast<std::uintptr_t>(g_settingGetter(17)));
+        if (desired == NativeMode::Keyboard && g_keyboardBypassMissingCinema) {
+            SyncKeyboardAtlasBypass(NativeMode::Keyboard);
+        }
+        return g_settingGetter(17);
     }
 
-    hook_profiler::Scope originalTiming(originalPoint);
-    return original(forceKeyboard);
+    int result = 0;
+    {
+        hook_profiler::Scope originalTiming(originalPoint);
+        result = original(forceKeyboard);
+    }
+    SyncKeyboardAtlasBypass(ReadActualMode());
+    d3d9::redundant_state_filter::Invalidate();
+    return result;
 }
 
 void ApplyPendingMode() {
@@ -194,7 +257,15 @@ void ApplyPendingMode() {
     }
 
     desired = xiii2_qte_prompts::ApplyRequestedMode(desired);
-    if (desired == NativeMode::Unknown || desired == actual) return;
+    if (desired == NativeMode::Unknown || desired == actual) {
+        if (actual == NativeMode::Keyboard && g_keyboardBypassMissingCinema) {
+            if (ResolveAtlasRawTexture(kCinemaAtlasName) != nullptr) {
+                SyncKeyboardAtlasBypass(NativeMode::Keyboard);
+                d3d9::redundant_state_filter::Invalidate();
+            }
+        }
+        return;
+    }
 
     static const auto keyboardPoint = hook_profiler::RegisterDynamicPoint(
         "hook.ff13-2.prompt-atlas-keyboard");
@@ -209,6 +280,8 @@ void ApplyPendingMode() {
         g_restoreControllerAtlas();
         InterlockedExchange(g_nativePromptFlag, 0);
     }
+    SyncKeyboardAtlasBypass(desired);
+    d3d9::redundant_state_filter::Invalidate();
 
     xiii2_prompt_layout_registry::QueueVisibleReflow();
 }
@@ -254,6 +327,8 @@ BOOL CALLBACK Initialize(PINIT_ONCE, PVOID, PVOID*) {
         kPromptWrapperRva, kPromptWrapperPrefix.size());
     const auto settingGetterRange = image->At(
         kSettingGetterRva, 1u);
+    const auto resourceUnwrapRange = image->At(
+        kResourceUnwrapRva, 1u);
     const auto textureManagerRange = image->At(
         kTextureManagerGlobalRva, sizeof(void*));
     const auto nativePromptFlagRange = image->At(
@@ -314,6 +389,11 @@ BOOL CALLBACK Initialize(PINIT_ONCE, PVOID, PVOID*) {
     g_replaceKeyboardAtlas = reinterpret_cast<ReplaceKeyboardAtlasFn>(replaceKeyboard);
     g_restoreControllerAtlas = reinterpret_cast<RestoreControllerAtlasFn>(restoreController);
     g_settingGetter = reinterpret_cast<SettingGetterFn>(settingGetter);
+    if (resourceUnwrapRange &&
+        patch::memory::IsExecutable(resourceUnwrapRange->data(), 1u)) {
+        g_resourceUnwrap = reinterpret_cast<ResourceUnwrapFn>(
+            const_cast<std::byte*>(resourceUnwrapRange->data()));
+    }
     g_textureManagerGlobal = reinterpret_cast<void* volatile*>(textureManagerGlobal);
     g_nativePromptFlag = reinterpret_cast<volatile LONG*>(nativePromptFlag);
     if (!xiii2_prompt_layout_registry::Install(*image)) {
@@ -377,14 +457,16 @@ BOOL CALLBACK Initialize(PINIT_ONCE, PVOID, PVOID*) {
         LogWarning("XIII-2 dynamic prompts disabled: QTE owner lifecycle unavailable");
         return TRUE;
     }
+    compat::native_notifications::SetDedicatedPumpActive(true);
     g_available.store(true, std::memory_order_release);
     return TRUE;
 }
 
 } // namespace
 
-void Pump() {
+bool Initialize() {
     InitOnceExecuteOnce(&g_initializeOnce, &Initialize, nullptr, nullptr);
+    return g_available.load(std::memory_order_acquire);
 }
 
 } // namespace novafix::game::xiii2_prompts
