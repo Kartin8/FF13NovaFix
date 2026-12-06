@@ -217,7 +217,7 @@ bool ShouldKeepExistingDirectInputDevices(int count) {
         }
         const HRESULT pollHr = diDevice->Poll();
         diDevice->Release();
-        if (pollHr == DIERR_UNPLUGGED) return false;
+        if (pollHr == static_cast<HRESULT>(DIERR_UNPLUGGED)) return false;
     }
     return true;
 }

@@ -14,6 +14,21 @@ volatile LONG g_enabledFast = 0;
 
 namespace {
 
+#if !defined(_MSC_VER)
+__forceinline LONG ReadAcquire(const volatile LONG* src) noexcept {
+    return __atomic_load_n(src, __ATOMIC_ACQUIRE);
+}
+__forceinline void WriteRelease(volatile LONG* dst, LONG value) noexcept {
+    __atomic_store_n(dst, value, __ATOMIC_RELEASE);
+}
+__forceinline void* ReadPointerAcquire(void* const volatile* src) noexcept {
+    return __atomic_load_n(src, __ATOMIC_ACQUIRE);
+}
+__forceinline void WritePointerRelease(void* volatile* dst, void* value) noexcept {
+    __atomic_store_n(dst, value, __ATOMIC_RELEASE);
+}
+#endif
+
 constexpr uint32_t kSamplerCount = 16u;
 constexpr uint32_t kSamplerStateCount = 14u;
 constexpr uint32_t kRenderStateCount = 256u;

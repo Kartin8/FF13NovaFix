@@ -18,6 +18,12 @@
 
 namespace novafix::game::fair_mutex {
 
+#if !defined(_MSC_VER)
+__forceinline LONG ReadAcquire(const volatile LONG* src) noexcept {
+    return __atomic_load_n(src, __ATOMIC_ACQUIRE);
+}
+#endif
+
 // FIFO ticket mutex replacing Win32 kernel CreateMutexA; plain CRITICAL_SECTION
 // bargains and starves workers. Bit 0 tags our pointer (Win32 HANDLEs are 4-byte aligned).
 constexpr uintptr_t kTagBit = 1u;

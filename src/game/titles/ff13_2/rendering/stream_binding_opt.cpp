@@ -21,6 +21,15 @@
 namespace novafix::game::xiii2_stream_binding_opt {
 namespace {
 
+#if !defined(_MSC_VER)
+__forceinline LONG ReadAcquire(const volatile LONG* src) noexcept {
+    return __atomic_load_n(src, __ATOMIC_ACQUIRE);
+}
+__forceinline void WriteRelease(volatile LONG* dst, LONG value) noexcept {
+    __atomic_store_n(dst, value, __ATOMIC_RELEASE);
+}
+#endif
+
 constexpr uintptr_t kBindStreamsRva              = 0x0081D710u;
 constexpr uintptr_t kGpuTimestampSyncRva         = 0x0081D890u;
 constexpr uintptr_t kQixBarrierRva               = 0x006B0680u;

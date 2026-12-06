@@ -30,7 +30,7 @@ jobs:
           - runner: ubuntu-22.04
             package: ucrt-ubuntu-22.04-x86_64.tar.xz
             artifact: linux
-          - runner: macos-14
+          - runner: macos-15
             package: ucrt-macos-universal.tar.xz
             artifact: macos
     runs-on: ${{ matrix.runner }}

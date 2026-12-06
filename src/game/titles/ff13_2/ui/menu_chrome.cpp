@@ -50,24 +50,26 @@ static constexpr float kCenterX          = 640.0f;
 static constexpr float kMinSafeScaleX    = 0.25f;
 static constexpr float kEpsilon          = 0.0001f;
 
-struct HistoriaProduct : GuiProduct {
-    BYTE     pad_38[0x114];
-    GuiNode* location; // +0x14C
-    BYTE     pad_150[0x14];
-    GuiNode* list;     // +0x164
-    GuiNode* buttons;  // +0x168
+struct HistoriaProduct {
+    GuiProduct base;
+    BYTE       pad_38[0x114];
+    GuiNode*   location; // +0x14C
+    BYTE       pad_150[0x14];
+    GuiNode*   list;     // +0x164
+    GuiNode*   buttons;  // +0x168
 };
 static_assert(offsetof(HistoriaProduct, location) == 0x14C);
 static_assert(offsetof(HistoriaProduct, list)     == 0x164);
 static_assert(offsetof(HistoriaProduct, buttons)  == 0x168);
 
-struct SaveLoadProduct : GuiProduct {
-    BYTE     pad_38[0x38];
-    GuiNode* content;  // +0x70
-    BYTE     pad_74[0x4A8];
-    GuiNode* label;    // +0x51C
-    BYTE     pad_520[0x14];
-    GuiNode* buttons;  // +0x534
+struct SaveLoadProduct {
+    GuiProduct base;
+    BYTE       pad_38[0x38];
+    GuiNode*   content;  // +0x70
+    BYTE       pad_74[0x4A8];
+    GuiNode*   label;    // +0x51C
+    BYTE       pad_520[0x14];
+    GuiNode*   buttons;  // +0x534
 };
 static_assert(offsetof(SaveLoadProduct, content) == 0x70);
 static_assert(offsetof(SaveLoadProduct, label)   == 0x51C);
@@ -336,7 +338,7 @@ VerticalAnchors CaptureVerticalAnchors(void* rawProduct, std::uintptr_t imageBas
     } else if (isGuide) {
         anchors.footers[0] = root;
     } else if (isHistoria) {
-        auto* h = static_cast<HistoriaProduct*>(product);
+        auto* h = reinterpret_cast<HistoriaProduct*>(product);
         anchors.historiaRoot = root;
 
         GuiNode* panel  = h->location ? h->location->parent : nullptr;
@@ -354,7 +356,7 @@ VerticalAnchors CaptureVerticalAnchors(void* rawProduct, std::uintptr_t imageBas
             anchors.header = h->list;
         }
     } else {
-        auto* sl = static_cast<SaveLoadProduct*>(product);
+        auto* sl = reinterpret_cast<SaveLoadProduct*>(product);
         GuiNode* header = sl->label ? sl->label->parent : nullptr;
         if (header && VtableRva(header, imageBase) == kGroupVtableRva &&
             header->parent == root && header->nodeId == 740u) {
