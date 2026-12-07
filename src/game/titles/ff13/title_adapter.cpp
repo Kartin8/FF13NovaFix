@@ -1,6 +1,7 @@
 #include "game/titles/ff13/title_adapter.h"
 #include "game/titles/ff13/camera/aspect_ratio.h"
 
+#include "game/core/image_view.h"
 #include "game/shared/controllers/controller_hotplug.h"
 #include "game/shared/controllers/controller_vibration.h"
 #include "game/shared/timing/facial_animation_timing.h"
@@ -12,13 +13,59 @@
 #include "game/titles/ff13/timing/step_counter_correction.h"
 #include "game/titles/ff13/titan_route_correction.h"
 #include "game/titles/ff13/ui/prompts/prompt_mode_manager.h"
+#include "patch/detour32.h"
 
 #include <windows.h>
 
 #include <array>
+#include <cstddef>
+#include <cstdint>
+#include <span>
 
 namespace novafix::game::adapters::ff13 {
 namespace {
+
+struct TaskDebugRing {
+    void* heap;
+    void* buffer;
+    std::uint32_t capacity;
+    std::uint32_t count;
+};
+static_assert(offsetof(TaskDebugRing, buffer) == 0x04u);
+static_assert(offsetof(TaskDebugRing, capacity) == 0x08u);
+static_assert(offsetof(TaskDebugRing, count) == 0x0Cu);
+
+using TaskDebugResetFn = void(__thiscall*)(TaskDebugRing*);
+constexpr std::uint32_t kTaskDebugResetRva = 0x00C00EC0u;
+constexpr std::array<std::uint8_t, 12> kTaskDebugResetPrefix{
+    0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x24, 0x89, 0x4D, 0xDC, 0x8B, 0x45, 0xDC,
+};
+patch::Detour32 g_taskDebugResetDetour;
+TaskDebugResetFn g_origTaskDebugReset = nullptr;
+
+void __fastcall TaskDebugResetHook(TaskDebugRing* self, void* /*edx*/) {
+    if (self && self->buffer && self->capacity != 0u &&
+        self->count == self->capacity) {
+        self->count = 0u;
+    }
+    if (g_origTaskDebugReset) {
+        g_origTaskDebugReset(self);
+    }
+}
+
+bool InitializeTaskDebugGuard() {
+    if (g_taskDebugResetDetour.IsInstalled()) return true;
+    const auto image = ImageView::FromModule(GetModuleHandleW(nullptr));
+    if (!image) return false;
+    const auto target = image->At(kTaskDebugResetRva, kTaskDebugResetPrefix.size());
+    if (!target) return false;
+    return g_taskDebugResetDetour.Install(
+        "ff13-task-debug-guard",
+        const_cast<std::byte*>(target->data()),
+        reinterpret_cast<void*>(&TaskDebugResetHook),
+        std::as_bytes(std::span{kTaskDebugResetPrefix}),
+        reinterpret_cast<void**>(&g_origTaskDebugReset));
+}
 
 constexpr CapabilityMask kCapabilities =
     CapabilityBit(Capability::LauncherGraphics) |
@@ -59,7 +106,7 @@ constexpr std::array<BuildDescriptor, 2> kBuilds{{
     },
 }};
 
-constexpr std::array<FeatureDescriptor, 12> kFeatures{{
+constexpr std::array<FeatureDescriptor, 13> kFeatures{{
     {"arbitrary-aspect-ratio", Capability::ArbitraryAspectRatio,
      &ff13_aspect_ratio::Initialize, nullptr, nullptr,
      &ff13_aspect_ratio::IsActive},
@@ -95,6 +142,8 @@ constexpr std::array<FeatureDescriptor, 12> kFeatures{{
     {"ff13-audio-filter-hang-fix", Capability::AudioFilterHangCorrection,
      &ff13_audio_filter_hang_fix::Initialize, nullptr, nullptr,
      &ff13_audio_filter_hang_fix::IsActive},
+    {"ff13-task-debug-guard", Capability::FramePacing,
+     &InitializeTaskDebugGuard, nullptr, nullptr},
 }};
 
 } // namespace
