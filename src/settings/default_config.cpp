@@ -111,6 +111,9 @@ void AppendGraphics(std::string& output, game::Title title) {
     if (title == game::Title::FinalFantasyXIII) {
         AppendBoolean(output, "HighResolutionScissorFix",
                       value.highResolutionScissorFix);
+        AppendLine(output, "; Experimental");
+        AppendBoolean(output, "HardwareShadowPcf",
+                      value.ff13HardwareShadowPcf);
     }
     AppendBoolean(output, "RoundMinimap", value.roundMinimap);
     AppendValue(output, "MinimapScale", value.minimapScale);

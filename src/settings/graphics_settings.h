@@ -36,6 +36,7 @@ struct GraphicsSettings {
     float xiii2MipLodBias{0.0f};
     bool xiii2ShaderCorrections{true};
     bool xiii2OptimizeShadowPipeline{true};
+    bool ff13HardwareShadowPcf{false};
 };
 
 void SetGraphicsTitle(game::Title title);

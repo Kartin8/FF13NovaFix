@@ -7,6 +7,7 @@
 #include "d3d9/device/mip_lod_bias_controller.h"
 #include "d3d9/device/redundant_state_filter.h"
 #include "d3d9/shaders/shader_corrections.h"
+#include "game/titles/ff13/rendering/shadows/hw_pcf.h"
 #include "patch/vtable_cache.h"
 
 #include <windows.h>
@@ -63,13 +64,17 @@ HRESULT STDMETHODCALLTYPE SetSamplerStateHook(
     const LONG policyVersion = mip_lod_bias::PolicyVersionFast();
     const bool applyingPending = mip_lod_bias::IsApplyingPendingFast();
     const bool filterActive = redundant_state_filter::IsEnabledFast();
-    if (filterActive && !applyingPending &&
+    DWORD adjusted = value;
+    const bool hwShadowOverride =
+        game::ff13_hw_shadow_pcf::IsActiveFast() &&
+        game::ff13_hw_shadow_pcf::OverrideSamplerState(sampler, type, adjusted);
+    if (!hwShadowOverride && filterActive && !applyingPending &&
         redundant_state_filter::IsRedundantRawSamplerState(
             self, sampler, type, value, policyVersion)) {
         return D3D_OK;
     }
-    DWORD adjusted = value;
-    if (!applyingPending && mip_lod_bias::IsAdjustEnabledFast() &&
+    if (!hwShadowOverride && !applyingPending &&
+        mip_lod_bias::IsAdjustEnabledFast() &&
         type >= D3DSAMP_MINFILTER && type <= D3DSAMP_MAXANISOTROPY &&
         type != D3DSAMP_MAXMIPLEVEL) {
         adjusted = mip_lod_bias::AdjustSamplerState(
@@ -82,7 +87,7 @@ HRESULT STDMETHODCALLTYPE SetSamplerStateHook(
     }
     return redundant_state_filter::FilterSamplerStateWithRaw(
         self, functions->setSamplerState, sampler, type, value, adjusted,
-        policyVersion, !applyingPending);
+        policyVersion, !applyingPending && !hwShadowOverride);
 }
 
 HRESULT STDMETHODCALLTYPE CreatePixelShaderHook(
@@ -127,6 +132,10 @@ HRESULT STDMETHODCALLTYPE CreatePixelShaderHook(
         shader_corrections::RecordOpaqueShadowVariant(
             self, created, mode, variant, variantResult);
     }
+    if (created && game::ff13_hw_shadow_pcf::IsInstalled()) {
+        game::ff13_hw_shadow_pcf::OnCreatePixelShader(
+            self, resolution.bytecode, created, functions->createPixelShader);
+    }
     return result;
 }
 
@@ -140,6 +149,10 @@ HRESULT STDMETHODCALLTYPE SetPixelShaderHook(
     IDirect3DPixelShader9* resolved =
         shader_corrections::ResolveOpaqueShadowFast(shader);
     resolved = alpha_shadow_variants::ResolveFixedDepthFast(resolved);
+    if (game::ff13_hw_shadow_pcf::IsActiveFast() &&
+        !redundant_state_filter::IsRecordingStateBlock(self)) {
+        resolved = game::ff13_hw_shadow_pcf::ResolvePixelShader(self, resolved);
+    }
     if (!redundant_state_filter::IsEnabledFast()) {
         return functions->setPixelShader(self, resolved);
     }

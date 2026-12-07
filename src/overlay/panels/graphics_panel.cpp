@@ -4,6 +4,7 @@
 #include "display/aspect_ratio.h"
 #include "display/monitor_layout.h"
 #include "game/core/game_profile.h"
+#include "game/titles/ff13/rendering/shadows/hw_pcf.h"
 #include "game/titles/ff13_2/ui/minimap_layout.h"
 #include "game/titles/ff13/ui/minimap_layout.h"
 #include "settings/graphics_settings.h"
@@ -414,17 +415,34 @@ void DrawGraphicsSettings() {
     }
 
     ImGui::Spacing();
-    if (game::Supports(game::Capability::ShaderCorrection) &&
+    const bool ff13Title =
+        game::CurrentProfile().title == game::Title::FinalFantasyXIII;
+    if ((game::Supports(game::Capability::ShaderCorrection) || ff13Title) &&
         state::CollapsingHeader(
             "Rendering fixes", L"GraphicsRenderingFixes")) {
         if (widgets::BeginSettingsTable("##AdvancedGraphics")) {
-            widgets::SettingRow(
-                "Cutout shadows",
-                "Makes shadows respect texture transparency. Takes effect after restart");
-            if (ImGui::Checkbox(
-                    "##XIII2ShaderCorrections",
-                    &g_settings.xiii2ShaderCorrections)) {
-                SaveSettings();
+            if (game::Supports(game::Capability::ShaderCorrection)) {
+                widgets::SettingRow(
+                    "Cutout shadows",
+                    "Makes shadows respect texture transparency. Takes effect after restart");
+                if (ImGui::Checkbox(
+                        "##XIII2ShaderCorrections",
+                        &g_settings.xiii2ShaderCorrections)) {
+                    SaveSettings();
+                }
+            }
+            if (ff13Title) {
+                widgets::SettingRow(
+                    "Hardware shadow PCF",
+                    "Experimental. Softens shadow edges using hardware depth filtering. May cause artifacts or crashes on some GPUs, drivers, or wrappers. Takes effect after restart");
+                if (ImGui::Checkbox(
+                        "##FF13HardwareShadowPcf",
+                        &g_settings.ff13HardwareShadowPcf)) {
+                    if (SaveSettings()) {
+                        game::ff13_hw_shadow_pcf::Configure(
+                            g_settings.ff13HardwareShadowPcf);
+                    }
+                }
             }
             widgets::EndSettingsTable();
         }

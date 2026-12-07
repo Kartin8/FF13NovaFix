@@ -192,6 +192,9 @@ GraphicsSettings LoadSettings() {
         loaded.xiii2OptimizeShadowPipeline = ini::ReadBoolean(
             g_configPath, L"Graphics", L"XIII2OptimizeShadowPipeline",
             loaded.xiii2OptimizeShadowPipeline);
+        loaded.ff13HardwareShadowPcf = ini::ReadBoolean(
+            g_configPath, L"Graphics", L"HardwareShadowPcf",
+            loaded.ff13HardwareShadowPcf);
     }
     Normalize(loaded);
     g_correctScreenSpaceAlignment.store(
@@ -261,6 +264,8 @@ bool SaveConfig(const GraphicsSettings& value) {
     if (ff13 || unknown) {
         AddSetting(entries, L"HighResolutionScissorFix",
                    value.highResolutionScissorFix);
+        AddSetting(entries, L"HardwareShadowPcf",
+                   value.ff13HardwareShadowPcf);
     }
     AddSetting(entries, L"RoundMinimap", value.roundMinimap);
     AddSetting(entries, L"MinimapScale", value.minimapScale);

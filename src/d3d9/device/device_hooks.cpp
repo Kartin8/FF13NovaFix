@@ -19,6 +19,7 @@
 #include "game/shared/timing/cutscene_terminal_frame.h"
 #include "game/titles/ff13/camera/aspect_ratio.h"
 #include "game/titles/ff13/rendering/gpu_sync_opt.h"
+#include "game/titles/ff13/rendering/shadows/hw_pcf.h"
 #include "game/titles/ff13/ui/menu/menu_aspect.h"
 #include "game/titles/ff13/ui/prompts/prompt_mode_manager.h"
 #include "game/titles/ff13/ui/scissor_fix.h"
@@ -78,6 +79,7 @@ void PrepareForDeviceReset(IDirect3DDevice9* device) {
     if (game::CurrentProfile().title == game::Title::FinalFantasyXIII) {
         game::ff13_gpu_sync_opt::BeforeDeviceReset(device);
         game::ff13_prompt_mode::BeforeDeviceReset();
+        game::ff13_hw_shadow_pcf::OnBeforeReset(device);
     }
     overlay::BeforeDeviceReset(device);
     mip_lod_bias::ResetSamplerCache();
@@ -373,13 +375,17 @@ DeviceHookPolicy ConfigureDeviceHookPolicy() {
         allowed && game::Supports(game::Capability::ScreenSpaceAlignment);
     policy.setScissorRect =
         allowed && game::Supports(game::Capability::HighResolutionScissor);
-    policy.setSamplerState = textureFiltering || redundantStates;
-    policy.createPixelShader = shaders || isXiii2;
+    const bool ff13HwShadow =
+        allowed &&
+        game::CurrentProfile().title == game::Title::FinalFantasyXIII &&
+        graphics.ff13HardwareShadowPcf;
+    policy.setSamplerState = textureFiltering || redundantStates || ff13HwShadow;
+    policy.createPixelShader = shaders || isXiii2 || ff13HwShadow;
     policy.createVertexShader = minimapVertex;
-    policy.setPixelShader = isXiii2 || redundantStates;
+    policy.setPixelShader = isXiii2 || redundantStates || ff13HwShadow;
     policy.setPixelShaderConstantF = isXiii2 || redundantStates;
     policy.setRenderState = redundantStates;
-    policy.setTexture = redundantStates;
+    policy.setTexture = redundantStates || ff13HwShadow;
     policy.setVertexShaderConstantF = minimapVertex || redundantStates;
     policy.setVertexShaderConstantB = redundantStates;
     policy.setVertexShader = redundantStates || minimapVertex;
@@ -390,7 +396,7 @@ DeviceHookPolicy ConfigureDeviceHookPolicy() {
     policy.setIndices = redundantStates;
     // Always hook StateBlock in XIII-2 so StateBlock::Apply resets minimap &
     // opaque-shadow flags (e.g. after ImGui's StateBlock) even when state filtering is Off.
-    policy.stateBlocks = redundantStates || isXiii2;
+    policy.stateBlocks = redundantStates || isXiii2 || ff13HwShadow;
     policy.redundantStateFilter = redundantStates;
 
     redundant_state_filter::Configure(policy.redundantStateFilter);
@@ -420,6 +426,7 @@ void InstallDeviceVtableHooks(
 
     device_state_hooks::Install(table, policy);
     device_shader_hooks::Install(table, policy);
+    game::ff13_hw_shadow_pcf::InstallDeviceHooks(device);
     if (!record->vtable) {
         record->vtable = table;
         (void)patch::InstallVtableSlot(

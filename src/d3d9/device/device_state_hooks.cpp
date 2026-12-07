@@ -5,6 +5,7 @@
 #include "d3d9/shaders/minimap_shader_variant.h"
 #include "d3d9/shaders/shader_corrections.h"
 #include "d3d9/device/redundant_state_filter.h"
+#include "game/titles/ff13/rendering/shadows/hw_pcf.h"
 #include "game/titles/ff13_2/camera/aspect_ratio.h"
 #include "patch/vtable_cache.h"
 
@@ -136,6 +137,7 @@ HRESULT STDMETHODCALLTYPE StateBlockApplyHook(IDirect3DStateBlock9* self) {
     if (SUCCEEDED(result)) {
         SetMinimapVariantBound(false);
         shader_corrections::g_opaqueShadowProducerBoundFlag = 0;
+        game::ff13_hw_shadow_pcf::OnStateBlockApply();
         redundant_state_filter::Invalidate();
     }
     return result;
@@ -175,8 +177,21 @@ HRESULT STDMETHODCALLTYPE SetTextureHook(
     IDirect3DDevice9* self, DWORD stage, IDirect3DBaseTexture9* texture) {
     const VtableRecord* functions = FindVtable(self);
     if (!functions || !functions->setTexture) return D3DERR_INVALIDCALL;
-    return redundant_state_filter::FilterTexture(
-        self, functions->setTexture, stage, texture);
+    IDirect3DBaseTexture9* effectiveTexture = texture;
+    bool hwShadowSwapped = false;
+    if (game::ff13_hw_shadow_pcf::IsActiveFast() &&
+        !redundant_state_filter::IsRecordingStateBlock(self)) {
+        effectiveTexture = game::ff13_hw_shadow_pcf::ResolveTexture(
+            self, stage, texture, hwShadowSwapped);
+    }
+    const HRESULT hr = redundant_state_filter::FilterTexture(
+        self, functions->setTexture, stage, effectiveTexture);
+    if (hwShadowSwapped && SUCCEEDED(hr)) {
+        (void)self->SetSamplerState(stage, D3DSAMP_MINFILTER, D3DTEXF_LINEAR);
+        (void)self->SetSamplerState(stage, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR);
+        (void)self->SetSamplerState(stage, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
+    }
+    return hr;
 }
 
 HRESULT STDMETHODCALLTYPE SetVertexShaderConstantFHook(

@@ -98,6 +98,9 @@ set(NOVAFIX_SOURCES
     src/game/titles/ff13/timing/step_counter_correction.cpp
     src/game/titles/ff13/rendering/gpu_sync_opt.cpp
     src/game/titles/ff13/rendering/nautilus_crash_fix.cpp
+    src/game/titles/ff13/rendering/shadows/hw_pcf.cpp
+    src/game/titles/ff13/rendering/shadows/hw_pcf_kernel.cpp
+    src/game/titles/ff13/rendering/shadows/hw_pcf_shader.cpp
     src/game/titles/ff13/rendering/simd_math_opt.cpp
     src/game/titles/ff13/ui/prompts/prompt_layout_registry.cpp
     src/game/titles/ff13/ui/prompts/prompt_mode_manager.cpp
