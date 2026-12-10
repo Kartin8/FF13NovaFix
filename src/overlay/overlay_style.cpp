@@ -1,4 +1,6 @@
 #include "overlay/overlay_style.h"
+#include "overlay/msdf_font_loader.h"
+#include "settings/input_settings.h"
 
 #include "common/module_path.h"
 #include "compat/platform.h"
@@ -21,6 +23,7 @@ namespace {
 constexpr int kEmbeddedUiFontResource = IDR_NOVAFIX_UI_FONT;
 std::atomic_bool g_fontFallbackLogged{};
 ImFont* g_pluginTitleFont = nullptr;
+float g_currentUiScale = 1.0f;
 
 std::wstring WindowsFontsDirectory() {
     wchar_t windowsDirectory[MAX_PATH]{};
@@ -117,8 +120,34 @@ ImFont* AddEmbeddedFont(ImGuiIO& io, float pixelSize) {
     ImFontConfig config{};
     // Resource data is owned by the module; ImGui must not free it
     config.FontDataOwnedByAtlas = false;
+    config.GlyphExtraAdvanceX = 0.25f;
     return io.Fonts->AddFontFromMemoryTTF(
         data, static_cast<int>(size), pixelSize, &config);
+}
+
+ImFont* AddCustomUserFont(ImGuiIO& io, float pixelSize) {
+    const HMODULE module = path::OwnModule();
+    if (!module) return nullptr;
+    wchar_t modPath[MAX_PATH]{};
+    const DWORD len = GetModuleFileNameW(module, modPath, MAX_PATH);
+    if (!len || len >= MAX_PATH) return nullptr;
+    const std::wstring fullMod(modPath, len);
+    const std::size_t slash = fullMod.find_last_of(L"\\/");
+    if (slash == std::wstring::npos) return nullptr;
+    const std::wstring dir = fullMod.substr(0, slash);
+    constexpr const wchar_t* kNames[] = {
+        L"\\NovaFixFont.ttf",
+        L"\\NovaFixFont.otf",
+    };
+    for (const wchar_t* name : kNames) {
+        const std::wstring full = dir + name;
+        if (GetFileAttributesW(full.c_str()) == INVALID_FILE_ATTRIBUTES) continue;
+        const std::string utf8Path = path::WideToUtf8(full);
+        if (utf8Path.empty()) continue;
+        ImFontConfig config{};
+        return io.Fonts->AddFontFromFileTTF(utf8Path.c_str(), pixelSize, &config);
+    }
+    return nullptr;
 }
 
 } // namespace
@@ -142,22 +171,49 @@ float ResolveUiScale(HWND window) {
             ReleaseDC(window, deviceContext);
         }
     }
-    return std::clamp(static_cast<float>(dpi) /
-                          static_cast<float>(USER_DEFAULT_SCREEN_DPI),
-                      1.0f, 2.5f);
+    g_currentUiScale = std::clamp(
+        static_cast<float>(dpi) / static_cast<float>(USER_DEFAULT_SCREEN_DPI),
+        1.0f, 2.5f);
+    return g_currentUiScale;
+}
+
+float CurrentUiScale() {
+    return g_currentUiScale;
 }
 
 void ConfigureFonts(ImGuiIO& io, float scale) {
     g_pluginTitleFont = nullptr;
-    const bool underWine =
-        compat::CurrentEnvironment().host != compat::Host::Windows;
-    const bool embeddedFont = underWine &&
-        AddEmbeddedFont(io, 15.0f * scale) != nullptr;
-    const bool systemFont = !embeddedFont && AddSystemUiFont(io, scale);
-    const bool lateEmbeddedFont =
-        !embeddedFont && !systemFont &&
-        AddEmbeddedFont(io, 15.0f * scale) != nullptr;
-    if (!embeddedFont && !systemFont && !lateEmbeddedFont) {
+    const bool classic = settings::ActiveInput().classicOverlayStyle;
+    if (classic) {
+        const bool underWine =
+            compat::CurrentEnvironment().host != compat::Host::Windows;
+        const bool embeddedFont = underWine &&
+            AddEmbeddedFont(io, 15.0f * scale) != nullptr;
+        const bool systemFont = !embeddedFont && AddSystemUiFont(io, scale);
+        const bool lateEmbeddedFont =
+            !embeddedFont && !systemFont &&
+            AddEmbeddedFont(io, 15.0f * scale) != nullptr;
+        if (!embeddedFont && !systemFont && !lateEmbeddedFont) {
+            ImFontConfig fontConfig{};
+            fontConfig.SizePixels = 15.0f * scale;
+            io.Fonts->AddFontDefault(&fontConfig);
+            if (!g_fontFallbackLogged.exchange(
+                    true, std::memory_order_acq_rel)) {
+                LogWarning("Overlay font fallback: Dear ImGui bitmap font");
+            }
+        }
+        AddSystemLanguageFallbacks(io, scale);
+        g_pluginTitleFont = AddEmbeddedFont(io, 16.5f * scale);
+        return;
+    }
+
+    io.Fonts->FontLoader = overlay::msdf::FontLoader();
+    const bool customFont = AddCustomUserFont(io, 15.5f * scale) != nullptr;
+    const bool embeddedFont =
+        !customFont && AddEmbeddedFont(io, 17.0f * scale) != nullptr;
+    const bool systemFont =
+        !customFont && !embeddedFont && AddSystemUiFont(io, scale);
+    if (!customFont && !embeddedFont && !systemFont) {
         ImFontConfig fontConfig{};
         fontConfig.SizePixels = 15.0f * scale;
         io.Fonts->AddFontDefault(&fontConfig);
@@ -167,7 +223,10 @@ void ConfigureFonts(ImGuiIO& io, float scale) {
         }
     }
     AddSystemLanguageFallbacks(io, scale);
-    g_pluginTitleFont = AddEmbeddedFont(io, 16.5f * scale);
+    g_pluginTitleFont = AddCustomUserFont(io, 17.0f * scale);
+    if (!g_pluginTitleFont) {
+        g_pluginTitleFont = AddEmbeddedFont(io, 18.0f * scale);
+    }
 }
 
 ImFont* PluginTitleFont(const char* utf8Text) {
@@ -190,8 +249,9 @@ ImFont* PluginTitleFont(const char* utf8Text) {
 }
 
 void ConfigureStyle(float scale) {
-    ImGui::StyleColorsDark();
     ImGuiStyle& style = ImGui::GetStyle();
+    style = ImGuiStyle{};
+    ImGui::StyleColorsDark(&style);
     style.WindowPadding = ImVec2(12.0f, 10.0f);
     style.FramePadding = ImVec2(8.0f, 4.0f);
     style.ItemSpacing = ImVec2(8.0f, 7.0f);
@@ -205,6 +265,9 @@ void ConfigureStyle(float scale) {
     style.TabRounding = 3.0f;
     style.WindowBorderSize = 1.0f;
     style.ChildBorderSize = 0.0f;
+    style.WindowTitleAlign = settings::ActiveInput().classicOverlayStyle
+        ? ImVec2(0.0f, 0.5f)
+        : ImVec2(0.5f, 0.5f);
 
     ImVec4* colors = style.Colors;
     colors[ImGuiCol_WindowBg] = ImVec4(0.035f, 0.045f, 0.060f, 0.96f);

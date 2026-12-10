@@ -10,8 +10,10 @@ namespace novafix::overlay {
 
 void SelectPresentationWindow(HWND window);
 HWND PresentationWindow();
+IDirect3DDevice9* ActiveDevice();
 
 bool IsOpen();
+bool OpenedByGamepad();
 bool CapturesInput();
 bool CapturesControllerInput();
 void CloseForFocusLoss();

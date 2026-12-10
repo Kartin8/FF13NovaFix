@@ -1,8 +1,8 @@
 #include <windows.h>
 #include "resource_ids.h"
 
-// Fallback font for Wine/Proton.
-IDR_NOVAFIX_UI_FONT RCDATA "@CMAKE_CURRENT_SOURCE_DIR@/third_party/imgui/misc/fonts/Roboto-Medium.ttf"
+// Embedded UI font (Inter Medium, OFL-1.1).
+IDR_NOVAFIX_UI_FONT RCDATA "@CMAKE_CURRENT_SOURCE_DIR@/third_party/fonts/Inter-Medium.ttf"
 
 IDR_NOVAFIX_STARTUP_SOUND WAVE "@CMAKE_CURRENT_SOURCE_DIR@/assets/audio/novafix_startup.wav"
 

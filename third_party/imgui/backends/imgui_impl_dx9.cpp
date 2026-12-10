@@ -84,6 +84,15 @@ struct CUSTOMVERTEX
 
 // Backend data stored in io.BackendRendererUserData to allow support for multiple Dear ImGui contexts
 // It is STRONGLY preferred that you use docking branch with multi-viewports (== single Dear ImGui context + multiple windows) instead of multiple Dear ImGui contexts.
+static ImGui_ImplDX9_PostSetupStateFn g_ImGuiDX9_PostSetupState = nullptr;
+static ImGui_ImplDX9_InvalidateHookFn g_ImGuiDX9_OnInvalidate = nullptr;
+
+void ImGui_ImplDX9_SetRenderHooks(ImGui_ImplDX9_PostSetupStateFn postSetup, ImGui_ImplDX9_InvalidateHookFn onInvalidate)
+{
+    g_ImGuiDX9_PostSetupState = postSetup;
+    g_ImGuiDX9_OnInvalidate = onInvalidate;
+}
+
 static ImGui_ImplDX9_Data* ImGui_ImplDX9_GetBackendData()
 {
     return ImGui::GetCurrentContext() ? (ImGui_ImplDX9_Data*)ImGui::GetIO().BackendRendererUserData : nullptr;
@@ -160,6 +169,8 @@ static void ImGui_ImplDX9_SetupRenderState(ImDrawData* draw_data)
         device->SetTransform(D3DTS_WORLD, &mat_identity);
         device->SetTransform(D3DTS_VIEW, &mat_identity);
         device->SetTransform(D3DTS_PROJECTION, &mat_projection);
+        if (g_ImGuiDX9_PostSetupState)
+            g_ImGuiDX9_PostSetupState(device, &mat_projection);
     }
 }
 
@@ -434,6 +445,8 @@ void ImGui_ImplDX9_InvalidateDeviceObjects()
             ImGui_ImplDX9_UpdateTexture(tex);
         }
     if (bd->pVB) { bd->pVB->Release(); bd->pVB = nullptr; }
+    if (g_ImGuiDX9_OnInvalidate)
+        g_ImGuiDX9_OnInvalidate();
     if (bd->pIB) { bd->pIB->Release(); bd->pIB = nullptr; }
 }
 

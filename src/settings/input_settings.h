@@ -38,6 +38,7 @@ struct InputSettings {
         OverlayGamepadHotkey::Both};
     bool centerOverlayOnOpen{false};
     bool rememberOverlayState{true};
+    bool classicOverlayStyle{false};
 };
 
 InputSettings ActiveInput();

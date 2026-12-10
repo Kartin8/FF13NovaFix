@@ -75,6 +75,9 @@ InputSettings Load() {
         loaded.rememberOverlayState = ini::ReadBoolean(
             g_configPath, L"Input", L"RememberOverlayState",
             loaded.rememberOverlayState);
+        loaded.classicOverlayStyle = ini::ReadBoolean(
+            g_configPath, L"Input", L"ClassicOverlayStyle",
+            loaded.classicOverlayStyle);
     }
     Normalize(loaded);
     return loaded;
@@ -105,7 +108,7 @@ bool SaveInput(const InputSettings& requested) {
     InputSettings value = requested;
     Normalize(value);
     if (g_configPath.empty()) return false;
-    const std::array<ini::Entry, 8> entries{{
+    const std::array<ini::Entry, 9> entries{{
         {L"PromptMode", ini::FormatChoice(
              static_cast<unsigned>(value.promptMode), names::kPromptMode)},
         {L"ControllerVibration",
@@ -125,6 +128,8 @@ bool SaveInput(const InputSettings& requested) {
          ini::FormatBoolean(value.centerOverlayOnOpen)},
         {L"RememberOverlayState",
          ini::FormatBoolean(value.rememberOverlayState)},
+        {L"ClassicOverlayStyle",
+         ini::FormatBoolean(value.classicOverlayStyle)},
     }};
     const bool saved = ini::WriteValues(g_configPath, L"Input", entries);
     if (saved) g_store.CommitSaved(&Load, value, &ApplyAll);

@@ -171,6 +171,8 @@ set(NOVAFIX_SOURCES
     src/input/direct_input/direct_input_diagnostics.cpp
     src/input/direct_input/direct_input_state.cpp
     src/overlay/input/overlay_hotkey.cpp
+    src/overlay/msdf_dx9_shader.cpp
+    src/overlay/msdf_font_loader.cpp
     src/overlay/input/overlay_gamepad.cpp
     src/input/xinput_backend.cpp
     src/input/win32_input.cpp
@@ -230,6 +232,33 @@ else()
     list(APPEND NOVAFIX_SOURCES "${GUARDED_CALL_OBJECT}")
 endif()
 
+set(MSDFGEN_SOURCES
+    third_party/msdfgen/core/Contour.cpp
+    third_party/msdfgen/core/DistanceMapping.cpp
+    third_party/msdfgen/core/EdgeHolder.cpp
+    third_party/msdfgen/core/MSDFErrorCorrection.cpp
+    third_party/msdfgen/core/Projection.cpp
+    third_party/msdfgen/core/Scanline.cpp
+    third_party/msdfgen/core/Shape.cpp
+    third_party/msdfgen/core/contour-combiners.cpp
+    third_party/msdfgen/core/edge-coloring.cpp
+    third_party/msdfgen/core/edge-segments.cpp
+    third_party/msdfgen/core/edge-selectors.cpp
+    third_party/msdfgen/core/equation-solver.cpp
+    third_party/msdfgen/core/msdf-error-correction.cpp
+    third_party/msdfgen/core/msdfgen.cpp
+    third_party/msdfgen/core/rasterization.cpp
+    third_party/msdfgen/core/sdf-error-estimation.cpp)
+
+add_library(msdfgen_core STATIC ${MSDFGEN_SOURCES})
+target_include_directories(msdfgen_core SYSTEM PUBLIC third_party/msdfgen)
+target_compile_features(msdfgen_core PRIVATE cxx_std_20)
+if(MSVC)
+    target_compile_options(msdfgen_core PRIVATE /W0 /EHsc)
+else()
+    target_compile_options(msdfgen_core PRIVATE -w)
+endif()
+
 set(IMGUI_SOURCES
     third_party/imgui/imgui.cpp
     third_party/imgui/imgui_draw.cpp
@@ -247,6 +276,7 @@ target_include_directories(d3d9 PRIVATE
     src
     third_party/imgui
     third_party/imgui/backends)
+target_link_libraries(d3d9 PRIVATE msdfgen_core)
 target_compile_features(d3d9 PRIVATE cxx_std_20)
 target_compile_definitions(d3d9 PRIVATE
     WIN32_LEAN_AND_MEAN

@@ -249,6 +249,8 @@ void AppendInput(std::string& output) {
                   value.centerOverlayOnOpen);
     AppendBoolean(output, "RememberOverlayState",
                   value.rememberOverlayState);
+    AppendBoolean(output, "ClassicOverlayStyle",
+                  value.classicOverlayStyle);
     AppendLine(output);
 }
 

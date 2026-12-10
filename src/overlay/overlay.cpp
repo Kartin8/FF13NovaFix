@@ -1,5 +1,7 @@
 #include "overlay/overlay.h"
 #include "overlay/overlay_style.h"
+#include "overlay/msdf_dx9_shader.h"
+#include "overlay/msdf_font_loader.h"
 
 #include "diagnostics/log.h"
 #include "display/aspect_ratio.h"
@@ -18,6 +20,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cstdio>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -57,9 +60,11 @@ struct HotkeyState {
 HotkeyState g_primaryHotkey;
 HotkeyState g_alternateHotkey;
 std::atomic_bool g_navigationFocusRequested{false};
+std::atomic_bool g_openedByGamepad{false};
 std::atomic_bool g_centerPanelRequested{false};
 bool g_mainPanelVisible = false;
 float g_uiScale = 1.0f;
+bool g_activeClassicStyle = false;
 std::mutex g_textNotificationMutex;
 std::string g_textNotification;
 ULONGLONG g_textNotificationExpires{};
@@ -78,6 +83,20 @@ bool ShouldLogInitializationFailure(
     g_initializationFailure = failure;
     g_initializationFailureDevice = device;
     return true;
+}
+
+void OnDx9PostSetupState(IDirect3DDevice9* device, const void* projectionMatrix) {
+    ImFontAtlas* const fonts = ImGui::GetIO().Fonts;
+    if (!fonts || fonts->FontLoader != msdf::FontLoader() ||
+        !fonts->TexData || fonts->TexData->Width <= 0 ||
+        fonts->TexData->Height <= 0 || !projectionMatrix) {
+        return;
+    }
+    msdf_dx9::Bind(
+        device, *static_cast<const D3DMATRIX*>(projectionMatrix),
+        msdf::kPxRange,
+        static_cast<float>(fonts->TexData->Width),
+        static_cast<float>(fonts->TexData->Height));
 }
 
 bool Initialize(IDirect3DDevice9* device) {
@@ -101,6 +120,7 @@ bool Initialize(IDirect3DDevice9* device) {
     io.KeyRepeatDelay = 0.24f;
     io.KeyRepeatRate = 0.055f;
     g_uiScale = style::ResolveUiScale(g_window);
+    g_activeClassicStyle = settings::ActiveInput().classicOverlayStyle;
     style::ConfigureFonts(io, g_uiScale);
     style::ConfigureStyle(g_uiScale);
     ui::RestoreSettingsWindowState();
@@ -113,7 +133,9 @@ bool Initialize(IDirect3DDevice9* device) {
         }
         return false;
     }
+    ImGui_ImplDX9_SetRenderHooks(&OnDx9PostSetupState, &msdf_dx9::Invalidate);
     if (!ImGui_ImplDX9_Init(device)) {
+        ImGui_ImplDX9_SetRenderHooks(nullptr, nullptr);
         ImGui_ImplWin32_Shutdown();
         ImGui::DestroyContext();
         if (ShouldLogInitializationFailure(
@@ -170,6 +192,8 @@ void ToggleIfRequested() {
     }
     g_navigationFocusRequested.store(
         open && gamepadPressed, std::memory_order_release);
+    g_openedByGamepad.store(
+        open && gamepadPressed, std::memory_order_release);
     if (!open) input::overlay_gamepad::HoldUntilReleased();
     if (open) {
         ClipCursor(nullptr);
@@ -215,29 +239,56 @@ void DrawFpsCounter() {
 
     if (fps <= 0.0f) return;
 
-    ImGui::SetNextWindowPos(
-        ImVec2(12.0f * g_uiScale, 12.0f * g_uiScale),
-        ImGuiCond_Always);
-    ImGui::SetNextWindowBgAlpha(0.72f);
+    if (settings::ActiveInput().classicOverlayStyle) {
+        ImGui::SetNextWindowPos(
+            ImVec2(12.0f * g_uiScale, 12.0f * g_uiScale),
+            ImGuiCond_Always);
+        ImGui::SetNextWindowBgAlpha(0.72f);
 
-    ImGui::PushStyleVar(
-        ImGuiStyleVar_WindowPadding,
-        ImVec2(4.0f * g_uiScale, 2.0f * g_uiScale));
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
+        ImGui::PushStyleVar(
+            ImGuiStyleVar_WindowPadding,
+            ImVec2(4.0f * g_uiScale, 2.0f * g_uiScale));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
 
-    constexpr ImGuiWindowFlags flags =
-        ImGuiWindowFlags_NoDecoration |
-        ImGuiWindowFlags_AlwaysAutoResize |
-        ImGuiWindowFlags_NoSavedSettings |
-        ImGuiWindowFlags_NoFocusOnAppearing |
-        ImGuiWindowFlags_NoNav |
-        ImGuiWindowFlags_NoInputs;
+        constexpr ImGuiWindowFlags flags =
+            ImGuiWindowFlags_NoDecoration |
+            ImGuiWindowFlags_AlwaysAutoResize |
+            ImGuiWindowFlags_NoSavedSettings |
+            ImGuiWindowFlags_NoFocusOnAppearing |
+            ImGuiWindowFlags_NoNav |
+            ImGuiWindowFlags_NoInputs;
 
-    ImGui::Begin("###NovaFixFpsCounter", nullptr, flags);
-    ImGui::Text("FPS  %.1f", fps);
-    ImGui::End();
+        ImGui::Begin("###NovaFixFpsCounter", nullptr, flags);
+        ImGui::Text("FPS  %.1f", fps);
+        ImGui::End();
 
-    ImGui::PopStyleVar(2);
+        ImGui::PopStyleVar(2);
+        return;
+    }
+
+    char text[32]{};
+    std::snprintf(text, sizeof(text), "FPS: %.2f", fps);
+
+    const ImVec2 display = ImGui::GetIO().DisplaySize;
+    const float resScale = std::max(1.0f, display.y / 720.0f);
+    const float fontSize = 11.5f * resScale;
+    ImFont* const font = ImGui::GetFont();
+    const ImVec2 textSize = font->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, text);
+    const float padX = 5.0f * resScale;
+    const float padY = 3.0f * resScale;
+
+    const ImVec2 boxMin{14.0f * resScale, 12.0f * resScale};
+    const float boxW = textSize.x + padX * 2.0f;
+    const float boxH = textSize.y + padY * 2.0f;
+    const ImVec2 boxMax{boxMin.x + boxW, boxMin.y + boxH};
+    const ImVec2 textPos{
+        boxMin.x + padX,
+        boxMin.y + (boxH - textSize.y) * 0.5f,
+    };
+
+    ImDrawList* const drawList = ImGui::GetForegroundDrawList();
+    drawList->AddRectFilled(boxMin, boxMax, IM_COL32(0, 0, 0, 200));
+    drawList->AddText(font, fontSize, textPos, IM_COL32_WHITE, text);
 }
 
 void DrawTextNotification(std::string_view text) {
@@ -266,7 +317,7 @@ void DrawTextNotification(std::string_view text) {
 
 void DrawPanelWindow() {
     const ImVec2 display = ImGui::GetIO().DisplaySize;
-    const ImVec2 preferred{760.0f * g_uiScale, 540.0f * g_uiScale};
+    const ImVec2 preferred{760.0f * g_uiScale, 565.0f * g_uiScale};
     const ImVec2 initial{std::min(preferred.x, display.x),
                          std::min(preferred.y, display.y)};
     const ImVec2 minimum{std::min(680.0f * g_uiScale, display.x),
@@ -288,11 +339,19 @@ void DrawPanelWindow() {
         minimum,
         ImVec2(std::max(minimum.x, display.x), std::max(minimum.y, display.y)));
 
+    ImGui::GetStyle().WindowTitleAlign =
+        settings::ActiveInput().classicOverlayStyle
+            ? ImVec2(0.0f, 0.5f)
+            : ImVec2(0.5f, 0.5f);
+
     const bool requestNavigationFocus =
         g_navigationFocusRequested.exchange(false, std::memory_order_acq_rel);
     if (requestNavigationFocus) ImGui::SetNextWindowFocus();
+    constexpr ImGuiWindowFlags windowFlags =
+        ImGuiWindowFlags_NoScrollbar |
+        ImGuiWindowFlags_NoScrollWithMouse;
     const bool drawContents = ImGui::Begin(
-        "NovaFix###NovaFixMain", &g_mainPanelVisible);
+        "NovaFix###NovaFixMain", &g_mainPanelVisible, windowFlags);
     if (requestNavigationFocus) ImGui::SetNavCursorVisible(true);
     if (drawContents) ui::DrawSettingsWindow(g_window);
     ClampCurrentWindow();
@@ -307,6 +366,17 @@ void DrawPanelWindow() {
 
 void DrawOverlay(bool drawPanel, bool drawCounter,
                  std::string_view textNotification) {
+    const bool wantClassic = settings::ActiveInput().classicOverlayStyle;
+    if (wantClassic != g_activeClassicStyle) {
+        ImGui_ImplDX9_InvalidateDeviceObjects();
+        ImGuiIO& io = ImGui::GetIO();
+        io.Fonts->Clear();
+        io.Fonts->FontLoader = nullptr;
+        style::ConfigureFonts(io, g_uiScale);
+        style::ConfigureStyle(g_uiScale);
+        g_activeClassicStyle = wantClassic;
+    }
+
     ImGui_ImplDX9_NewFrame();
     ImGui_ImplWin32_NewFrame();
     ImGuiIO& io = ImGui::GetIO();
@@ -363,6 +433,10 @@ HWND PresentationWindow() {
     return g_window;
 }
 
+IDirect3DDevice9* ActiveDevice() {
+    return g_device;
+}
+
 void ShowNotification(std::string_view text, ULONGLONG durationMs) {
     std::scoped_lock lock(g_textNotificationMutex);
     g_textNotification.assign(text);
@@ -372,6 +446,10 @@ void ShowNotification(std::string_view text, ULONGLONG durationMs) {
 
 bool IsOpen() {
     return g_open.load(std::memory_order_relaxed);
+}
+
+bool OpenedByGamepad() {
+    return g_openedByGamepad.load(std::memory_order_acquire);
 }
 
 bool CapturesInput() {
