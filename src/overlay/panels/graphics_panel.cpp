@@ -416,7 +416,8 @@ void DrawGraphicsSettings() {
 
     ImGui::Spacing();
     const bool ff13Title =
-        game::CurrentProfile().title == game::Title::FinalFantasyXIII;
+        game::CurrentProfile().title == game::Title::FinalFantasyXIII &&
+        game::Supports(game::Capability::PerformanceOptimization);
     if ((game::Supports(game::Capability::ShaderCorrection) || ff13Title) &&
         state::CollapsingHeader(
             "Rendering fixes", L"GraphicsRenderingFixes")) {
@@ -448,12 +449,16 @@ void DrawGraphicsSettings() {
         }
     }
 
+    const auto title = game::CurrentProfile().title;
+    const bool minimapAvailable =
+        (title == game::Title::FinalFantasyXIII ||
+         title == game::Title::FinalFantasyXIII2) &&
+        game::Supports(game::Capability::ArbitraryAspectRatio);
     const bool hasUiRelated =
         game::Supports(game::Capability::HighResolutionScissor) ||
         game::Supports(game::Capability::UiVertexBufferOptimization) ||
         game::Supports(game::Capability::ScreenSpaceAlignment) ||
-        game::CurrentProfile().title == game::Title::FinalFantasyXIII ||
-        game::CurrentProfile().title == game::Title::FinalFantasyXIII2;
+        minimapAvailable;
     if (hasUiRelated &&
         state::CollapsingHeader("UI Related", L"GraphicsUiRelated")) {
         if (widgets::BeginSettingsTable("##UiRelatedGraphics")) {
@@ -484,9 +489,7 @@ void DrawGraphicsSettings() {
                     SaveSettings();
                 }
             }
-            const auto title = game::CurrentProfile().title;
-            if (title == game::Title::FinalFantasyXIII ||
-                title == game::Title::FinalFantasyXIII2) {
+            if (minimapAvailable) {
                 widgets::SettingRow("Round minimap");
                 if (ImGui::Checkbox("##RoundMinimap", &g_settings.roundMinimap)) {
                     SaveSettings();

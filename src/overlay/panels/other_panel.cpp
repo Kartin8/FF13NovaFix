@@ -17,13 +17,19 @@ namespace novafix::ui {
 namespace {
 
 void DrawGameLanguage() {
-    const game::Title title = game::CurrentProfile().title;
+    const auto& profile = game::CurrentProfile();
+    const game::Title title = profile.title;
     if ((title != game::Title::FinalFantasyXIII &&
          title != game::Title::FinalFantasyXIII2 &&
          title != game::Title::LightningReturns) ||
         !state::CollapsingHeader(
             "Game language", L"GeneralGameLanguage",
             ImGuiTreeNodeFlags_DefaultOpen)) {
+        return;
+    }
+    if (profile.support != game::BuildSupport::ExactBuild &&
+        profile.support != game::BuildSupport::CompatibleLayout) {
+        ImGui::TextDisabled("Game language settings aren't available for this executable.");
         return;
     }
     if (!widgets::BeginSettingsTable("##GameLanguageSettings")) return;
@@ -136,6 +142,14 @@ void DrawOverlaySettings() {
             "##RememberOverlayState", &input.rememberOverlayState) &&
         settings::SaveInput(input)) {
         ImGui::GetIO().IniFilename = state::ImGuiIniPath();
+    }
+
+    widgets::SettingRow(
+        "Classic overlay style",
+        "Uses Segoe UI, classic ImGui tabs, diagnostics, and FPS counter");
+    if (ImGui::Checkbox(
+            "##ClassicOverlayStyle", &input.classicOverlayStyle)) {
+        settings::SaveInput(input);
     }
 
     widgets::EndSettingsTable();

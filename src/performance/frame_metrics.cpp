@@ -16,10 +16,12 @@ namespace {
 
 class FrameStatistics {
 public:
-    void Add(float frameMs, unsigned targetRate) {
+    void Add(float frameMs, float cpuMs, float presentMs, unsigned targetRate) {
         if (!std::isfinite(frameMs) || frameMs <= 0.0f || frameMs > 10000.0f) return;
 
         frameTimes_[next_] = frameMs;
+        cpuTimes_[next_] = std::clamp(cpuMs, 0.0f, frameMs);
+        presentTimes_[next_] = std::clamp(presentMs, 0.0f, frameMs);
         const float targetMs = targetRate ? 1000.0f / static_cast<float>(targetRate) : 0.0f;
         missed_[next_] = targetMs > 0.0f && frameMs > targetMs * 1.5f;
         next_ = (next_ + 1) % FrameStatisticsSnapshot::kCapacity;
@@ -34,17 +36,30 @@ public:
         const std::size_t oldest = count_ == FrameStatisticsSnapshot::kCapacity ? next_ : 0;
         std::array<float, FrameStatisticsSnapshot::kCapacity> sorted{};
         float frameTotal = 0.0f;
+        float cpuTotal = 0.0f;
+        float presentTotal = 0.0f;
         for (std::size_t i = 0; i < count_; ++i) {
             const std::size_t source = (oldest + i) % FrameStatisticsSnapshot::kCapacity;
             const float frame = frameTimes_[source];
+            const float cpu = cpuTimes_[source];
+            const float present = presentTimes_[source];
             result.frameTimes[i] = frame;
+            result.cpuTimes[i] = cpu;
+            result.presentTimes[i] = present;
             sorted[i] = frame;
             frameTotal += frame;
+            cpuTotal += cpu;
+            presentTotal += present;
             result.worstFrameMs = std::max(result.worstFrameMs, frame);
             if (missed_[source]) ++result.missedFrames;
         }
+        const float invCount = 1.0f / static_cast<float>(count_);
         result.currentFrameMs = result.frameTimes[count_ - 1];
-        result.averageFrameMs = frameTotal / static_cast<float>(count_);
+        result.averageFrameMs = frameTotal * invCount;
+        result.currentCpuMs = result.cpuTimes[count_ - 1];
+        result.averageCpuMs = cpuTotal * invCount;
+        result.currentPresentMs = result.presentTimes[count_ - 1];
+        result.averagePresentMs = presentTotal * invCount;
 
         std::sort(sorted.begin(), sorted.begin() + static_cast<std::ptrdiff_t>(count_));
         const std::size_t slowCount = std::max<std::size_t>(
@@ -58,6 +73,8 @@ public:
 
 private:
     std::array<float, FrameStatisticsSnapshot::kCapacity> frameTimes_{};
+    std::array<float, FrameStatisticsSnapshot::kCapacity> cpuTimes_{};
+    std::array<float, FrameStatisticsSnapshot::kCapacity> presentTimes_{};
     std::array<bool, FrameStatisticsSnapshot::kCapacity> missed_{};
     std::size_t next_{};
     std::size_t count_{};
@@ -70,6 +87,7 @@ FrameStatistics g_statistics;
 std::int64_t g_lastBegin{};
 unsigned g_pendingTarget{};
 std::atomic_bool g_lastPresentSucceeded{false};
+std::atomic<std::int64_t> g_lastPresentTicks{0};
 bool g_previousActive{};
 std::atomic_uint g_refreshRate{0};
 std::atomic<float> g_currentFrameMs{0.0f};
@@ -124,7 +142,14 @@ void BeginFrame(IDirect3DDevice9* device, HWND window) {
         frameMs = Milliseconds(now.QuadPart - g_lastBegin);
         if (frameMs > 1000.0f) frameMs = 0.0f;
         if (lastPresentSucceeded && frameMs > 0.0f) {
-            g_statistics.Add(frameMs, g_pendingTarget);
+            const std::int64_t endTick =
+                g_lastPresentTicks.load(std::memory_order_acquire);
+            const float presentMs =
+                (endTick > g_lastBegin && endTick <= now.QuadPart)
+                    ? Milliseconds(endTick - g_lastBegin)
+                    : 0.0f;
+            const float cpuMs = std::max(0.0f, frameMs - presentMs);
+            g_statistics.Add(frameMs, cpuMs, presentMs, g_pendingTarget);
         }
     }
     g_pendingTarget = target;
@@ -136,6 +161,9 @@ void BeginFrame(IDirect3DDevice9* device, HWND window) {
 }
 
 void EndFrame(HRESULT result) {
+    LARGE_INTEGER end{};
+    QueryPerformanceCounter(&end);
+    g_lastPresentTicks.store(end.QuadPart, std::memory_order_release);
     g_lastPresentSucceeded.store(SUCCEEDED(result), std::memory_order_release);
 }
 
