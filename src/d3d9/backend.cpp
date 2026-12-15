@@ -40,6 +40,7 @@ HMODULE g_module = nullptr;
 Kind g_kind = Kind::Unavailable;
 std::wstring g_path;
 bool g_localDxvkChain = false;
+bool g_localDxvkLoadFailed = false;
 
 const char* KindName(Kind kind) {
     switch (kind) {
@@ -267,6 +268,7 @@ BOOL CALLBACK Load(PINIT_ONCE, PVOID, PVOID*) {
                     BesideProxy(L"dxvk.dll").c_str());
         }
         if (requestedDxvkFailed && g_kind == Kind::System) {
+            g_localDxvkLoadFailed = true;
             LogWarning("Could not load local DXVK: using system Direct3D 9");
         }
         return TRUE;
@@ -304,6 +306,47 @@ bool IsDxvk() {
     const HMODULE module = GetModuleHandleW(L"dxvk.dll");
     return HasDxvkAnnotationBridge(module) &&
            SameFile(path::ModuleFile(module), BesideProxy(L"dxvk.dll"));
+}
+
+LocalDxvkStatus InspectLocalDxvk() {
+    const std::wstring dxvkPath = BesideProxy(L"dxvk.dll");
+    if (dxvkPath.empty()) return LocalDxvkStatus::Missing;
+
+    const HANDLE file = CreateFileW(
+        dxvkPath.c_str(), GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        return LocalDxvkStatus::Missing;
+    }
+
+    IMAGE_DOS_HEADER dos{};
+    DWORD read = 0;
+    LocalDxvkStatus status = LocalDxvkStatus::Invalid;
+    if (ReadFile(file, &dos, sizeof(dos), &read, nullptr) &&
+        read == sizeof(dos) &&
+        dos.e_magic == IMAGE_DOS_SIGNATURE &&
+        dos.e_lfanew > 0 &&
+        SetFilePointer(file, dos.e_lfanew, nullptr, FILE_BEGIN) != INVALID_SET_FILE_POINTER) {
+        DWORD ntSig = 0;
+        IMAGE_FILE_HEADER hdr{};
+        if (ReadFile(file, &ntSig, sizeof(ntSig), &read, nullptr) &&
+            read == sizeof(ntSig) &&
+            ntSig == IMAGE_NT_SIGNATURE &&
+            ReadFile(file, &hdr, sizeof(hdr), &read, nullptr) &&
+            read == sizeof(hdr)) {
+            if (hdr.Machine == IMAGE_FILE_MACHINE_I386) {
+                status = g_localDxvkLoadFailed
+                    ? LocalDxvkStatus::Invalid
+                    : LocalDxvkStatus::Ready;
+            } else if (hdr.Machine == IMAGE_FILE_MACHINE_AMD64) {
+                status = LocalDxvkStatus::WrongArch64;
+            }
+        }
+    }
+
+    CloseHandle(file);
+    return status;
 }
 
 } // namespace novafix::d3d9::backend

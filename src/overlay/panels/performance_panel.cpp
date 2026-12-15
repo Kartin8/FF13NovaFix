@@ -1,5 +1,6 @@
 #include "overlay/panels/performance_panel.h"
 
+#include "d3d9/backend.h"
 #include "game/core/game_profile.h"
 #include "settings/graphics_settings.h"
 #include "settings/performance_settings.h"
@@ -120,6 +121,31 @@ void FinishPerformanceEdit() {
     if (g_editPending) SaveSettings();
 }
 
+d3d9::backend::LocalDxvkStatus CachedLocalDxvkStatus() {
+    static d3d9::backend::LocalDxvkStatus cached = d3d9::backend::LocalDxvkStatus::Missing;
+    static ULONGLONG lastCheckMs = 0;
+    const ULONGLONG now = GetTickCount64();
+    if (lastCheckMs == 0 || now - lastCheckMs >= 1000u) {
+        lastCheckMs = now;
+        cached = d3d9::backend::InspectLocalDxvk();
+    }
+    return cached;
+}
+
+const char* LocalDxvkLabel(d3d9::backend::LocalDxvkStatus status) {
+    switch (status) {
+    case d3d9::backend::LocalDxvkStatus::Ready:
+        return "Local DXVK";
+    case d3d9::backend::LocalDxvkStatus::Missing:
+        return "Local DXVK (dxvk.dll missing)";
+    case d3d9::backend::LocalDxvkStatus::WrongArch64:
+        return "Local DXVK (64-bit, need 32-bit)";
+    case d3d9::backend::LocalDxvkStatus::Invalid:
+        return "Local DXVK (invalid dxvk.dll)";
+    }
+    return "Local DXVK";
+}
+
 void DrawPerformancePanel() {
     EnsureSettings();
     const game::Title title = game::CurrentProfile().title;
@@ -143,7 +169,7 @@ void DrawPerformancePanel() {
         }
 
         const bool hasHighFpsCorrectness =
-            game::Supports(game::Capability::HighFpsFacialTiming) || xiii2;
+            game::Supports(game::Capability::HighFpsFacialTiming);
         if (hasHighFpsCorrectness && !lr &&
             (g_settings.frameRateLimit == 0 ||
              g_settings.frameRateLimit > 30)) {
@@ -168,16 +194,41 @@ void DrawPerformancePanel() {
         return;
     }
     if (widgets::BeginSettingsTable("##AdvancedPerformanceSettings")) {
+        const auto dxvkStatus = CachedLocalDxvkStatus();
+        if (dxvkStatus == d3d9::backend::LocalDxvkStatus::Missing &&
+            g_settings.d3d9Backend == settings::D3D9Backend::LocalDXVK) {
+            g_settings.d3d9Backend = settings::D3D9Backend::Automatic;
+            SaveSettings();
+        }
+
         widgets::SettingRow(
             "Renderer",
             "Automatic tries d3d9_chain.dll or ReShade\\d3d9.dll first, then the system-provided D3D9 backend. "
             "Local DXVK uses dxvk.dll next to NovaFix, through ReShade\\d3d9.dll when present. "
             "NovaFix configures ReShade's proxy setting and keeps a backup of its INI. Takes effect after restart");
-        int backend = static_cast<int>(g_settings.d3d9Backend);
-        if (ImGui::Combo("##D3D9Backend", &backend, kD3D9BackendLabels,
-                         static_cast<int>(std::size(kD3D9BackendLabels)))) {
-            g_settings.d3d9Backend = static_cast<settings::D3D9Backend>(backend);
-            SaveSettings();
+        const int backend = static_cast<int>(g_settings.d3d9Backend);
+        const char* const previewLabel =
+            (g_settings.d3d9Backend == settings::D3D9Backend::LocalDXVK)
+                ? LocalDxvkLabel(dxvkStatus)
+                : kD3D9BackendLabels[backend];
+        if (ImGui::BeginCombo("##D3D9Backend", previewLabel)) {
+            for (int i = 0; i < static_cast<int>(std::size(kD3D9BackendLabels)); ++i) {
+                const bool isLocalDxvk =
+                    (static_cast<settings::D3D9Backend>(i) == settings::D3D9Backend::LocalDXVK);
+                const bool disabled =
+                    isLocalDxvk && dxvkStatus != d3d9::backend::LocalDxvkStatus::Ready;
+                const char* const itemLabel =
+                    isLocalDxvk ? LocalDxvkLabel(dxvkStatus) : kD3D9BackendLabels[i];
+                const bool selected = (i == backend);
+                ImGui::BeginDisabled(disabled);
+                if (ImGui::Selectable(itemLabel, selected) && !disabled) {
+                    g_settings.d3d9Backend = static_cast<settings::D3D9Backend>(i);
+                    SaveSettings();
+                }
+                ImGui::EndDisabled();
+                if (selected) ImGui::SetItemDefaultFocus();
+            }
+            ImGui::EndCombo();
         }
 
         if (!lr) {
@@ -192,7 +243,7 @@ void DrawPerformancePanel() {
             }
         }
 
-        if (xiii2) {
+        if (xiii2 && game::Supports(game::Capability::ShaderCorrection)) {
             settings::GraphicsSettings graphics = settings::Stored();
             widgets::SettingRow(
                 "Optimize shadow pipeline",
