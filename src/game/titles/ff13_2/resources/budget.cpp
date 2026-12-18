@@ -131,6 +131,10 @@ uint32_t __cdecl BudgetGetterHook() {
         return originalBudget;
     }
 
+    if (IsNowLoadingActive()) {
+        return originalBudget;
+    }
+
     return ScaleBudget(
         originalBudget, g_targetRate.load(std::memory_order_relaxed),
         minProgressUs);

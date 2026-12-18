@@ -16,6 +16,7 @@
 #include "game/titles/ff13_2/rendering/shadows/fixed_depth.h"
 #include "game/titles/ff13_2/rendering/shadows/optimization.h"
 #include "game/titles/ff13_2/resources/budget.h"
+#include "game/titles/ff13_2/resources/loader_opt.h"
 #include "game/titles/ff13_2/resources/unwrap.h"
 #include "game/titles/ff13_2/timing/cutscene_terminal_frame.h"
 #include "game/titles/ff13_2/timing/fast_mutex.h"
@@ -74,7 +75,7 @@ constexpr std::array<BuildDescriptor, 2> kBuilds{{
     },
 }};
 
-constexpr std::array<FeatureDescriptor, 25> kFeatures{{
+constexpr std::array<FeatureDescriptor, 26> kFeatures{{
     {"arbitrary-aspect-ratio", Capability::ArbitraryAspectRatio,
      &xiii2_aspect_ratio::Initialize, nullptr, nullptr},
     {"shared-main-menu-wide-frame", Capability::ArbitraryAspectRatio,
@@ -137,6 +138,8 @@ constexpr std::array<FeatureDescriptor, 25> kFeatures{{
      &xiii2_simd_math_opt::Initialize, nullptr, nullptr},
     {"fast-mutex", Capability::PerformanceOptimization,
      &xiii2_fast_mutex::Initialize, nullptr, nullptr},
+    {"loader-opt", Capability::PerformanceOptimization,
+     &xiii2_loader_opt::Initialize, nullptr, nullptr},
 }};
 
 } // namespace

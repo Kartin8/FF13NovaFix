@@ -6,6 +6,7 @@
 #include "game/titles/lightning_returns/naming/chocobo_name.h"
 #include "game/titles/lightning_returns/naming/map_marker_name.h"
 #include "game/titles/lightning_returns/naming/schemata_name.h"
+#include "game/titles/lightning_returns/resources/loader_opt.h"
 #include "game/titles/lightning_returns/snapshot/mode_controller.h"
 #include "game/titles/lightning_returns/ui/prompt_mode_manager.h"
 #include "game/titles/lightning_returns/ui/text_editor/editor.h"
@@ -43,7 +44,7 @@ constexpr std::array<BuildDescriptor, 1> kBuilds{{
     },
 }};
 
-constexpr std::array<FeatureDescriptor, 10> kFeatures{{
+constexpr std::array<FeatureDescriptor, 11> kFeatures{{
     {"native-addon-menu", Capability::NativeMenuExtensions,
      nullptr, &lr_native_menu::Pump, nullptr},
     {"high-fps-facial-timing", Capability::HighFpsFacialTiming,
@@ -70,6 +71,8 @@ constexpr std::array<FeatureDescriptor, 10> kFeatures{{
      &lr_schemata_rename::Initialize, nullptr, nullptr},
     {"native-map-marker-rename", Capability::MapMarkerRename,
      &lr_map_marker_rename::Initialize, &lr_map_marker_rename::Pump, nullptr},
+    {"loader-opt", Capability::PerformanceOptimization,
+     &lr_loader_opt::Initialize, nullptr, nullptr},
 }};
 
 } // namespace

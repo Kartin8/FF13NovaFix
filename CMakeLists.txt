@@ -126,6 +126,7 @@ set(NOVAFIX_SOURCES
     src/game/titles/ff13_2/rendering/shadows/fixed_depth.cpp
     src/game/titles/ff13_2/rendering/shadows/optimization.cpp
     src/game/titles/ff13_2/resources/budget.cpp
+    src/game/titles/ff13_2/resources/loader_opt.cpp
     src/game/titles/ff13_2/resources/unwrap.cpp
     src/game/titles/ff13_2/timing/frame_pacing_runtime.cpp
     src/game/titles/ff13_2/timing/cutscene_terminal_frame.cpp
@@ -140,6 +141,7 @@ set(NOVAFIX_SOURCES
     src/game/titles/ff13_2/ui/menu_chrome.cpp
     src/game/titles/lightning_returns/title_adapter.cpp
     src/game/titles/lightning_returns/rendering/simd_math_opt.cpp
+    src/game/titles/lightning_returns/resources/loader_opt.cpp
     src/game/titles/lightning_returns/timing/fast_mutex.cpp
     src/game/titles/lightning_returns/naming/chocobo_name.cpp
     src/game/titles/lightning_returns/naming/map_marker_name.cpp
