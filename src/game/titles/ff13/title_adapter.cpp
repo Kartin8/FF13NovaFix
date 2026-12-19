@@ -1,7 +1,9 @@
 #include "game/titles/ff13/title_adapter.h"
 #include "game/titles/ff13/camera/aspect_ratio.h"
 
+#include "diagnostics/log.h"
 #include "game/core/image_view.h"
+#include "game/shared/audio/auto_se_debug_bypass.h"
 #include "game/shared/controllers/controller_hotplug.h"
 #include "game/shared/controllers/controller_vibration.h"
 #include "game/shared/timing/facial_animation_timing.h"
@@ -67,6 +69,35 @@ bool InitializeTaskDebugGuard() {
         reinterpret_cast<void**>(&g_origTaskDebugReset));
 }
 
+constexpr BYTE kAutoSeDebugPrefix[18] = {
+    0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x0C, 0x89, 0x4D, 0xF4,
+    0x6A, 0xFF, 0x8B, 0x45, 0xF4, 0x8B, 0x48, 0x04, 0x51,
+};
+constexpr auto_se_debug::Contract kAutoSeDebugContract{
+    "ff13-autosedebug-write4",
+    "ff13-autosedebug-write6",
+    0x0038F3D0u,
+    0x0086B9A0u,
+    kAutoSeDebugPrefix,
+    kAutoSeDebugPrefix,
+};
+auto_se_debug::InstalledHooks g_autoSeDebugHooks;
+
+bool InitializeAutoSeDebugBypass() {
+    if (g_autoSeDebugHooks.write4.IsInstalled() ||
+        g_autoSeDebugHooks.write6.IsInstalled()) {
+        return true;
+    }
+    const auto image = ImageView::FromModule(GetModuleHandleW(nullptr));
+    if (!image) return false;
+    const unsigned count = auto_se_debug::Install(
+        *image, kAutoSeDebugContract, g_autoSeDebugHooks);
+    if (count > 0u) {
+        Log("XIII AutoSeDebug bypass installed: %u/2", count);
+    }
+    return count > 0u;
+}
+
 constexpr CapabilityMask kCapabilities =
     CapabilityBit(Capability::LauncherGraphics) |
     CapabilityBit(Capability::FramePacing) |
@@ -106,7 +137,7 @@ constexpr std::array<BuildDescriptor, 2> kBuilds{{
     },
 }};
 
-constexpr std::array<FeatureDescriptor, 13> kFeatures{{
+constexpr std::array<FeatureDescriptor, 14> kFeatures{{
     {"arbitrary-aspect-ratio", Capability::ArbitraryAspectRatio,
      &ff13_aspect_ratio::Initialize, nullptr, nullptr,
      &ff13_aspect_ratio::IsActive},
@@ -144,6 +175,8 @@ constexpr std::array<FeatureDescriptor, 13> kFeatures{{
      &ff13_audio_filter_hang_fix::IsActive},
     {"ff13-task-debug-guard", Capability::FramePacing,
      &InitializeTaskDebugGuard, nullptr, nullptr},
+    {"ff13-autosedebug-bypass", Capability::PerformanceOptimization,
+     &InitializeAutoSeDebugBypass, nullptr, nullptr},
 }};
 
 } // namespace

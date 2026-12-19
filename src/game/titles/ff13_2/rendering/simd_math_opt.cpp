@@ -27,7 +27,6 @@ constexpr uintptr_t kMat4CopyRva        = 0x008B8B70u;
 constexpr uintptr_t kMat4TransposeRva   = 0x0066B650u;
 constexpr uintptr_t kQuatToMat4Rva      = 0x000B6DB0u;
 constexpr uintptr_t kQuatMulRva         = 0x00125F90u;
-constexpr uintptr_t kAutoSeDebugSendRva = 0x00688A70u;
 constexpr uintptr_t kDepthBucketSortRva = 0x0085E980u;
 constexpr uintptr_t kEmitSortedItemRva  = 0x0085E810u;
 
@@ -63,17 +62,11 @@ constexpr BYTE kQuatMulPrefix[14] = {
     0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF0, 0x83, 0xEC,
     0x20, 0xF3, 0x0F, 0x10, 0x59, 0x0C,
 };
-constexpr BYTE kAutoSeDebugSendPrefix[13] = {
-    0x53, 0x56, 0x57, 0x8B, 0xF1, 0x8B, 0x46, 0x04,
-    0x6A, 0xFF, 0x50, 0xFF, 0x15,
-};
 constexpr BYTE kDepthBucketSortPrefix[16] = {
     0x8B, 0x44, 0x24, 0x08, 0x83, 0xEC, 0x08, 0x56,
     0x8B, 0xF1, 0xC7, 0x86, 0xA4, 0x00, 0x00, 0x00,
 };
 
-using AutoSeDebugSendFn = BOOL (__thiscall*)(
-    BYTE* self, int a2, int a3, int a4, int a5, const void* src, size_t size);
 using EmitSortedItemFn = uint32_t (__thiscall*)(BYTE* self, BYTE* item);
 
 struct Float4Arg {
@@ -91,9 +84,7 @@ patch::Detour32 g_mat4CopyDetour;
 patch::Detour32 g_mat4TransposeDetour;
 patch::Detour32 g_quatToMat4Detour;
 patch::Detour32 g_quatMulDetour;
-patch::Detour32 g_autoSeDebugSendDetour;
 patch::Detour32 g_depthBucketSortDetour;
-AutoSeDebugSendFn g_origAutoSeDebugSend = nullptr;
 EmitSortedItemFn g_emitSortedItem = nullptr;
 
 __forceinline uint32_t PackColorVec(__m128 v) noexcept {
@@ -234,16 +225,6 @@ uint32_t __cdecl PackUiVertexHook(uint32_t* out,
     out[6] = c2;
     out[7] = u3;
     return c2;
-}
-
-// Retail leaves *(this + 8) null; skip the kernel mutex on that path.
-BOOL __fastcall AutoSeDebugSendHook(BYTE* self, void*, int a2, int a3,
-                                    int a4, int a5, const void* src,
-                                    size_t size) {
-    if (*reinterpret_cast<void* const*>(self + 8u) == nullptr) {
-        return TRUE;
-    }
-    return g_origAutoSeDebugSend(self, a2, a3, a4, a5, src, size);
 }
 
 uint32_t __fastcall DepthBucketSortHook(BYTE* self, void*,
@@ -395,13 +376,6 @@ BOOL CALLBACK Initialize(PINIT_ONCE, PVOID, PVOID*) {
                           kQuatMulPrefix)) {
         ++installed;
     }
-    if (InstallPrefixHook(*image, g_autoSeDebugSendDetour,
-                          "ff13-2-opt:auto-se-debug-send", kAutoSeDebugSendRva,
-                          reinterpret_cast<void*>(&AutoSeDebugSendHook),
-                          kAutoSeDebugSendPrefix,
-                          reinterpret_cast<void**>(&g_origAutoSeDebugSend))) {
-        ++installed;
-    }
     {
         constexpr uintptr_t kEmitCallOff = 0x113u; // 0xC5EA93 - 0xC5E980
         const auto depthSlice =
@@ -429,7 +403,7 @@ BOOL CALLBACK Initialize(PINIT_ONCE, PVOID, PVOID*) {
         }
     }
 
-    Log("XIII-2 SSE2/CPU hot-path optimization installed: %u/11 hooks", installed);
+    Log("XIII-2 SSE2/CPU hot-path optimization installed: %u/10 hooks", installed);
     return TRUE;
 }
 
@@ -446,7 +420,6 @@ bool Initialize() {
            g_mat4TransposeDetour.IsInstalled() ||
            g_quatToMat4Detour.IsInstalled() ||
            g_quatMulDetour.IsInstalled() ||
-           g_autoSeDebugSendDetour.IsInstalled() ||
            g_depthBucketSortDetour.IsInstalled();
 }
 

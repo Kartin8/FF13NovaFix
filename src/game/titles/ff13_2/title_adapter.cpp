@@ -1,5 +1,8 @@
 #include "game/titles/ff13_2/title_adapter.h"
 
+#include "diagnostics/log.h"
+#include "game/core/image_view.h"
+#include "game/shared/audio/auto_se_debug_bypass.h"
 #include "game/shared/controllers/controller_hotplug.h"
 #include "game/shared/controllers/controller_vibration.h"
 #include "game/shared/graceful_shutdown.h"
@@ -33,6 +36,37 @@
 
 namespace novafix::game::adapters::ff13_2 {
 namespace {
+
+constexpr BYTE kAutoSeDebugWrite4Prefix[9] = {
+    0x56, 0x8B, 0xF1, 0x8B, 0x46, 0x04, 0x6A, 0xFF, 0x50,
+};
+constexpr BYTE kAutoSeDebugWrite6Prefix[11] = {
+    0x53, 0x56, 0x57, 0x8B, 0xF1, 0x8B, 0x46, 0x04, 0x6A, 0xFF, 0x50,
+};
+constexpr auto_se_debug::Contract kAutoSeDebugContract{
+    "ff13-2-autosedebug-write4",
+    "ff13-2-autosedebug-write6",
+    0x00686C70u,
+    0x00688A70u,
+    kAutoSeDebugWrite4Prefix,
+    kAutoSeDebugWrite6Prefix,
+};
+auto_se_debug::InstalledHooks g_autoSeDebugHooks;
+
+bool InitializeAutoSeDebugBypass() {
+    if (g_autoSeDebugHooks.write4.IsInstalled() ||
+        g_autoSeDebugHooks.write6.IsInstalled()) {
+        return true;
+    }
+    const auto image = ImageView::FromModule(GetModuleHandleW(nullptr));
+    if (!image) return false;
+    const unsigned count = auto_se_debug::Install(
+        *image, kAutoSeDebugContract, g_autoSeDebugHooks);
+    if (count > 0u) {
+        Log("XIII-2 AutoSeDebug bypass installed: %u/2", count);
+    }
+    return count > 0u;
+}
 
 // Each feature checks its own XIII-2 bytes. An LAA-only edit leaves .text and
 // this fingerprint unchanged
@@ -75,7 +109,7 @@ constexpr std::array<BuildDescriptor, 2> kBuilds{{
     },
 }};
 
-constexpr std::array<FeatureDescriptor, 26> kFeatures{{
+constexpr std::array<FeatureDescriptor, 27> kFeatures{{
     {"arbitrary-aspect-ratio", Capability::ArbitraryAspectRatio,
      &xiii2_aspect_ratio::Initialize, nullptr, nullptr},
     {"shared-main-menu-wide-frame", Capability::ArbitraryAspectRatio,
@@ -140,6 +174,8 @@ constexpr std::array<FeatureDescriptor, 26> kFeatures{{
      &xiii2_fast_mutex::Initialize, nullptr, nullptr},
     {"loader-opt", Capability::PerformanceOptimization,
      &xiii2_loader_opt::Initialize, nullptr, nullptr},
+    {"autosedebug-bypass", Capability::PerformanceOptimization,
+     &InitializeAutoSeDebugBypass, nullptr, nullptr},
 }};
 
 } // namespace

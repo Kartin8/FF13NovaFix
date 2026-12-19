@@ -140,6 +140,7 @@ set(NOVAFIX_SOURCES
     src/game/titles/ff13_2/ui/crystarium_list.cpp
     src/game/titles/ff13_2/ui/menu_chrome.cpp
     src/game/titles/lightning_returns/title_adapter.cpp
+    src/game/titles/lightning_returns/rendering/render_opt.cpp
     src/game/titles/lightning_returns/rendering/simd_math_opt.cpp
     src/game/titles/lightning_returns/resources/loader_opt.cpp
     src/game/titles/lightning_returns/timing/fast_mutex.cpp
