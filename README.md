@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="misc/logo.png" alt="NovaFix logo" width="450">
+  <img src="assets/logo.png" alt="NovaFix logo" width="450">
 </p>
 
 
@@ -20,9 +20,7 @@ vtable hooks, and executable patch locations.
 
 ## Features
 
-> [!NOTE]
-> All settings available in the official launcher are also available in the in-game menu.
-> The list below only covers added features.
+All settings available in the official launcher are also available in the in-game menu. The list below only covers added features.
 
 
 **All games**
@@ -77,14 +75,11 @@ vtable hooks, and executable patch locations.
 ## Installation
 
 > [!IMPORTANT]
-> **DO NOT** combine it with FF13Fix or similar setups, **IT'S NOT COMPATIBLE**
+> - Latest Steam builds only, Microsoft Store builds aren't supported for now (maybe later)
+> - Don't combine NovaFix with FF13Fix or other D3D9 fixes for these games
+> - **4 GB patch:** the game exes only get 2 GB of virtual memory by default and will likely crash without LAA. Most regular 4 GB patchers trigger Steam DRM, so just use [Nova Chrysalia](https://github.com/LR-Research-Team/Datalog/wiki/%5BGUIDE%5D-Installing-mods-for-Nova-Chrysalia) ([Discord](https://discord.gg/mvqaETHjbh)) and launch the game through it once to patch the exe, you don't have to keep using it after if you're not installing mods. ArmyOfOne works fine too. If you already have a working 4 GB patch just leave it as is, and on Linux/Proton you can skip this since Wine/Proton enables LAA on its own
 >
-> Only the latest Steam builds are supported. Microsoft Store releases **ARE NOT** supported yet
-
-> [!CAUTION]
-> It is **HIGHLY RECOMMENDED** to use the [Nova Chrysalia mod loader](https://github.com/LR-Research-Team/Datalog/wiki/%5BGUIDE%5D-Installing-mods-for-Nova-Chrysalia) from the [official Discord server](https://discord.gg/mvqaETHjbh) to patch the game. It applies the 4 GB patch and without it the game is likely to **CRASH** before even reaching gameplay. If you already have a 4 GB patch installed, leave it as is. If you don't, other 4 GB patches either force you to use FF13Fix or trigger Steam DRM, so **DON'T USE THEM**
->
-> Nova Chrysalia is **NOT compatible with the Microsoft Store builds**. The mod loader isn't required afterward, if you're not interested in modding just launch the game through it once and that's it
+> For the stubborn ones: even changing a single byte in the exe trips Steam DRM, so NTCore's 4 GB patch won't work here
 
 ### Windows
 
