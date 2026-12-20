@@ -69,7 +69,6 @@ void EnsureRegistry() {
 
 BOOL CALLBACK ActivateRegistry(PINIT_ONCE, PVOID, PVOID*) {
     EnsureRegistry();
-    LogInfo("Game hooks:");
     struct ActivationRecord {
         const char* name{};
         bool (*ready)(){};
@@ -90,11 +89,25 @@ BOOL CALLBACK ActivateRegistry(PINIT_ONCE, PVOID, PVOID*) {
         batch.Commit();
     }
 
+    std::size_t okCount = 0u;
+    std::string failedList;
     for (const ActivationRecord& record : records) {
         const bool succeeded = record.initialized &&
             (!record.ready || record.ready());
-        LogInfo("%s - %s", record.name,
-                succeeded ? "ok" : "not ok");
+        if (succeeded) {
+            ++okCount;
+        } else {
+            if (!failedList.empty()) failedList += ", ";
+            failedList += record.name;
+        }
+        LogDebug("Game hook: %s - %s", record.name,
+                 succeeded ? "ok" : "not ok");
+    }
+    if (failedList.empty()) {
+        LogInfo("Game hooks: %zu/%zu ok", okCount, records.size());
+    } else {
+        LogInfo("Game hooks: %zu/%zu ok (failed: %s)",
+                okCount, records.size(), failedList.c_str());
     }
     g_activated.store(true, std::memory_order_release);
     return TRUE;

@@ -210,6 +210,7 @@ void ReportIfDue() {
             totalMilliseconds * 1000.0 / static_cast<double>(calls);
         const double windowPercent = windowMilliseconds > 0.0
             ? totalMilliseconds * 100.0 / windowMilliseconds : 0.0;
+        if (windowPercent < 0.5 && maximumMilliseconds < 2.0) continue;
         LogDebug("Hook timing: name=%s calls=%llu total=%.3fms avg=%.3fus max=%.3fms window=%.2f%% estimated=%u",
                  PointName(index), static_cast<unsigned long long>(calls),
                  totalMilliseconds, averageMicroseconds,

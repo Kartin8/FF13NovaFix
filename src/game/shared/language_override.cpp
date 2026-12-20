@@ -377,15 +377,15 @@ void Report() {
     if (g_title == Title::LightningReturns) {
         const int language =
             g_appliedLanguage.load(std::memory_order_acquire);
-        LogInfo("Game language startup state: interface=%s voice=Game setting",
-            language >= 0 ? std::to_string(language).c_str() : "Steam");
+        LogDebug("Game language startup state: interface=%s voice=Game setting",
+                 language >= 0 ? std::to_string(language).c_str() : "Steam");
         return;
     }
-    LogInfo("Game language applied: language=%d area=%d voice=%s",
-        g_appliedLanguage.load(std::memory_order_acquire),
-        g_appliedArea.load(std::memory_order_acquire),
-        g_appliedVoice.load(std::memory_order_acquire) != 0
-            ? "Japanese" : "English");
+    LogDebug("Game language applied: language=%d area=%d voice=%s",
+             g_appliedLanguage.load(std::memory_order_acquire),
+             g_appliedArea.load(std::memory_order_acquire),
+             g_appliedVoice.load(std::memory_order_acquire) != 0
+                 ? "Japanese" : "English");
 }
 
 } // namespace novafix::game::language_override

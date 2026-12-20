@@ -148,9 +148,9 @@ void InstallApplyParamHookOnce() noexcept {
         std::as_bytes(std::span{kApplyParamPrefix}),
         reinterpret_cast<void**>(&g_origApplyParam));
     if (ok) {
-        LogInfo("FF13 hardware shadow PCF: hooked ApplyParam (guard=%p table=%p)",
-                static_cast<void*>(g_tableInitGuard),
-                static_cast<void*>(g_k4TapTable));
+        LogDebug("FF13 hardware shadow PCF: hooked ApplyParam (guard=%p table=%p)",
+                 static_cast<void*>(g_tableInitGuard),
+                 static_cast<void*>(g_k4TapTable));
     } else {
         g_tableInitGuard = nullptr;
         g_k4TapTable = nullptr;

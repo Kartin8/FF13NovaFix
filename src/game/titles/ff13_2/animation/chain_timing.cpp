@@ -990,8 +990,8 @@ BOOL CALLBACK InitializeOnce(PINIT_ONCE, PVOID, PVOID*) {
     }
 
     InterlockedExchange(&g_installed, 1);
-    LogInfo("XIII-2 ChainInstance fixed-30Hz + local bone SLERP installed (update=0x%X dtor=0x%X)",
-            kChainUpdateRva, kChainDtorRva);
+    LogDebug("XIII-2 ChainInstance fixed-30Hz + local bone SLERP installed (update=0x%X dtor=0x%X)",
+             kChainUpdateRva, kChainDtorRva);
     return TRUE;
 }
 
@@ -1011,8 +1011,8 @@ void Pump() {
         ? 1L : 0L;
     if (g_enabled != desired) {
         InterlockedExchange(&g_enabled, desired);
-        LogInfo("XIII-2 ChainInstance fixed-30Hz physics %s",
-                desired != 0L ? "active" : "inactive");
+        LogDebug("XIII-2 ChainInstance fixed-30Hz physics %s",
+                 desired != 0L ? "active" : "inactive");
     }
 }
 

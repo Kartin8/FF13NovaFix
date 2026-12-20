@@ -233,10 +233,10 @@ HRESULT STDMETHODCALLTYPE CreateTextureHook(
                     };
                     UpdateActiveFast();
                     ReleaseSRWLockExclusive(&g_lock);
-                    LogInfo("FF13 hardware shadow PCF: paired %ux%u R32F=%p -> D24X8=%p (dev=%p)",
-                            width, height, static_cast<const void*>(*texture),
-                            static_cast<const void*>(hwTex),
-                            static_cast<const void*>(self));
+                    LogDebug("FF13 hardware shadow PCF: paired %ux%u R32F=%p -> D24X8=%p (dev=%p)",
+                             width, height, static_cast<const void*>(*texture),
+                             static_cast<const void*>(hwTex),
+                             static_cast<const void*>(self));
                 } else {
                     ReleaseSRWLockExclusive(&g_lock);
                     hwSurf->Release();
@@ -383,9 +383,9 @@ void InstallDeviceHooks(IDirect3DDevice9* device) {
     if (newlyRegistered) {
         InterlockedExchange(&g_installed, 1);
         UpdateActiveFast();
-        LogInfo("FF13 hardware shadow PCF (experimental): hooks installed on table=%p (dev=%p ps30Slots=%u)",
-                static_cast<const void*>(table),
-                static_cast<const void*>(device), g_maxPs30Slots);
+        LogDebug("FF13 hardware shadow PCF (experimental): hooks installed on table=%p (dev=%p ps30Slots=%u)",
+                 static_cast<const void*>(table),
+                 static_cast<const void*>(device), g_maxPs30Slots);
     }
 }
 
