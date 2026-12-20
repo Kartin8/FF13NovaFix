@@ -771,8 +771,8 @@ bool Install(const ImageView& image) {
     }
     g_saveLoadGuidePatch = std::move(saveLoadPatch);
 
-    // Best-effort: isolate Snapshot HUD guide hooks so a mod touching Snapshot
-    // (e.g. Savior's Patch) never disables core LR dynamic prompts or notifications.
+    // Best-effort: isolate Snapshot HUD guide hooks so third-party Snapshot
+    // hooks never disable core LR dynamic prompts or notifications.
     InstallSnapshotHudGuidesBestEffort(image, textLabelDestructor);
     return true;
 }

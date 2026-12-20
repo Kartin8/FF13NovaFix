@@ -97,7 +97,7 @@ void DrawGameLanguage() {
     constexpr const char* voiceLanguages[]{"English", "Japanese"};
     widgets::SettingRow(
         "Voice language",
-        "Takes effect after restart");
+        title == game::Title::LightningReturns ? nullptr : "Takes effect after restart");
     const settings::VoiceLanguage displayedVoice =
         (!value.overrideLanguageSettings ||
          title == game::Title::LightningReturns)
@@ -163,16 +163,12 @@ void DrawSoundSettings() {
 
     settings::PerformanceSettings performance =
         settings::StoredPerformance();
-    widgets::SettingRow(
-        "Startup sound",
-        "Plays once after NovaFix handles the first successful frame");
+    widgets::SettingRow("Startup sound");
     if (ImGui::Checkbox("##StartupSound", &performance.startupSound)) {
         settings::SavePerformance(performance);
     }
 
-    widgets::SettingRow(
-        "Menu sounds",
-        "Plays a subtle sound when the NovaFix menu opens or closes");
+    widgets::SettingRow("Menu sounds");
     if (ImGui::Checkbox("##MenuSounds", &performance.menuSounds)) {
         settings::SavePerformance(performance);
     }

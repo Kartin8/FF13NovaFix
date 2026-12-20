@@ -379,7 +379,7 @@ void DrawGraphicsSettings() {
                                    game::Title::FinalFantasyXIII2;
                 widgets::SettingRow(
                     "Texture filtering",
-                    "Sharper texture filtering with less shimmering");
+                    "Reduces texture blur and shimmering at steep angles");
                 if (ImGui::Combo("##TextureFiltering", &filteringIndex, filteringLabels,
                                  static_cast<int>(std::size(filteringLabels)))) {
                     g_settings.anisotropicFiltering =

@@ -203,9 +203,8 @@ void DrawPerformancePanel() {
 
         widgets::SettingRow(
             "Renderer",
-            "Automatic tries d3d9_chain.dll or ReShade\\d3d9.dll first, then the system-provided D3D9 backend. "
-            "Local DXVK uses dxvk.dll next to NovaFix, through ReShade\\d3d9.dll when present. "
-            "NovaFix configures ReShade's proxy setting and keeps a backup of its INI. Takes effect after restart");
+            "Automatic tries d3d9_chain.dll and ReShade\\d3d9.dll before system D3D9. "
+            "Local DXVK loads dxvk.dll from the game folder. Takes effect after restart");
         const int backend = static_cast<int>(g_settings.d3d9Backend);
         const char* const previewLabel =
             (g_settings.d3d9Backend == settings::D3D9Backend::LocalDXVK)
