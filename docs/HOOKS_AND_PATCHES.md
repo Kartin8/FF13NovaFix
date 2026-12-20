@@ -83,11 +83,35 @@ Files: [`factory_hooks.cpp`](../src/d3d9/device/factory_hooks.cpp), [`device_hoo
 - XIII-2: C `0x2A7215`, R backend `0x696070`
 - LR: C `0x344525`, R backend `0x344D40`
 
+**Fast mutex**
+- XIII: D `0x409270`, `0x409300`, `0x409330`, `0x409370`, `0x4093B0`, C `0xBFF80D`, R cookie `0x22E5A84`
+- XIII-2: D `0x282DE0`, `0x282E70`, `0x282EA0`, `0x282ED0`, `0x282F00`, R cookie `0x1FA90DC`
+- LR: D `0x326850`, `0x326870`, `0x326890`, `0x3268B0`, `0x3268D0`, C `0x601B76`, R cookie `0x9E90A0`
+
+**AutoSeDebug bypass**
+- XIII: D `0x38F3D0`, `0x86B9A0`
+- XIII-2: D `0x686C70`, `0x688A70`
+- LR: D `0x87AF20`, `0x87AFA0`
+
 ## XIII
 
 **Audio filter hang**
 - D `0x8FB350`, R `0x8FB3CB`: replace the blocking XAudio2 filter readback with the native setter and skip values already accepted for the current voice
 - D `0x8F91A0`: clear the cached filter when the game releases a voice
+
+**Task debug ring guard**
+- Writes: D `0xC00EC0`
+
+**Hardware shadow PCF (experimental)**
+- Writes: D `0xB4A3C0`
+
+**Pipelined GPU sync**
+- Writes: D `0xA8D440`, `0xA8D460`
+- Refs: `0xA8D560`, `0xAACF90`, `0xAAD090`, `0xAB1670`, device `0x243EAC0`
+
+**SIMD math optimization**
+- Writes: D `0x559B0`, `0x55F00`, `0x57750`, `0x310860`, `0x311F40`, `0xB14110`
+- Refs: cookie `0x22E5A84`
 
 **Frame pacing**
 - Writes: B5 `0xA8D65F`
@@ -259,10 +283,36 @@ Files: [`factory_hooks.cpp`](../src/d3d9/device/factory_hooks.cpp), [`device_hoo
   - native `acos` `0x8EB7F6`
 
 **Model resource budget**
-- Writes: D `0x35550`
+- Writes:
+  - D `0x35550`, `0x282B90`
+  - C `0x2827FB`, `0x282900`, `0x934E5`
 - Refs:
   - storage `0x211E370`
-  - caller return `0x3334A`
+  - caller returns `0x3334A`, `0x26D4B`, `0x275AB`
+  - GUI manager `0x4D4DE0C`
+
+**Resource loader optimization**
+- Writes:
+  - D `0x2ABCD0`
+  - C `0x2AB948`, `0x2F108`, `0x2ABFDF`, `0x2AC1CF`, `0x28DDB`, `0x8350A0`, `0x834F67`, `0x834FD4`
+- Refs: D3DX thunks `0x915BB0`, `0x915BB6`, `0x915BBC`
+
+**Pipelined GPU sync**
+- Writes:
+  - B5 `0x8027C2`
+  - D `0x81CCA0`
+- Refs: `0x8027B0`, state `0x4D6B400`, context `0x4D6BAA0`
+
+**Stream binding and draw submission**
+- Writes: D `0x81D710`, `0x81D890`, `0x6B0680`, `0x8626F0`, `0x8615B0`, `0x830AF0`, `0x830B50`, `0x8310E0`, `0x832B20`
+- Refs:
+  - material setters `0x861BA0`, `0x861C20`
+  - device/context `0x4D6BA88`, `0x4D6BAA0`, `0x4D6B41C`, `0x4D6BA9C`
+  - wrapper state `0x1FA8644`, `0x4D732A8`, `0x4D932A8`, `0x4D932AC`, `0x4D932B0`, `0x4D932C0`, `0x4D93300`, `0x4D93340`, `0x4D93368`, `0x4D93E8C`
+
+**SIMD math and depth sort**
+- Writes: D `0x66CD20`, `0x87A50`, `0x682780`, `0x12D240`, `0x37FE0`, `0x8B8B70`, `0x66B650`, `0xB6DB0`, `0x125F90`, `0x85E980`
+- Refs: emit helper `0x85E810`
 
 **Resource unwrap**
 - Writes: D `0x82FA30`
@@ -460,6 +510,18 @@ File: [`steam_cloud_safety.cpp`](../src/game/steam/steam_cloud_safety.cpp)
   - voice state `0x1F510C8`
   - native voice/save `0x86810`, `0x867E0`, `0x86920`
 
+**Resource loader optimization**
+- Writes:
+  - D `0x34B240`
+  - C `0x34ADC2`, `0xB3880`, `0xACEFB`, `0x34B70A`, `0x34B8ED`
+
+**Render optimization**
+- Writes: D `0x665620`, `0x65FBF0`, `0x65FCB0`
+- Refs: device `0x4D0E944`, cookie `0x1F482E8`
+
+**SIMD math optimization**
+- Writes: D `0x8210`, `0xACB0`, `0xBB0B0`
+
 60+ FPS presentation uses D3D presentation parameters
 
 The Add-ons menu uses `SetWindowLongPtrW` on the game window
@@ -478,7 +540,7 @@ Imports replaced for local `.ini` routing:
 - `WritePrivateProfileSectionA/W`
 - `WritePrivateProfileStructA/W`
 
-Files: [`addon_storage.cpp`](../src/compat/addons/addon_storage.cpp), [`addon_profile_storage.cpp`](../src/compat/addons/addon_profile_storage.cpp)
+File: [`addon_storage.cpp`](../src/compat/addons/addon_storage.cpp)
 
 ## Executable profiles
 
