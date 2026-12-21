@@ -1,6 +1,5 @@
 #include "game/titles/ff13_2/rendering/movie_aspect.h"
 
-#include "diagnostics/log.h"
 #include "display/aspect_ratio.h"
 #include "game/core/image_view.h"
 #include "patch/detour32.h"
@@ -140,8 +139,6 @@ bool ApplyPrimitivePatch(const ImageView& image) {
     const auto status = patch->Apply();
     if (status != patch::ApplyStatus::Applied &&
         status != patch::ApplyStatus::AlreadyApplied) {
-        LogWarning("XIII-2 aspect ratio correction disabled: prerender patch status=%s",
-                   patch::ApplyStatusName(status));
         return false;
     }
     g_primitivePatch = std::move(patch);
@@ -158,8 +155,6 @@ bool ApplyCompositePatch(const ImageView& image) {
     const auto status = patch->Apply();
     if (status != patch::ApplyStatus::Applied &&
         status != patch::ApplyStatus::AlreadyApplied) {
-        LogWarning("XIII-2 aspect ratio correction disabled: final composite patch status=%s",
-                   patch::ApplyStatusName(status));
         return false;
     }
     g_compositePatch = std::move(patch);

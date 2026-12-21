@@ -9,7 +9,6 @@
 #include "game/core/image_view.h"
 #include "input/activity.h"
 #include "patch/detour32.h"
-#include "patch/memory_access.h"
 #include "patch/signature.h"
 #include "settings/input_settings.h"
 
@@ -27,11 +26,13 @@ namespace {
 
 // XIII Steam 2014: 8FD5F0 copies keyboard cells; 8FD520 restores the pad atlas
 // Switch after the input tick without changing the saved setting
+constexpr std::uint32_t kTextureManagerRva = 0x02426BE8u;
 constexpr std::uint32_t kControllerAtlasBackupRva = 0x02426BF0u;
 constexpr std::uint32_t kNativePromptFlagRva = 0x02426BF4u;
 constexpr std::uint32_t kInputTickRva = 0x0041FBE0u;
 constexpr std::uint32_t kSettingGetterRva = 0x00725A10u;
 constexpr std::uint32_t kSurfaceUnwrapRva = 0x00AC1F00u;
+constexpr std::uint32_t kDeviceSetTextureRva = 0x00AC3230u;
 constexpr std::ptrdiff_t kRestoreControllerOffset = 0x1E0;
 constexpr std::ptrdiff_t kReplaceKeyboardOffset = 0x2B0;
 
@@ -49,6 +50,9 @@ constexpr std::array<std::uint8_t, 14> kSurfaceUnwrapPrefix{
     0x80, 0x3D, 0x60, 0x51, 0x6E, 0x02, 0x00, 0x75,
     0x05, 0x8B, 0x44, 0x24, 0x04, 0xC3,
 };
+constexpr std::array<std::uint8_t, 9> kDeviceSetTexturePrefix{
+    0x80, 0x3D, 0x60, 0x51, 0x6E, 0x02, 0x00, 0x75, 0x06,
+};
 using NativeMode = input::NativePromptMode;
 using InputTickFn = int (__thiscall*)(void* manager, const std::int32_t* timing);
 using ReplaceKeyboardAtlasFn = char (__cdecl*)(void* texture, char force);
@@ -57,6 +61,8 @@ using PromptWrapperFn = int (__cdecl*)(char forceKeyboard);
 using SettingGetterFn = int (__cdecl*)(int settingIndex);
 using TextureLevelFn = void* (__thiscall*)(void* texture, int level);
 using SurfaceUnwrapFn = IDirect3DSurface9* (__cdecl*)(void* resource);
+using DeviceSetTextureFn = HRESULT (STDMETHODCALLTYPE*)(
+    BYTE* proxyDevice, DWORD stage, void* wrappedTex);
 using D3DXLoadSurfaceFromSurfaceFn = HRESULT (WINAPI*)(
     IDirect3DSurface9* destination, const PALETTEENTRY* destinationPalette,
     const RECT* destinationRectangle, IDirect3DSurface9* source,
@@ -68,13 +74,17 @@ patch::Detour32 g_inputTickDetour;
 patch::Detour32 g_promptWrapperDetour;
 patch::Detour32 g_replaceKeyboardAtlasDetour;
 patch::Detour32 g_restoreControllerAtlasDetour;
+patch::Detour32 g_deviceSetTextureDetour;
 InputTickFn g_originalInputTick{};
 PromptWrapperFn g_originalPromptWrapper{};
+DeviceSetTextureFn g_originalDeviceSetTexture{};
+std::atomic<void*> g_directRawAtlasTex{nullptr};
 SettingGetterFn g_settingGetter{};
 SurfaceUnwrapFn g_surfaceUnwrap{};
 D3DXLoadSurfaceFromSurfaceFn g_loadSurfaceFromSurface{};
 ReplaceKeyboardAtlasFn g_replaceKeyboardAtlas{};
 RestoreControllerAtlasFn g_restoreControllerAtlas{};
+void** g_textureManager{};
 void** g_controllerAtlasBackup{};
 volatile LONG* g_nativePromptFlag{};
 std::atomic_bool g_available{false};
@@ -91,11 +101,10 @@ SRWLOCK g_atlasMutationLock = SRWLOCK_INIT;
 thread_local bool g_nativeWrapperOwnsAtlasLock{};
 
 template <typename T>
-bool ReadAt(const void* base, std::size_t offset, T& output) {
-    const auto* address = static_cast<const std::byte*>(base) + offset;
-    if (!patch::memory::IsReadable(address, sizeof(T))) return false;
-    std::memcpy(&output, address, sizeof(T));
-    return true;
+T ReadAt(const void* base, std::size_t offset) {
+    T output{};
+    std::memcpy(&output, static_cast<const std::byte*>(base) + offset, sizeof(T));
+    return output;
 }
 
 NativeMode ReadActualMode() {
@@ -116,7 +125,25 @@ void CacheButtonAtlas(void* atlas) {
 }
 
 void* CachedButtonAtlas() {
-    return g_cachedButtonAtlas.load(std::memory_order_acquire);
+    if (void* cached = g_cachedButtonAtlas.load(std::memory_order_acquire)) {
+        return cached;
+    }
+    if (!g_textureManager || !*g_textureManager) return nullptr;
+    void* node = ReadAt<void*>(*g_textureManager, 4u);
+    for (int limit = 0; node && limit < 1024; ++limit) {
+        const auto* bytes = static_cast<const char*>(node);
+        if (std::strncmp(bytes + 16, "system", 7) == 0 &&
+            std::strncmp(bytes + 32, "button_set01", 13) == 0 &&
+            ReadAt<std::uint32_t>(node, 104u) == 3u) {
+            void* atlas = ReadAt<void*>(node, 100u);
+            if (atlas) {
+                CacheButtonAtlas(atlas);
+                return atlas;
+            }
+        }
+        node = ReadAt<void*>(node, 8u);
+    }
+    return nullptr;
 }
 
 bool AtlasReady() {
@@ -129,31 +156,66 @@ IDirect3DSurface9* ResolveControllerBackupSurface() {
     }
 
     void* const backup = *g_controllerAtlasBackup;
-    void** backupVtable{};
-    if (!ReadAt(backup, 0u, backupVtable) || !backupVtable ||
-        !patch::memory::IsReadable(backupVtable + 4u, sizeof(void*))) {
-        return nullptr;
-    }
+    void** const backupVtable = ReadAt<void**>(backup, 0u);
+    if (!backupVtable || !backupVtable[4]) return nullptr;
 
     TextureLevelFn getBackupLevel{};
-    std::memcpy(&getBackupLevel, backupVtable + 4u,
-                sizeof(getBackupLevel));
-    if (!getBackupLevel ||
-        !patch::memory::IsExecutable(
-            reinterpret_cast<const void*>(getBackupLevel), 1u)) {
-        return nullptr;
-    }
+    std::memcpy(&getBackupLevel, backupVtable + 4u, sizeof(getBackupLevel));
 
     void* const backupLevel = getBackupLevel(backup, 0);
-    void* resourceOwner{};
-    void* resource{};
-    if (!backupLevel || !ReadAt(backupLevel, 48u, resourceOwner) ||
-        !resourceOwner || !ReadAt(resourceOwner, 32u, resource) ||
-        !resource) {
-        return nullptr;
-    }
+    if (!backupLevel) return nullptr;
+    void* const resourceOwner = ReadAt<void*>(backupLevel, 48u);
+    if (!resourceOwner) return nullptr;
+    void* const resource = ReadAt<void*>(resourceOwner, 32u);
+    if (!resource) return nullptr;
 
     return g_surfaceUnwrap(resource);
+}
+
+void* ResolveAtlasRawTexture(void* atlas) {
+    if (!atlas || !g_surfaceUnwrap) return nullptr;
+    void* const resourceOwner = ReadAt<void*>(atlas, 48u);
+    if (!resourceOwner) return nullptr;
+    void* const resource = ReadAt<void*>(resourceOwner, 32u);
+    if (!resource) return nullptr;
+    IDirect3DSurface9* const surface = g_surfaceUnwrap(resource);
+    if (!surface) return nullptr;
+    IDirect3DTexture9* texture = nullptr;
+    if (FAILED(surface->GetContainer(IID_IDirect3DTexture9,
+                                     reinterpret_cast<void**>(&texture))) ||
+        !texture) {
+        return nullptr;
+    }
+    texture->Release();
+    return texture;
+}
+
+void SyncKeyboardAtlasBypass(NativeMode mode, void* atlas) {
+    void* const rawTex = (mode == NativeMode::Keyboard)
+        ? ResolveAtlasRawTexture(atlas)
+        : nullptr;
+    g_directRawAtlasTex.store(rawTex, std::memory_order_release);
+}
+
+// bypass HD texture proxy devices for the keyboard glyph atlas so keyboard prompts
+// still show up when an add-on replaces button_set01 at device creation time
+HRESULT STDMETHODCALLTYPE DeviceProxySetTextureHook(
+    BYTE* proxyDevice, DWORD stage, void* wrappedTex) {
+    void* const bypass = g_directRawAtlasTex.load(std::memory_order_acquire);
+    if (bypass && wrappedTex && proxyDevice) {
+        IDirect3DDevice9* const realDev =
+            *reinterpret_cast<IDirect3DDevice9* const*>(proxyDevice + 8u);
+        IDirect3DDevice9* const activeDev =
+            d3d9::redundant_state_filter::ActiveDevice();
+        if (activeDev && realDev && activeDev != realDev && g_surfaceUnwrap) {
+            void* const rawTex = reinterpret_cast<void*>(g_surfaceUnwrap(wrappedTex));
+            if (rawTex == bypass) {
+                return activeDev->SetTexture(
+                    stage, static_cast<IDirect3DBaseTexture9*>(rawTex));
+            }
+        }
+    }
+    return g_originalDeviceSetTexture(proxyDevice, stage, wrappedTex);
 }
 
 bool EnsureControllerBackupSnapshot() {
@@ -264,7 +326,11 @@ char __cdecl ReplaceKeyboardAtlasHook(void* atlas, char force) {
     }
     ReplaceKeyboardAtlasFn original = g_replaceKeyboardAtlas;
     const char result = original ? original(atlas, force) : 0;
-    if (acquireLock) ReleaseSRWLockExclusive(&g_atlasMutationLock);
+    SyncKeyboardAtlasBypass(NativeMode::Keyboard, atlas);
+    if (acquireLock) {
+        ReleaseSRWLockExclusive(&g_atlasMutationLock);
+        d3d9::redundant_state_filter::Invalidate();
+    }
     return result;
 }
 
@@ -281,7 +347,11 @@ void __cdecl RestoreControllerAtlasHook(void* atlas) {
     }
     RestoreControllerAtlasFn original = g_restoreControllerAtlas;
     if (original) original(atlas);
-    if (acquireLock) ReleaseSRWLockExclusive(&g_atlasMutationLock);
+    SyncKeyboardAtlasBypass(NativeMode::Controller, nullptr);
+    if (acquireLock) {
+        ReleaseSRWLockExclusive(&g_atlasMutationLock);
+        d3d9::redundant_state_filter::Invalidate();
+    }
 }
 
 int __cdecl PromptWrapperHook(char forceKeyboard) {
@@ -312,6 +382,7 @@ int __cdecl PromptWrapperHook(char forceKeyboard) {
     }
     g_nativeWrapperOwnsAtlasLock = false;
     ReleaseSRWLockExclusive(&g_atlasMutationLock);
+    d3d9::redundant_state_filter::Invalidate();
     return result;
 }
 
@@ -347,8 +418,17 @@ void ApplyPendingMode() {
 
     const bool recoveryPending =
         g_atlasRecoveryPending.load(std::memory_order_acquire);
-    if (desired == NativeMode::Unknown ||
-        (!recoveryPending && desired == ReadActualMode())) {
+    if (desired == NativeMode::Unknown) return;
+    if (!recoveryPending && desired == ReadActualMode()) {
+        if (desired == NativeMode::Keyboard &&
+            !g_directRawAtlasTex.load(std::memory_order_acquire)) {
+            if (void* atlas = CachedButtonAtlas()) {
+                SyncKeyboardAtlasBypass(NativeMode::Keyboard, atlas);
+                if (g_directRawAtlasTex.load(std::memory_order_acquire)) {
+                    d3d9::redundant_state_filter::Invalidate();
+                }
+            }
+        }
         return;
     }
     if (!AtlasReady()) return;
@@ -377,9 +457,11 @@ void ApplyPendingMode() {
     if (desired == NativeMode::Keyboard) {
         g_replaceKeyboardAtlas(atlas, 1);
         InterlockedExchange(g_nativePromptFlag, 1);
+        SyncKeyboardAtlasBypass(NativeMode::Keyboard, atlas);
     } else {
         g_restoreControllerAtlas(atlas);
         InterlockedExchange(g_nativePromptFlag, 0);
+        SyncKeyboardAtlasBypass(NativeMode::Controller, nullptr);
     }
     ReleaseSRWLockExclusive(&g_atlasMutationLock);
     d3d9::redundant_state_filter::Invalidate();
@@ -428,16 +510,11 @@ BOOL CALLBACK Initialize(PINIT_ONCE, PVOID, PVOID*) {
         "55 8B EC 81 EC 88 00 00 00 6A 0D E8 ?? ?? ?? ?? 83 C4 04 89 45 FC A1");
     const auto text = image ? image->Section(".text") : std::nullopt;
     if (!image || !promptSignature || !text) {
-        LogWarning("XIII dynamic prompts disabled: executable image or signature unavailable");
         return TRUE;
     }
 
     const patch::SignatureMatch wrapperMatch = promptSignature->Find(text->bytes);
-    if (wrapperMatch.count != 1 || !wrapperMatch.address ||
-        std::memcmp(wrapperMatch.address, kPromptWrapperPrefix.data(),
-                    kPromptWrapperPrefix.size()) != 0) {
-        LogWarning("XIII dynamic prompts disabled: native wrapper matches=%zu",
-            wrapperMatch.count);
+    if (wrapperMatch.count != 1 || !wrapperMatch.address) {
         return TRUE;
     }
 
@@ -445,6 +522,7 @@ BOOL CALLBACK Initialize(PINIT_ONCE, PVOID, PVOID*) {
     std::byte* restoreController = wrapper + kRestoreControllerOffset;
     std::byte* replaceKeyboard = wrapper + kReplaceKeyboardOffset;
     const auto inputTickRange = image->At(kInputTickRva, kInputTickPrefix.size());
+    const auto textureManagerRange = image->At(kTextureManagerRva, sizeof(void*));
     const auto controllerBackupRange = image->At(
         kControllerAtlasBackupRva, sizeof(void*));
     const auto nativePromptFlagRange = image->At(
@@ -458,7 +536,6 @@ BOOL CALLBACK Initialize(PINIT_ONCE, PVOID, PVOID*) {
     if (!inputTickRange || !controllerBackupRange ||
         !nativePromptFlagRange || !controllerBackupAddress ||
         !settingGetterRange || !surfaceUnwrapRange) {
-        LogWarning("XIII dynamic prompts disabled: native atlas RVA is outside the image or x86 address space");
         return TRUE;
     }
     std::byte* inputTick = const_cast<std::byte*>(inputTickRange->data());
@@ -484,14 +561,14 @@ BOOL CALLBACK Initialize(PINIT_ONCE, PVOID, PVOID*) {
         std::memcmp(inputTick, kInputTickPrefix.data(), kInputTickPrefix.size()) == 0 &&
         std::memcmp(surfaceUnwrap, kSurfaceUnwrapPrefix.data(),
                     kSurfaceUnwrapPrefix.size()) == 0 &&
-        patch::memory::IsExecutable(settingGetter, 1u) &&
-        loadSurfaceFromSurface && controllerBackup &&
-        nativePromptFlag;
+        loadSurfaceFromSurface != nullptr;
     if (!matches) {
-        LogWarning("XIII dynamic prompts disabled: native atlas contract mismatch");
         return TRUE;
     }
 
+    g_textureManager = textureManagerRange
+        ? reinterpret_cast<void**>(const_cast<std::byte*>(textureManagerRange->data()))
+        : nullptr;
     g_controllerAtlasBackup = reinterpret_cast<void**>(controllerBackup);
     g_nativePromptFlag = reinterpret_cast<volatile LONG*>(nativePromptFlag);
     g_settingGetter = reinterpret_cast<SettingGetterFn>(settingGetter);
@@ -501,7 +578,6 @@ BOOL CALLBACK Initialize(PINIT_ONCE, PVOID, PVOID*) {
     if (!ff13_prompt_layout_registry::Install(*image)) {
         g_surfaceUnwrap = nullptr;
         g_loadSurfaceFromSurface = nullptr;
-        LogWarning("XIII dynamic prompts disabled: prompt layout registry failed");
         return TRUE;
     }
 
@@ -512,7 +588,6 @@ BOOL CALLBACK Initialize(PINIT_ONCE, PVOID, PVOID*) {
         reinterpret_cast<void**>(&g_originalPromptWrapper));
     if (!wrapperInstalled) {
         g_originalPromptWrapper = nullptr;
-        LogWarning("XIII native prompt-wrapper ownership unavailable: redundant saved-setting transactions may recur");
     }
 
     const bool replaceObserverInstalled =
@@ -538,7 +613,6 @@ BOOL CALLBACK Initialize(PINIT_ONCE, PVOID, PVOID*) {
         g_settingGetter = nullptr;
         g_surfaceUnwrap = nullptr;
         g_loadSurfaceFromSurface = nullptr;
-        LogWarning("XIII dynamic prompts disabled: native atlas observers failed");
         return TRUE;
     }
 
@@ -561,21 +635,29 @@ BOOL CALLBACK Initialize(PINIT_ONCE, PVOID, PVOID*) {
             restoreObserverReverted && replaceObserverReverted) {
             g_replaceKeyboardAtlas = nullptr;
             g_restoreControllerAtlas = nullptr;
+            g_textureManager = nullptr;
             g_controllerAtlasBackup = nullptr;
             g_nativePromptFlag = nullptr;
             g_settingGetter = nullptr;
             g_surfaceUnwrap = nullptr;
             g_loadSurfaceFromSurface = nullptr;
         }
-        LogWarning("XIII dynamic prompts disabled: input-update detour failed");
         return TRUE;
     }
 
-    const bool lifecycleInstalled =
-        ff13_prompt_layout_registry::InstallLifetimeObserver();
-    if (!lifecycleInstalled) {
-        LogWarning("XIII prompt RenderText lifecycle observer unavailable: stale capture entries reclaimed only on object reuse");
+    if (const auto setTexRange = image->At(kDeviceSetTextureRva, kDeviceSetTexturePrefix.size());
+        setTexRange &&
+        std::memcmp(setTexRange->data(), kDeviceSetTexturePrefix.data(),
+                    kDeviceSetTexturePrefix.size()) == 0) {
+        (void)g_deviceSetTextureDetour.Install(
+            "ff13-device-proxy-set-texture",
+            const_cast<std::byte*>(setTexRange->data()),
+            reinterpret_cast<void*>(&DeviceProxySetTextureHook),
+            std::as_bytes(std::span{kDeviceSetTexturePrefix}),
+            reinterpret_cast<void**>(&g_originalDeviceSetTexture));
     }
+
+    (void)ff13_prompt_layout_registry::InstallLifetimeObserver();
 
     compat::native_notifications::SetDedicatedPumpActive(true);
     g_available.store(true, std::memory_order_release);
@@ -598,9 +680,13 @@ void BeforeDeviceReset() {
 
     // The game's wrapper crashes if Reset leaves it with a null surface
     // Restore the controller atlas from the system-memory copy instead
+    AcquireSRWLockExclusive(&g_atlasMutationLock);
+    g_cachedButtonAtlas.store(nullptr, std::memory_order_release);
+    SyncKeyboardAtlasBypass(NativeMode::Controller, nullptr);
     g_controllerBackupRestoreFailureLogged.store(
         false, std::memory_order_release);
     (void)EnsureControllerBackupSnapshot();
+    ReleaseSRWLockExclusive(&g_atlasMutationLock);
     g_atlasRecoveryPending.store(true, std::memory_order_release);
     g_controllerBackupRefreshPending.store(
         true, std::memory_order_release);

@@ -3,7 +3,6 @@
 #include "compat/addons/native_notifications.h"
 #include "d3d9/device/redundant_state_filter.h"
 #include "diagnostics/hook_profiler.h"
-#include "diagnostics/log.h"
 #include "game/core/game_profile.h"
 #include "game/core/image_view.h"
 #include "game/titles/ff13_2/rendering/stream_binding_opt.h"
@@ -11,7 +10,6 @@
 #include "game/titles/ff13_2/ui/qte/qte_prompt_lifecycle.h"
 #include "input/activity.h"
 #include "patch/detour32.h"
-#include "patch/memory_access.h"
 #include "settings/input_settings.h"
 
 #include <windows.h>
@@ -314,7 +312,6 @@ BOOL CALLBACK Initialize(PINIT_ONCE, PVOID, PVOID*) {
 
     const auto image = ImageView::FromModule(GetModuleHandleW(nullptr));
     if (!image) {
-        LogWarning("XIII-2 dynamic prompts disabled: main image unavailable");
         return TRUE;
     }
 
@@ -344,7 +341,6 @@ BOOL CALLBACK Initialize(PINIT_ONCE, PVOID, PVOID*) {
         !nativePromptFlagRange ||
         !xiii2_qte_prompts::HasExpectedContract(*image) ||
         !inputObserverAddress || !cookieAddress) {
-        LogWarning("XIII-2 dynamic prompts disabled: RVA contract is outside the image or x86 address space");
         return TRUE;
     }
     std::byte* inputUpdate = const_cast<std::byte*>(inputUpdateRange->data());
@@ -378,10 +374,8 @@ BOOL CALLBACK Initialize(PINIT_ONCE, PVOID, PVOID*) {
         std::memcmp(restoreController, restoreControllerPrefix.data(),
                     restoreControllerPrefix.size()) == 0 &&
         std::memcmp(promptWrapper, kPromptWrapperPrefix.data(),
-                    kPromptWrapperPrefix.size()) == 0 &&
-        patch::memory::IsExecutable(settingGetter, 1u);
+                    kPromptWrapperPrefix.size()) == 0;
     if (!matches) {
-        LogWarning("XIII-2 dynamic prompts disabled: executable contract mismatch");
         return TRUE;
     }
 
@@ -389,8 +383,7 @@ BOOL CALLBACK Initialize(PINIT_ONCE, PVOID, PVOID*) {
     g_replaceKeyboardAtlas = reinterpret_cast<ReplaceKeyboardAtlasFn>(replaceKeyboard);
     g_restoreControllerAtlas = reinterpret_cast<RestoreControllerAtlasFn>(restoreController);
     g_settingGetter = reinterpret_cast<SettingGetterFn>(settingGetter);
-    if (resourceUnwrapRange &&
-        patch::memory::IsExecutable(resourceUnwrapRange->data(), 1u)) {
+    if (resourceUnwrapRange) {
         g_resourceUnwrap = reinterpret_cast<ResourceUnwrapFn>(
             const_cast<std::byte*>(resourceUnwrapRange->data()));
     }
@@ -401,9 +394,9 @@ BOOL CALLBACK Initialize(PINIT_ONCE, PVOID, PVOID*) {
         g_replaceKeyboardAtlas = nullptr;
         g_restoreControllerAtlas = nullptr;
         g_settingGetter = nullptr;
+        g_resourceUnwrap = nullptr;
         g_textureManagerGlobal = nullptr;
         g_nativePromptFlag = nullptr;
-        LogWarning("XIII-2 dynamic prompts disabled: prompt layout registry unavailable");
         return TRUE;
     }
 
@@ -414,7 +407,6 @@ BOOL CALLBACK Initialize(PINIT_ONCE, PVOID, PVOID*) {
         reinterpret_cast<void**>(&g_originalPromptWrapper));
     if (!wrapperInstalled) {
         g_originalPromptWrapper = nullptr;
-        LogWarning("XIII-2 native prompt-wrapper ownership unavailable: redundant saved-setting transactions may recur");
     }
 
     if (!g_inputUpdateDetour.Install(
@@ -430,10 +422,10 @@ BOOL CALLBACK Initialize(PINIT_ONCE, PVOID, PVOID*) {
             g_replaceKeyboardAtlas = nullptr;
             g_restoreControllerAtlas = nullptr;
             g_settingGetter = nullptr;
+            g_resourceUnwrap = nullptr;
             g_textureManagerGlobal = nullptr;
             g_nativePromptFlag = nullptr;
         }
-        LogWarning("XIII-2 dynamic prompts disabled: input-update detour failed");
         return TRUE;
     }
 
@@ -451,10 +443,10 @@ BOOL CALLBACK Initialize(PINIT_ONCE, PVOID, PVOID*) {
             g_replaceKeyboardAtlas = nullptr;
             g_restoreControllerAtlas = nullptr;
             g_settingGetter = nullptr;
+            g_resourceUnwrap = nullptr;
             g_textureManagerGlobal = nullptr;
             g_nativePromptFlag = nullptr;
         }
-        LogWarning("XIII-2 dynamic prompts disabled: QTE owner lifecycle unavailable");
         return TRUE;
     }
     compat::native_notifications::SetDedicatedPumpActive(true);

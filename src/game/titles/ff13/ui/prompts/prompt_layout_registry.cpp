@@ -1,7 +1,6 @@
 #include "game/titles/ff13/ui/prompts/prompt_layout_registry.h"
 
 #include "diagnostics/hook_profiler.h"
-#include "diagnostics/log.h"
 #include "game/core/image_view.h"
 #include "game/shared/ui/prompt_source_store.h"
 #include "patch/detour32.h"
@@ -226,7 +225,6 @@ bool Install(const ImageView& image) {
         kRenderTextVtableRva, sizeof(void*));
     if (!textLayoutRebuildRange || !renderTextRebuildRange ||
         !buttonControlClassifierRange || !renderTextVtableAddress) {
-        LogWarning("XIII prompt layout registry disabled: RVA contract is outside the image or x86 address space");
         return false;
     }
 
@@ -243,7 +241,6 @@ bool Install(const ImageView& image) {
         std::memcmp(buttonControlClassifier,
                     kButtonControlClassifierPrefix.data(),
                     kButtonControlClassifierPrefix.size()) != 0) {
-        LogWarning("XIII prompt layout registry disabled: executable contract mismatch");
         return false;
     }
 
@@ -259,7 +256,6 @@ bool Install(const ImageView& image) {
             reinterpret_cast<void**>(
                 &g_originalButtonControlClassifier))) {
         ClearState();
-        LogWarning("XIII prompt layout registry disabled: native button-classifier observer failed");
         return false;
     }
 
@@ -268,15 +264,10 @@ bool Install(const ImageView& image) {
             reinterpret_cast<void*>(&RenderTextRebuildHook),
             std::as_bytes(std::span{kRenderTextRebuildPrefix}),
             reinterpret_cast<void**>(&g_originalRenderTextRebuild))) {
-        const bool clean =
-            g_buttonControlClassifierDetour.RevertAndClear(
-                g_originalButtonControlClassifier);
-        if (clean) {
+        if (g_buttonControlClassifierDetour.RevertAndClear(
+                g_originalButtonControlClassifier)) {
             ClearState();
-        } else {
-            LogError("XIII prompt layout registry rollback incomplete: live classifier binding retained");
         }
-        LogWarning("XIII prompt layout registry disabled: render-text builder detour failed");
         return false;
     }
 
@@ -310,13 +301,8 @@ void Refresh() {
     NOVAFIX_PROFILE_NAMED_SCOPE(
         refreshTiming, "hook.ff13.prompt-registry-refresh");
 
-    // A3B920 -> A80090 gives the owner as RenderText - 0xE0.
-    // Refresh captured owners directly because bottom guides sit outside the GUI tree.
-    // Standalone labels call A80090 again; destructor tracking filters dead objects.
-    // Snapshot lightweight metadata + permanent pinned buffer pointers under lock
-    // and release before invoking game rebuild callbacks (RenderTextDestructorHook
-    // acquires g_capturedPromptLock exclusively, while RenderText stores the raw
-    // source pointer internally).
+    // Bottom guides live outside the GUI tree, so copy entries out under the lock
+    // and rebuild after unlocking (RenderTextDestructorHook takes the same lock).
     struct ReplayEntry {
         void* renderText{};
         const void* source{};

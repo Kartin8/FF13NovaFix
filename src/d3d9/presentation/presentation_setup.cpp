@@ -1,6 +1,5 @@
 #include "d3d9/presentation/presentation_setup.h"
 
-#include "diagnostics/log.h"
 #include "compat/compatibility.h"
 #include "display/display_profile.h"
 #include "game/core/game_profile.h"
@@ -36,8 +35,6 @@ unsigned ResolveRefreshRate(
         }
     }
 
-    Log("Requested exclusive refresh rate unavailable: %ux%u@%u using=adapter-default",
-        parameters.BackBufferWidth, parameters.BackBufferHeight, requested);
     return 0;
 }
 
@@ -75,30 +72,26 @@ void ApplyRuntimePolicy(
     }
 
     if (game::CurrentProfile().title == game::Title::LightningReturns) {
-        const UINT originalInterval = parameters->PresentationInterval;
-        parameters->PresentationInterval = D3DPRESENT_INTERVAL_IMMEDIATE;
-        Log("LR VSync bypass applied: interval=%u->%u buffers=%u swap=%u refresh=%u",
-            originalInterval, parameters->PresentationInterval,
-            parameters->BackBufferCount,
-            static_cast<unsigned>(parameters->SwapEffect),
-            parameters->FullScreen_RefreshRateInHz);
+        const settings::PerformanceSettings profile =
+            settings::ActivePerformance();
+        switch (profile.vsyncMode) {
+        case settings::VSyncMode::GameDefault:
+            break;
+        case settings::VSyncMode::Off:
+            parameters->PresentationInterval = D3DPRESENT_INTERVAL_IMMEDIATE;
+            break;
+        case settings::VSyncMode::On:
+            parameters->PresentationInterval = D3DPRESENT_INTERVAL_ONE;
+            break;
+        }
         return;
     }
 
     const settings::PerformanceSettings profile =
         settings::ActivePerformance();
-    const UINT oldInterval = parameters->PresentationInterval;
-    const UINT oldBuffers = parameters->BackBufferCount;
-    const D3DSWAPEFFECT oldSwap = parameters->SwapEffect;
     const unsigned refresh = ResolveRefreshRate(
         d3d, adapter, *parameters, profile.refreshRate);
     ApplyPresentationPolicy(*parameters, profile, refresh);
-    Log("Presentation policy applied: windowed=%d interval=%u->%u buffers=%u->%u swap=%u->%u refresh=%u",
-        parameters->Windowed, oldInterval, parameters->PresentationInterval,
-        oldBuffers, parameters->BackBufferCount,
-        static_cast<unsigned>(oldSwap),
-        static_cast<unsigned>(parameters->SwapEffect),
-        parameters->FullScreen_RefreshRateInHz);
 }
 
 bool ShouldApplyLocalDxvkBootstrapProfile(
@@ -120,9 +113,6 @@ DeviceCreationState PrepareDeviceCreation(
     IDirect3D9* d3d, UINT adapter, HWND focusWindow,
     D3DPRESENT_PARAMETERS* parameters) {
     DeviceCreationState state{
-        parameters ? parameters->BackBufferWidth : 0,
-        parameters ? parameters->BackBufferHeight : 0,
-        parameters ? parameters->Windowed : FALSE,
         display::PresentationWindow(focusWindow, parameters),
         false,
     };

@@ -48,8 +48,10 @@ __forceinline bool IsEnabledFast() noexcept {
 }
 
 void Configure(bool enabled);
+IDirect3DDevice9* ActiveDevice();
 IDirect3DDevice9* TrackedDevice();
 void BeginFrame(IDirect3DDevice9* device);
+void DetachDevice(IDirect3DDevice9* device);
 void Invalidate(IDirect3DDevice9* device = nullptr);
 void BeginStateBlock(IDirect3DDevice9* device, bool succeeded);
 void EndStateBlock(IDirect3DDevice9* device, bool succeeded);

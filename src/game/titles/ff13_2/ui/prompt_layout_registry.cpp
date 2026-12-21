@@ -1,7 +1,6 @@
 #include "game/titles/ff13_2/ui/prompt_layout_registry.h"
 
 #include "diagnostics/hook_profiler.h"
-#include "diagnostics/log.h"
 #include "game/core/image_view.h"
 #include "game/shared/ui/prompt_source_store.h"
 #include "patch/detour32.h"
@@ -153,9 +152,7 @@ bool RebuildCapturedPrompt(void* widget, void* renderText,
         return false;
     }
 
-    // Grab the permanent fixed-address buffer inside PromptSourceStore under
-    // lock, then release BEFORE calling g_textLayoutRebuild so re-entrant hooks
-    // cannot deadlock while [renderText + 0x168] retains a valid pointer.
+    // grab stable pointer under lock, unlock before calling rebuild
     const void* stableSource{};
     AcquireSRWLockShared(&g_capturedPromptLock);
     const CapturedPromptLookup lookup = g_capturedPrompts.Find(renderText);
@@ -341,7 +338,6 @@ bool Install(const ImageView& image) {
     if (!renderTextRebuildRange || !textLayoutRebuildRange ||
         !buttonControlClassifierRange || !guiDrawRange ||
         !renderTextVtableAddress || !cookieAddress) {
-        LogWarning("XIII-2 prompt layout registry disabled: RVA contract is outside the image or x86 address space");
         return false;
     }
 
@@ -367,7 +363,6 @@ bool Install(const ImageView& image) {
                     kButtonControlClassifierPrefix.size()) != 0 ||
         std::memcmp(guiDraw, kGuiDrawPrefix.data(),
                     kGuiDrawPrefix.size()) != 0) {
-        LogWarning("XIII-2 prompt layout registry disabled: executable contract mismatch");
         return false;
     }
 
@@ -382,7 +377,6 @@ bool Install(const ImageView& image) {
             std::as_bytes(std::span{kButtonControlClassifierPrefix}),
             reinterpret_cast<void**>(&g_originalButtonControlClassifier))) {
         ClearState();
-        LogWarning("XIII-2 prompt layout registry disabled: native button-classifier observer failed");
         return false;
     }
 
@@ -395,10 +389,7 @@ bool Install(const ImageView& image) {
             g_originalButtonControlClassifier);
         if (clean) {
             ClearState();
-        } else {
-            LogError("XIII-2 prompt layout registry rollback incomplete: live classifier binding retained");
         }
-        LogWarning("XIII-2 prompt layout registry disabled: render-text rebuild detour failed");
         return false;
     }
 
@@ -416,10 +407,7 @@ bool Install(const ImageView& image) {
                 g_originalButtonControlClassifier);
         if (captureClean && classifierClean) {
             ClearState();
-        } else {
-            LogError("XIII-2 prompt layout registry rollback incomplete: live capture bindings retained");
         }
-        LogWarning("XIII-2 prompt layout registry disabled: GUI draw detour failed");
         return false;
     }
     return true;

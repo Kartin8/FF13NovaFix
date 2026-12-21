@@ -35,10 +35,8 @@ inline bool CopyBoundedPromptSource(
     return false;
 }
 
-// Keep captured rich-text bytes at fixed, permanent addresses (std::deque never
-// relocates existing records) because Crystal Tools RenderText stores the raw
-// source pointer internally ([renderText + 0x168]) during text rebuilds.
-// Locking stays with the caller because XIII and XIII-2 enter these rebuilds under different locks.
+// std::deque keeps pointers stable, RenderText holds the raw pointer
+// at [renderText + 0x168] after rebuilds. caller handles locking
 template <typename Record, std::size_t Capacity, std::size_t BucketCount>
 class PromptSourceStore {
 public:

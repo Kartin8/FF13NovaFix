@@ -115,9 +115,8 @@ volatile LONG g_renderThread = 0;
 // Always odd (incremented by 2), so it never wraps to 0 (uninitialized sentinel).
 volatile LONG g_generation = 1;
 alignas(16) StateCache g_renderCache{};
-// Track StateBlock recording independently of g_enabledFast so XIII-2 shader
-// hooks skip replacement while recording even when state filtering is Off.
-// Fast global counter avoids a TLS dereference on 99.99% of D3D9 hot calls.
+// track StateBlock recording even if state filtering is off so shader hooks
+// don't touch shaders mid-record. global count avoids TLS lookup on hot calls
 volatile LONG g_recordingStateBlockCount = 0;
 thread_local IDirect3DDevice9* g_recordingStateBlockDevice = nullptr;
 
@@ -327,13 +326,23 @@ void Configure(bool enabled) {
     if (!enabled) Invalidate();
 }
 
+IDirect3DDevice9* ActiveDevice() {
+    return static_cast<IDirect3DDevice9*>(ReadPointerAcquire(&g_device));
+}
+
 IDirect3DDevice9* TrackedDevice() {
     if (ReadAcquire(&g_enabledFast) == 0) return nullptr;
     return static_cast<IDirect3DDevice9*>(ReadPointerAcquire(&g_device));
 }
 
 void BeginFrame(IDirect3DDevice9* device) {
-    if (!device || ReadAcquire(&g_enabledFast) == 0) return;
+    if (!device) return;
+    if (ReadAcquire(&g_enabledFast) == 0) {
+        if (ReadPointerAcquire(&g_device) != device) {
+            WritePointerRelease(&g_device, device);
+        }
+        return;
+    }
     const DWORD thread = CurrentThreadIdFast();
     if (ReadPointerAcquire(&g_device) != device ||
         static_cast<DWORD>(ReadAcquire(&g_renderThread)) != thread) {
@@ -342,6 +351,15 @@ void BeginFrame(IDirect3DDevice9* device) {
         BumpGeneration();
     }
     ActiveCache(device);
+}
+
+void DetachDevice(IDirect3DDevice9* device) {
+    if (!device) return;
+    if (ReadPointerAcquire(&g_device) == device) {
+        WritePointerRelease(&g_device, nullptr);
+        WriteRelease(&g_renderThread, 0);
+        BumpGeneration();
+    }
 }
 
 void Invalidate(IDirect3DDevice9* device) {

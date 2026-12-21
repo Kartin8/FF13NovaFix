@@ -1,6 +1,5 @@
 #include "performance/frame_limiter.h"
 
-#include "diagnostics/log.h"
 #include "game/shared/timing/frame_pacing.h"
 #include "settings/performance_settings.h"
 
@@ -77,23 +76,11 @@ private:
     std::uint64_t rateDenominator_{};
 };
 
-struct LoggedPolicy {
-    bool valid{};
-    bool shouldWait{};
-    FramePacingSite site{FramePacingSite::Presentation};
-    unsigned refreshRate{};
-    unsigned frameRateLimit{};
-    settings::VSyncMode vsyncMode{settings::VSyncMode::GameDefault};
-
-    bool operator==(const LoggedPolicy&) const = default;
-};
-
 INIT_ONCE g_timerOnce = INIT_ONCE_STATIC_INIT;
 HANDLE g_timer = nullptr;
 LARGE_INTEGER g_frequency{};
 FrameSchedule g_schedule;
 SRWLOCK g_pacingLock = SRWLOCK_INIT;
-LoggedPolicy g_loggedPolicy{};
 std::atomic_bool g_scheduleArmed{false};
 FramePacingSite g_scheduleSite = FramePacingSite::Presentation;
 
@@ -170,18 +157,6 @@ void PaceFrame(HWND gameWindow, unsigned observedRefreshRate,
 
     const settings::PerformanceSettings settings = settings::ActivePerformance();
     const bool shouldWait = ExternalLimiterShouldWait(settings, observedRefreshRate);
-    const LoggedPolicy currentPolicy{
-        true, shouldWait, site, observedRefreshRate,
-        settings.frameRateLimit, settings.vsyncMode,
-    };
-    if (g_loggedPolicy != currentPolicy) {
-        g_loggedPolicy = currentPolicy;
-        Log("Frame limiter policy: site=%s wait=%d limit=%u refresh=%u vsync=%u",
-            site == FramePacingSite::Xiii2GameBoundary
-                ? "xiii2-game-boundary" : "presentation",
-            shouldWait, settings.frameRateLimit, observedRefreshRate,
-            static_cast<unsigned>(settings.vsyncMode));
-    }
 
     const bool activeWait = shouldWait &&
         game::frame_pacing::IsActive() && gameWindow && !IsIconic(gameWindow);

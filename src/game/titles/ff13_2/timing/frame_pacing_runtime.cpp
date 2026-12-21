@@ -1,7 +1,6 @@
 #include "game/titles/ff13_2/timing/frame_pacing_runtime.h"
 
 #include "diagnostics/hook_profiler.h"
-#include "diagnostics/log.h"
 #include "game/core/game_profile.h"
 #include "game/core/image_view.h"
 #include "game/shared/timing/frame_pacing.h"
@@ -43,6 +42,9 @@ constexpr std::uint32_t kGameMainVtableRva = 0x9546F0u;
 constexpr std::uint32_t kFrameSourceVtableRva = 0x1ED86E8u;
 constexpr std::uint32_t kMovieOpenRva = 0x6204D0u;
 constexpr std::uint32_t kVeffUpdateRva = 0x4DEAC0u;
+constexpr std::uint32_t kScriptTickUpdateRva = 0x4FE9D0u;
+constexpr std::uint32_t kSceneTickUpdateRva = 0x152360u;
+constexpr std::uint32_t kSceneMasterClockRva = 0x1DA090u;
 
 constexpr std::array<std::uint8_t, 14> kSetterPrefix{
     0xF3, 0x0F, 0x10, 0x44, 0x24, 0x04, 0xF3,
@@ -81,6 +83,15 @@ constexpr std::array<std::uint8_t, 8> kMovieOpenPrefix{
 constexpr std::array<std::uint8_t, 7> kVeffUpdatePrefix{
     0xD9, 0x44, 0x24, 0x04, 0x83, 0xEC, 0x50,
 };
+constexpr std::array<std::uint8_t, 9> kScriptTickUpdatePrefix{
+    0x8B, 0x4C, 0x24, 0x04, 0xB8, 0xB5, 0x81, 0x4E, 0x1B,
+};
+constexpr std::array<std::uint8_t, 9> kSceneTickUpdatePrefix{
+    0x83, 0xEC, 0x10, 0x55, 0x8B, 0x6C, 0x24, 0x18, 0x56,
+};
+constexpr std::array<std::uint8_t, 9> kSceneMasterClockPrefix{
+    0x83, 0xEC, 0x08, 0x53, 0x55, 0x8B, 0x6C, 0x24, 0x14,
+};
 constexpr char kMenuHighlightResource[] = "m_remenu_con";
 
 using SetFrameRateFn = void (__thiscall*)(void* state, float frameRate);
@@ -95,6 +106,8 @@ using MovieOpenFn = void (__thiscall*)(
     std::uint32_t rangeEndHigh);
 using VeffUpdateFn = int (__thiscall*)(void* effect,
                                       float deltaMilliseconds);
+using ScriptTickUpdateFn = int (__cdecl*)(int ticks);
+using SceneTickUpdateFn = int (__thiscall*)(void* self, int* deltaTicks);
 using WaitForSingleObjectFn = DWORD (WINAPI*)(HANDLE, DWORD);
 
 INIT_ONCE g_initializeOnce = INIT_ONCE_STATIC_INIT;
@@ -115,11 +128,17 @@ std::unique_ptr<patch::Transaction> g_frameSignalCallsPatch;
 patch::Detour32 g_setterDetour;
 patch::Detour32 g_movieOpenDetour;
 patch::Detour32 g_veffUpdateDetour;
+patch::Detour32 g_scriptTickUpdateDetour;
+patch::Detour32 g_sceneTickUpdateDetour;
+patch::Detour32 g_sceneMasterClockDetour;
 SetFrameRateFn g_originalSetter{};
 ReadDeltaFn g_originalReadDelta{};
 FrameSignalFn g_originalFrameSignal{};
 MovieOpenFn g_originalMovieOpen{};
 VeffUpdateFn g_originalVeffUpdate{};
+ScriptTickUpdateFn g_originalScriptTickUpdate{};
+SceneTickUpdateFn g_originalSceneTickUpdate{};
+SceneTickUpdateFn g_originalSceneMasterClock{};
 WaitForSingleObjectFn const* g_waitIatSlot{};
 std::atomic_bool g_movieOpenPending{};
 std::atomic<void*> g_pendingMoviePlayer{};
@@ -127,6 +146,15 @@ std::atomic_bool g_movieOpenInFlight{false};
 std::atomic_uint32_t g_deltaGeneration{1u};
 thread_local std::uint32_t g_seenDeltaGeneration{};
 thread_local LARGE_INTEGER g_lastPresentationCounter{};
+thread_local double g_tickRemainder{};
+struct SubMsCarry {
+    int remainder{};
+    std::uint32_t generation{};
+};
+
+thread_local SubMsCarry g_scriptTickCarry{};
+thread_local SubMsCarry g_sceneTickCarry{};
+thread_local SubMsCarry g_sceneMasterClockCarry{};
 LARGE_INTEGER g_counterFrequency{};
 SRWLOCK g_stateLock = SRWLOCK_INIT;
 
@@ -149,15 +177,18 @@ bool CanDecouplePresentation(std::int32_t gameMode) {
 }
 
 std::uint32_t WallDeltaTicks(std::uint64_t elapsedCounter,
-                             std::uint64_t counterFrequency) {
+                             std::uint64_t counterFrequency,
+                             double& remainder) {
     constexpr double kEngineTicksPerSecond = 300000.0;
     if (!counterFrequency) return 1u;
-    const double ticks =
+    const double total =
         static_cast<double>(elapsedCounter) * kEngineTicksPerSecond /
-        static_cast<double>(counterFrequency);
+        static_cast<double>(counterFrequency) + remainder;
+    const double rounded = std::round(total);
     const double bounded = std::clamp(
-        std::round(ticks), 1.0,
+        rounded, 1.0,
         static_cast<double>((std::numeric_limits<std::uint32_t>::max)()));
+    remainder = (rounded == bounded) ? (total - rounded) : 0.0;
     return static_cast<std::uint32_t>(bounded);
 }
 
@@ -211,7 +242,6 @@ std::optional<FrameSourceView> CurrentFrameSource() {
         cache.mode = mode;
         cache.valid = true;
     }
-    if (!cache.valid) return std::nullopt;
     return FrameSourceView{cache.source, cache.rate, *cache.mode};
 }
 
@@ -367,8 +397,8 @@ bool IsMenuHighlightEffect(const void* effect) {
     }
     const auto resourceAddr = reinterpret_cast<std::uintptr_t>(
         *reinterpret_cast<const char* const*>(bytes + kResourceNameOffset));
-    if (resourceAddr < g_imageBegin ||
-        resourceAddr + sizeof(kMenuHighlightResource) > g_imageEnd) {
+    if (resourceAddr < g_imageBegin || resourceAddr >= g_imageEnd ||
+        g_imageEnd - resourceAddr < sizeof(kMenuHighlightResource)) {
         return false;
     }
     return std::memcmp(reinterpret_cast<const char*>(resourceAddr),
@@ -395,6 +425,60 @@ int __fastcall VeffUpdateHook(
             static_cast<float>(wallTicks) / kEngineTicksPerMillisecond;
     }
     return original(effect, deltaMilliseconds);
+}
+
+// carries sub-ms (300-tick) remainder across frames so integer `ticks / 300`
+// consumers don't lose time or stall at high fps.
+int CarrySubMsTicks(int ticks, SubMsCarry& carry, int zeroFallback) {
+    const std::uint32_t generation =
+        g_deltaGeneration.load(std::memory_order_acquire);
+    if (carry.generation != generation) {
+        carry.generation = generation;
+        carry.remainder = 0;
+    }
+    if (!frame_pacing::state::highRefreshPresentationActive.load(
+            std::memory_order_acquire) || ticks <= 0) {
+        carry.remainder = 0;
+        return ticks;
+    }
+    constexpr int kTicksPerMs = 300;
+    if (ticks > (std::numeric_limits<int>::max)() - kTicksPerMs) {
+        carry.remainder = 0;
+        return ticks;
+    }
+    const int total = ticks + carry.remainder;
+    const int wholeMs = total / kTicksPerMs;
+    carry.remainder = total % kTicksPerMs;
+    return wholeMs > 0 ? (wholeMs * kTicksPerMs) : zeroFallback;
+}
+
+int __cdecl ScriptTickUpdateHook(int ticks) {
+    ScriptTickUpdateFn original = g_originalScriptTickUpdate;
+    if (!original) return 1;
+    return original(CarrySubMsTicks(ticks, g_scriptTickCarry, 0));
+}
+
+int __fastcall SceneTickUpdateHook(void* self, void*, int* deltaTicks) {
+    SceneTickUpdateFn original = g_originalSceneTickUpdate;
+    if (!original) return 0;
+    if (!deltaTicks) {
+        g_sceneTickCarry.remainder = 0;
+        return original(self, nullptr);
+    }
+    int quantized = CarrySubMsTicks(*deltaTicks, g_sceneTickCarry, 0);
+    return original(self, &quantized);
+}
+
+int __fastcall SceneMasterClockHook(void* self, void*, int* deltaTicks) {
+    SceneTickUpdateFn original = g_originalSceneMasterClock;
+    if (!original) return 0;
+    if (!deltaTicks) {
+        g_sceneMasterClockCarry.remainder = 0;
+        return original(self, nullptr);
+    }
+    // keep > 0 when input > 0 so sub_5DA090 stays on its active branch
+    int quantized = CarrySubMsTicks(*deltaTicks, g_sceneMasterClockCarry, 1);
+    return original(self, &quantized);
 }
 
 DWORD WINAPI RenderWaitHook(HANDLE handle, DWORD milliseconds) {
@@ -440,6 +524,7 @@ std::uint32_t* __fastcall ReadDeltaHook(
             g_deltaGeneration.load(std::memory_order_acquire);
         if (g_seenDeltaGeneration != generation) {
             g_lastPresentationCounter.QuadPart = 0;
+            g_tickRemainder = 0.0;
             g_seenDeltaGeneration = generation;
         }
         if (frame_pacing::state::highRefreshPresentationActive.load(
@@ -453,13 +538,15 @@ std::uint32_t* __fastcall ReadDeltaHook(
                             now.QuadPart -
                             g_lastPresentationCounter.QuadPart),
                         static_cast<std::uint64_t>(
-                            g_counterFrequency.QuadPart));
+                            g_counterFrequency.QuadPart),
+                        g_tickRemainder);
                     *result = appliedTicks;
                 }
                 g_lastPresentationCounter = now;
             }
         } else {
             g_lastPresentationCounter.QuadPart = 0;
+            g_tickRemainder = 0.0;
         }
     }
     frame_pacing::state::appliedPresentationDeltaTicks.store(
@@ -507,6 +594,9 @@ std::unique_ptr<patch::Transaction> InstallCallRedirects(
 void RollBackInstallation() {
     frame_pacing::state::gameBoundaryPacingActive.store(
         false, std::memory_order_release);
+    g_sceneMasterClockDetour.RevertAndClear(g_originalSceneMasterClock);
+    g_sceneTickUpdateDetour.RevertAndClear(g_originalSceneTickUpdate);
+    g_scriptTickUpdateDetour.RevertAndClear(g_originalScriptTickUpdate);
     g_veffUpdateDetour.RevertAndClear(g_originalVeffUpdate);
     g_movieOpenDetour.RevertAndClear(g_originalMovieOpen);
     if (g_waitPatch) {
@@ -531,7 +621,6 @@ BOOL CALLBACK InitializeImpl(PINIT_ONCE, PVOID, PVOID*) {
     const auto image = ImageView::FromModule(GetModuleHandleW(nullptr));
     if (CurrentProfile().title != Title::FinalFantasyXIII2 || !image ||
         !Supports(Capability::FramePacing)) {
-        LogWarning("Frame pacing fix disabled: unsupported executable or no title contract");
         return TRUE;
     }
 
@@ -555,6 +644,12 @@ BOOL CALLBACK InitializeImpl(PINIT_ONCE, PVOID, PVOID*) {
         kFrameSourceVtableRva, sizeof(void*));
     const auto movieOpen = image->At(kMovieOpenRva, kMovieOpenPrefix.size());
     const auto veffUpdate = image->At(kVeffUpdateRva, kVeffUpdatePrefix.size());
+    const auto scriptTickUpdate = image->At(
+        kScriptTickUpdateRva, kScriptTickUpdatePrefix.size());
+    const auto sceneTickUpdate = image->At(
+        kSceneTickUpdateRva, kSceneTickUpdatePrefix.size());
+    const auto sceneMasterClock = image->At(
+        kSceneMasterClockRva, kSceneMasterClockPrefix.size());
     std::array<std::byte, kWaitSiteSize> expectedWaitSite{};
     if (waitIatAddress) {
         std::memcpy(expectedWaitSite.data(), kWaitSitePrefix.data(),
@@ -565,7 +660,8 @@ BOOL CALLBACK InitializeImpl(PINIT_ONCE, PVOID, PVOID*) {
     if (!setter || !statePointer || !delta || !frameSignal || !waitSite ||
         !waitIatAddress ||
         !gameMainPointer || !gameMainVtable || !frameSourceVtable ||
-        !movieOpen || !veffUpdate ||
+        !movieOpen || !veffUpdate || !scriptTickUpdate || !sceneTickUpdate ||
+        !sceneMasterClock ||
         std::memcmp(setter->data(), kSetterPrefix.data(),
                     kSetterPrefix.size()) != 0 ||
         std::memcmp(delta->data(), kDeltaPrefix.data(),
@@ -577,8 +673,13 @@ BOOL CALLBACK InitializeImpl(PINIT_ONCE, PVOID, PVOID*) {
         std::memcmp(movieOpen->data(), kMovieOpenPrefix.data(),
                     kMovieOpenPrefix.size()) != 0 ||
         std::memcmp(veffUpdate->data(), kVeffUpdatePrefix.data(),
-                    kVeffUpdatePrefix.size()) != 0) {
-        LogWarning("Frame pacing fix disabled: XIII-2 executable contract mismatch");
+                    kVeffUpdatePrefix.size()) != 0 ||
+        std::memcmp(scriptTickUpdate->data(), kScriptTickUpdatePrefix.data(),
+                    kScriptTickUpdatePrefix.size()) != 0 ||
+        std::memcmp(sceneTickUpdate->data(), kSceneTickUpdatePrefix.data(),
+                    kSceneTickUpdatePrefix.size()) != 0 ||
+        std::memcmp(sceneMasterClock->data(), kSceneMasterClockPrefix.data(),
+                    kSceneMasterClockPrefix.size()) != 0) {
         return TRUE;
     }
 
@@ -651,9 +752,32 @@ BOOL CALLBACK InitializeImpl(PINIT_ONCE, PVOID, PVOID*) {
             std::as_bytes(std::span{kVeffUpdatePrefix}),
             reinterpret_cast<void**>(&g_originalVeffUpdate));
     }
+    if (installed) {
+        installed = g_scriptTickUpdateDetour.Install(
+            "ff13-2-script-tick-remainder",
+            const_cast<std::byte*>(scriptTickUpdate->data()),
+            reinterpret_cast<void*>(&ScriptTickUpdateHook),
+            std::as_bytes(std::span{kScriptTickUpdatePrefix}),
+            reinterpret_cast<void**>(&g_originalScriptTickUpdate));
+    }
+    if (installed) {
+        installed = g_sceneTickUpdateDetour.Install(
+            "ff13-2-scene-tick-remainder",
+            const_cast<std::byte*>(sceneTickUpdate->data()),
+            reinterpret_cast<void*>(&SceneTickUpdateHook),
+            std::as_bytes(std::span{kSceneTickUpdatePrefix}),
+            reinterpret_cast<void**>(&g_originalSceneTickUpdate));
+    }
+    if (installed) {
+        installed = g_sceneMasterClockDetour.Install(
+            "ff13-2-scene-master-clock-remainder",
+            const_cast<std::byte*>(sceneMasterClock->data()),
+            reinterpret_cast<void*>(&SceneMasterClockHook),
+            std::as_bytes(std::span{kSceneMasterClockPrefix}),
+            reinterpret_cast<void**>(&g_originalSceneMasterClock));
+    }
     if (!installed) {
         RollBackInstallation();
-        LogWarning("Frame pacing fix disabled: XIII-2 setter ownership failed");
         return TRUE;
     }
 

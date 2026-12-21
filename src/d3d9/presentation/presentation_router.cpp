@@ -1,6 +1,5 @@
 #include "d3d9/presentation/presentation_router.h"
 
-#include "diagnostics/log.h"
 #include "compat/compatibility.h"
 #include "d3d9/device/redundant_state_filter.h"
 #include "display/display_profile.h"
@@ -22,7 +21,6 @@ namespace {
 enum class SelectedPath : LONG { None, Device, SwapChain };
 
 std::atomic<SelectedPath> g_selectedPath{SelectedPath::None};
-std::atomic_bool g_ff13DeviceWorkSuspended{false};
 thread_local bool g_insidePresent = false;
 
 SelectedPath ToSelectedPath(Path path) {
@@ -39,8 +37,6 @@ bool Begin(IDirect3DDevice9* device, HWND window, Path path) {
         if (g_selectedPath.compare_exchange_strong(
                 selected, requested, std::memory_order_acq_rel)) {
             selected = requested;
-            Log("Presentation path selected: %s",
-                path == Path::Device ? "device" : "swap-chain");
         }
     }
     if (selected != requested || !device || g_insidePresent) return false;
@@ -49,19 +45,8 @@ bool Begin(IDirect3DDevice9* device, HWND window, Path path) {
     static const game::Title title = game::CurrentProfile().title;
     const bool conservativeRecovery =
         title == game::Title::FinalFantasyXIII;
-    const HRESULT cooperativeResult = conservativeRecovery
-        ? device->TestCooperativeLevel() : D3D_OK;
-    if (conservativeRecovery && cooperativeResult != D3D_OK) {
-        if (!g_ff13DeviceWorkSuspended.exchange(
-                true, std::memory_order_acq_rel)) {
-            Log("XIII D3D9 work suspended while the device is lost: result=0x%08lX",
-                static_cast<unsigned long>(cooperativeResult));
-        }
+    if (conservativeRecovery && device->TestCooperativeLevel() != D3D_OK) {
         return false;
-    }
-    if (conservativeRecovery &&
-        g_ff13DeviceWorkSuspended.exchange(false, std::memory_order_acq_rel)) {
-        Log("XIII D3D9 work resumed after device recovery");
     }
 
     g_insidePresent = true;
@@ -81,7 +66,7 @@ bool Begin(IDirect3DDevice9* device, HWND window, Path path) {
     }
     game::startup_module_notification::RetryDeferredInstallation();
     overlay::OnPresent(device);
-    if (compatibilityAllowsChanges && title != game::Title::LightningReturns) {
+    if (compatibilityAllowsChanges) {
         performance::PaceFrame(
             window, performance::ObservedRefreshRate());
     }

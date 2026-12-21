@@ -1,7 +1,6 @@
 #include "d3d9/presentation/swap_chain_proxy.h"
 
 #include "diagnostics/hook_profiler.h"
-#include "diagnostics/log.h"
 #include "d3d9/presentation/presentation_router.h"
 
 #include <d3d9.h>
@@ -11,11 +10,8 @@
 #include <new>
 #include <vector>
 
-// Keep a COM proxy instead of patching CBaseSwapChain::vtable[3]:
-// Steam's gameoverlayrenderer.dll inline-hooks CBaseSwapChain::Present AND
-// re-hooks whatever function pointer sits in vtable[3] into its single global
-// trampoline, creating SwapChainPresentHook -> d3d9!Present -> Steam ->
-// SwapChainPresentHook infinite recursion (stack overflow).
+// use a COM proxy instead of patching vtable[3] directly, steam overlay
+// re-hooks whatever is in vtable[3] and causes infinite Present recursion
 namespace novafix::d3d9::swap_chain {
 namespace {
 
@@ -78,19 +74,12 @@ public:
             "hook.d3d9.swap-chain-present-total");
         static const auto originalPoint = hook_profiler::RegisterDynamicPoint(
             "hook.d3d9.swap-chain-present-original");
-        const HRESULT result = presentation::RunPresent(
+        return presentation::RunPresent(
             device_, window_, presentation::Path::SwapChain,
             totalPoint, originalPoint, [&] {
                 return real_->Present(
                     source, destination, overrideWindow, dirty, flags);
             });
-        if (!hasPresentResult_ || result != lastPresentResult_) {
-            Log("Swap-chain Present result changed: proxy=%p result=0x%08lX", this,
-                static_cast<unsigned long>(result));
-            lastPresentResult_ = result;
-            hasPresentResult_ = true;
-        }
-        return result;
     }
 
     HRESULT STDMETHODCALLTYPE GetFrontBufferData(IDirect3DSurface9* destination) noexcept override {
@@ -135,8 +124,6 @@ private:
     IDirect3DSwapChain9Ex* realEx_{};
     IDirect3DDevice9* device_{};
     HWND window_{};
-    HRESULT lastPresentResult_{};
-    bool hasPresentResult_{};
 };
 
 } // namespace

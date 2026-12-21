@@ -156,22 +156,15 @@ void ConfigureDxvkConfigFile() {
     }
 }
 
-HMODULE LoadBackendLibrary(const std::wstring& filePath, DWORD* error) {
-    if (error) *error = ERROR_SUCCESS;
+HMODULE LoadBackendLibrary(const std::wstring& filePath) {
     constexpr DWORD safeFlags =
         LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS;
     HMODULE module = LoadLibraryExW(filePath.c_str(), nullptr, safeFlags);
     if (module) return module;
 
-    const DWORD safeError = GetLastError();
     // Retry for loaders that reject modern DLL search flags.
-    module = LoadLibraryExW(
+    return LoadLibraryExW(
         filePath.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
-    if (!module && error) {
-        const DWORD fallbackError = GetLastError();
-        *error = fallbackError ? fallbackError : safeError;
-    }
-    return module;
 }
 
 bool HasDxvkAnnotationBridge(HMODULE module) {
@@ -237,12 +230,9 @@ BOOL CALLBACK Load(PINIT_ONCE, PVOID, PVOID*) {
             ConfigureDxvkConfigFile();
         }
 
-        DWORD loadError = ERROR_SUCCESS;
-        HMODULE loaded = LoadBackendLibrary(candidate.path, &loadError);
+        HMODULE loaded = LoadBackendLibrary(candidate.path);
         if (!loaded) {
             if (candidate.kind == Kind::DXVK) requestedDxvkFailed = true;
-            Log("D3D9 backend candidate failed: %ls error=%lu",
-                candidate.path.c_str(), loadError);
             continue;
         }
 
@@ -253,7 +243,6 @@ BOOL CALLBACK Load(PINIT_ONCE, PVOID, PVOID*) {
             continue;
         }
         if (!GetProcAddress(loaded, "Direct3DCreate9")) {
-            Log("D3D9 backend candidate has no Direct3DCreate9 export: %ls", candidate.path.c_str());
             FreeLibrary(loaded);
             continue;
         }

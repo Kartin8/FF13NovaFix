@@ -135,7 +135,7 @@ ULONG STDMETHODCALLTYPE DeviceReleaseHook(IDirect3DDevice9* self) {
     }
     if (references == 0) {
         overlay::DetachDevice(self);
-        redundant_state_filter::Invalidate(self);
+        redundant_state_filter::DetachDevice(self);
         presentation::ResetPath();
         DeactivateDevice(self);
     }
@@ -259,20 +259,16 @@ HRESULT STDMETHODCALLTYPE DeviceResetHook(
             display::ApplyProfile(record.window, parameters);
         }
         presentation_setup::ApplyDevicePolicy(self, parameters);
-    } else {
-        // GRC::OnSwap_ already supplies profiled swap-chain parameters.
-        // Do not rebuild them through IDirect3D9 during XIII device recovery.
-        Log("XIII recovery Reset preserving swap-chain parameters: cooperative=0x%08lX",
-            static_cast<unsigned long>(cooperativeResult));
     }
     PrepareForDeviceReset(self);
     const HRESULT result = functions.reset(self, parameters);
     overlay::AfterDeviceReset(self, result);
-    if (SUCCEEDED(result)) UpdateDevicePresentation(self, parameters);
-    Log("IDirect3DDevice9::Reset device=%p result=0x%08lX size=%ux%u", self,
-        static_cast<unsigned long>(result),
-        parameters ? parameters->BackBufferWidth : 0,
-        parameters ? parameters->BackBufferHeight : 0);
+    if (SUCCEEDED(result)) {
+        UpdateDevicePresentation(self, parameters);
+    } else {
+        LogWarning("IDirect3DDevice9::Reset failed: result=0x%08lX",
+            static_cast<unsigned long>(result));
+    }
     return result;
 }
 
@@ -315,10 +311,10 @@ HRESULT STDMETHODCALLTYPE DeviceResetExHook(
         }
     }
     if (d3dEx) d3dEx->Release();
-    Log("IDirect3DDevice9Ex::ResetEx device=%p result=0x%08lX size=%ux%u",
-        self, static_cast<unsigned long>(result),
-        parameters ? parameters->BackBufferWidth : 0,
-        parameters ? parameters->BackBufferHeight : 0);
+    if (FAILED(result)) {
+        LogWarning("IDirect3DDevice9Ex::ResetEx failed: result=0x%08lX",
+            static_cast<unsigned long>(result));
+    }
     return result;
 }
 

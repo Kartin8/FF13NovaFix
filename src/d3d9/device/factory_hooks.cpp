@@ -52,27 +52,12 @@ void CompleteDeviceCreation(
     const char* operation, HRESULT result, IDirect3DDevice9* device,
     const presentation_setup::DeviceCreationState& state,
     const D3DPRESENT_PARAMETERS* parameters, bool extended) {
-    Log("%s result=0x%08lX device=%p hwnd=%p requested=%ux%u windowed=%d actual=%ux%u",
-        operation, static_cast<unsigned long>(result), device, state.window,
-        state.requestedWidth, state.requestedHeight, state.requestedWindowed,
-        parameters ? parameters->BackBufferWidth : 0,
-        parameters ? parameters->BackBufferHeight : 0);
-    if (FAILED(result) || !device) return;
-
-    IDirect3DSurface9* backBuffer = nullptr;
-    if (SUCCEEDED(device->GetBackBuffer(
-            0, 0, D3DBACKBUFFER_TYPE_MONO, &backBuffer)) &&
-        backBuffer) {
-        D3DSURFACE_DESC description{};
-        if (SUCCEEDED(backBuffer->GetDesc(&description))) {
-            Log("%s verified real back buffer: %ux%u format=%u launcher=%ux%u windowed=%d",
-                operation, description.Width, description.Height,
-                static_cast<unsigned>(description.Format),
-                state.requestedWidth, state.requestedHeight,
-                state.requestedWindowed);
-        }
-        backBuffer->Release();
+    if (FAILED(result)) {
+        LogError("%s failed: result=0x%08lX", operation,
+            static_cast<unsigned long>(result));
+        return;
     }
+    if (!device) return;
 
     device_hooks::Register(
         device, state.window, state.forcedProfile, parameters, extended);

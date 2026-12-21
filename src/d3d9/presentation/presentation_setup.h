@@ -6,9 +6,6 @@
 namespace novafix::d3d9::presentation_setup {
 
 struct DeviceCreationState {
-    UINT requestedWidth{};
-    UINT requestedHeight{};
-    BOOL requestedWindowed{};
     HWND window{};
     bool forcedProfile{};
 };
