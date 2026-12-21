@@ -5,7 +5,10 @@
 #include "common/module_path.h"
 #include "compat/platform.h"
 #include "diagnostics/log.h"
+#include "game/core/game_profile.h"
+#include "game/shared/language_override.h"
 #include "resource_ids.h"
+#include "settings/game_settings.h"
 
 #include <algorithm>
 #include <atomic>
@@ -34,7 +37,7 @@ std::wstring WindowsFontsDirectory() {
 
 bool AddFirstAvailableFont(ImGuiIO& io, const std::wstring& fontsDirectory,
                            const wchar_t* const* candidates,
-                           std::size_t candidateCount, float scale,
+                           std::size_t candidateCount, float pixelSize,
                            bool merge) {
     if (fontsDirectory.empty()) return false;
     ImFontConfig config{};
@@ -46,7 +49,7 @@ bool AddFirstAvailableFont(ImGuiIO& io, const std::wstring& fontsDirectory,
         if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) continue;
         const std::string utf8Path = path::WideToUtf8(path);
         if (!utf8Path.empty() &&
-            io.Fonts->AddFontFromFileTTF(utf8Path.c_str(), 15.0f * scale,
+            io.Fonts->AddFontFromFileTTF(utf8Path.c_str(), pixelSize,
                                          &config)) {
             return true;
         }
@@ -62,20 +65,29 @@ bool AddSystemUiFont(ImGuiIO& io, float scale) {
         L"arial.ttf",
     };
     return AddFirstAvailableFont(
-        io, fontsDirectory, candidates, std::size(candidates), scale, false);
+        io, fontsDirectory, candidates, std::size(candidates), 15.0f * scale, false);
 }
 
-void AddSystemLanguageFallbacks(ImGuiIO& io, float scale) {
-    // Only load CJK fallback font matching the active OS/user UI language
-    // instead of pinning ~45 MB of unused TTC/TTF data in 32-bit VA space.
+void AddSystemLanguageFallbacks(ImGuiIO& io, float pixelSize) {
+    // only load CJK fallback when needed, TTCs eat ~45 MB of 32-bit VA
     const LANGID userLang = PRIMARYLANGID(GetUserDefaultUILanguage());
     const LANGID systemLang = PRIMARYLANGID(GetSystemDefaultUILanguage());
-    const auto wants = [&](LANGID primary) {
-        return userLang == primary || systemLang == primary;
+    const auto activeGameLang =
+        game::language_override::CurrentInterfaceLanguage(
+            game::CurrentProfile().title);
+    const settings::GameSettings storedGame = settings::StoredGame();
+    const auto wantsGameLang = [&](settings::InterfaceLanguage lang) {
+        return (activeGameLang && *activeGameLang == lang) ||
+               (storedGame.overrideLanguageSettings &&
+                storedGame.interfaceLanguage == lang);
+    };
+    const auto wants = [&](LANGID primary, settings::InterfaceLanguage gameLang) {
+        return userLang == primary || systemLang == primary ||
+               wantsGameLang(gameLang);
     };
 
     const std::wstring fontsDirectory = WindowsFontsDirectory();
-    if (wants(LANG_JAPANESE)) {
+    if (wants(LANG_JAPANESE, settings::InterfaceLanguage::Japanese)) {
         constexpr const wchar_t* japaneseCandidates[]{
             L"YuGothR.ttc",
             L"meiryo.ttc",
@@ -83,18 +95,18 @@ void AddSystemLanguageFallbacks(ImGuiIO& io, float scale) {
         };
         AddFirstAvailableFont(
             io, fontsDirectory, japaneseCandidates,
-            std::size(japaneseCandidates), scale, true);
+            std::size(japaneseCandidates), pixelSize, true);
     }
-    if (wants(LANG_KOREAN)) {
+    if (wants(LANG_KOREAN, settings::InterfaceLanguage::Korean)) {
         constexpr const wchar_t* koreanCandidates[]{
             L"malgun.ttf",
             L"gulim.ttc",
         };
         AddFirstAvailableFont(
             io, fontsDirectory, koreanCandidates,
-            std::size(koreanCandidates), scale, true);
+            std::size(koreanCandidates), pixelSize, true);
     }
-    if (wants(LANG_CHINESE)) {
+    if (wants(LANG_CHINESE, settings::InterfaceLanguage::TraditionalChinese)) {
         constexpr const wchar_t* chineseCandidates[]{
             L"msyh.ttc",
             L"simsun.ttc",
@@ -102,7 +114,7 @@ void AddSystemLanguageFallbacks(ImGuiIO& io, float scale) {
         };
         AddFirstAvailableFont(
             io, fontsDirectory, chineseCandidates,
-            std::size(chineseCandidates), scale, true);
+            std::size(chineseCandidates), pixelSize, true);
     }
 }
 
@@ -199,33 +211,33 @@ void ConfigureFonts(ImGuiIO& io, float scale) {
             io.Fonts->AddFontDefault(&fontConfig);
             if (!g_fontFallbackLogged.exchange(
                     true, std::memory_order_acq_rel)) {
-                LogWarning("Overlay font fallback: Dear ImGui bitmap font");
+                LogWarning("Overlay font fallback: bitmap font");
             }
         }
-        AddSystemLanguageFallbacks(io, scale);
+        AddSystemLanguageFallbacks(io, 15.0f * scale);
         g_pluginTitleFont = AddEmbeddedFont(io, 16.5f * scale);
         return;
     }
 
     io.Fonts->FontLoader = overlay::msdf::FontLoader();
-    const bool customFont = AddCustomUserFont(io, 15.5f * scale) != nullptr;
+    const bool customFont = AddCustomUserFont(io, 14.5f * scale) != nullptr;
     const bool embeddedFont =
-        !customFont && AddEmbeddedFont(io, 17.0f * scale) != nullptr;
+        !customFont && AddEmbeddedFont(io, 16.0f * scale) != nullptr;
     const bool systemFont =
         !customFont && !embeddedFont && AddSystemUiFont(io, scale);
     if (!customFont && !embeddedFont && !systemFont) {
         ImFontConfig fontConfig{};
-        fontConfig.SizePixels = 15.0f * scale;
+        fontConfig.SizePixels = 14.0f * scale;
         io.Fonts->AddFontDefault(&fontConfig);
         if (!g_fontFallbackLogged.exchange(
                 true, std::memory_order_acq_rel)) {
-            LogWarning("Overlay font fallback: Dear ImGui bitmap font");
+            LogWarning("Overlay font fallback: bitmap font");
         }
     }
-    AddSystemLanguageFallbacks(io, scale);
-    g_pluginTitleFont = AddCustomUserFont(io, 17.0f * scale);
+    AddSystemLanguageFallbacks(io, embeddedFont ? (16.0f * scale) : (14.5f * scale));
+    g_pluginTitleFont = AddCustomUserFont(io, 16.0f * scale);
     if (!g_pluginTitleFont) {
-        g_pluginTitleFont = AddEmbeddedFont(io, 18.0f * scale);
+        g_pluginTitleFont = AddEmbeddedFont(io, 17.0f * scale);
     }
 }
 

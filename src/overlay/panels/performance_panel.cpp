@@ -26,6 +26,7 @@ constexpr FrameRatePreset kFrameRates[]{
     {90, "90 FPS"},
     {120, "120 FPS"},
     {144, "144 FPS"},
+    {240, "240 FPS"},
     {0, "Unlimited"},
 };
 constexpr const char* kVSyncLabels[]{"Game default", "Off", "On"};
@@ -152,32 +153,32 @@ void DrawPerformancePanel() {
     const bool lr = title == game::Title::LightningReturns;
     const bool xiii2 = title == game::Title::FinalFantasyXIII2;
     if (widgets::BeginSettingsTable("##PerformanceSettings")) {
-        if (!lr) {
-            widgets::SettingRow("Frame rate");
-            DrawFrameRate();
-            if (g_customRate) {
-                widgets::SettingRow("Custom limit");
-                DrawCustomFrameRate();
-            }
+        widgets::SettingRow("Frame rate");
+        DrawFrameRate();
+        if (g_customRate) {
+            widgets::SettingRow("Custom limit");
+            DrawCustomFrameRate();
+        }
 
-            widgets::SettingRow("VSync");
-            int vsync = static_cast<int>(g_settings.vsyncMode);
-            if (ImGui::Combo("##VSync", &vsync, kVSyncLabels, static_cast<int>(std::size(kVSyncLabels)))) {
-                g_settings.vsyncMode = static_cast<settings::VSyncMode>(vsync);
-                SaveSettings();
-            }
+        widgets::SettingRow("VSync", "Takes effect after restart");
+        int vsync = static_cast<int>(g_settings.vsyncMode);
+        if (ImGui::Combo("##VSync", &vsync, kVSyncLabels, static_cast<int>(std::size(kVSyncLabels)))) {
+            g_settings.vsyncMode = static_cast<settings::VSyncMode>(vsync);
+            SaveSettings();
         }
 
         const bool hasHighFpsCorrectness =
             game::Supports(game::Capability::HighFpsFacialTiming);
-        if (hasHighFpsCorrectness && !lr &&
+        if (hasHighFpsCorrectness &&
             (g_settings.frameRateLimit == 0 ||
-             g_settings.frameRateLimit > 30)) {
+             g_settings.frameRateLimit > 30u)) {
             widgets::SettingRow(
                 "High-FPS timing fixes",
-                xiii2
-                    ? "Keeps 29.97 Hz simulation timing independent of presentation rate"
-                    : "Corrects facial transition timing above 30 FPS");
+                lr
+                    ? "Corrects map navigation above 30 FPS and facial animations above 60 FPS"
+                    : (xiii2
+                           ? "Keeps 29.97 Hz simulation timing independent of presentation rate"
+                           : "Corrects facial transitions and map navigation above 30 FPS"));
             if (ImGui::Checkbox(
                     "##HighFpsCorrectness",
                     &g_settings.highFpsCorrectness)) {
@@ -188,8 +189,7 @@ void DrawPerformancePanel() {
     }
 
     ImGui::Spacing();
-    if (!lr &&
-        !state::CollapsingHeader(
+    if (!state::CollapsingHeader(
             "Advanced", L"PerformanceAdvanced")) {
         return;
     }
@@ -270,17 +270,6 @@ void DrawPerformancePanel() {
         if (ImGui::Checkbox(
                 "##SchedulingStability", &g_settings.schedulingStability)) {
             SaveSettings();
-        }
-
-        if (lr && game::Supports(game::Capability::HighFpsFacialTiming)) {
-            widgets::SettingRow(
-                "Facial animation timing",
-                "Keeps facial morphs and smoothing correct above 60 FPS");
-            if (ImGui::Checkbox(
-                    "##HighFpsCorrectness",
-                    &g_settings.highFpsCorrectness)) {
-                SaveSettings();
-            }
         }
         widgets::EndSettingsTable();
     }

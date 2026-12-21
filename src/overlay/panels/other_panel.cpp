@@ -95,9 +95,7 @@ void DrawGameLanguage() {
     }
 
     constexpr const char* voiceLanguages[]{"English", "Japanese"};
-    widgets::SettingRow(
-        "Voice language",
-        title == game::Title::LightningReturns ? nullptr : "Takes effect after restart");
+    widgets::SettingRow("Voice language", "Takes effect after restart");
     const settings::VoiceLanguage displayedVoice =
         (!value.overrideLanguageSettings ||
          title == game::Title::LightningReturns)

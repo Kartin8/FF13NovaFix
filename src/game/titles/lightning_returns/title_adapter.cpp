@@ -3,12 +3,14 @@
 #include "game/shared/controllers/controller_hotplug.h"
 #include "game/shared/controllers/controller_vibration.h"
 #include "game/shared/timing/facial_animation_timing.h"
+#include "game/shared/timing/map_navigation_timing.h"
 #include "game/titles/lightning_returns/naming/chocobo_name.h"
 #include "game/titles/lightning_returns/naming/map_marker_name.h"
 #include "game/titles/lightning_returns/naming/schemata_name.h"
 #include "game/titles/lightning_returns/rendering/render_opt.h"
 #include "game/titles/lightning_returns/resources/loader_opt.h"
 #include "game/titles/lightning_returns/snapshot/mode_controller.h"
+#include "game/titles/lightning_returns/timing/frame_pacing_runtime.h"
 #include "game/titles/lightning_returns/ui/prompt_mode_manager.h"
 #include "game/titles/lightning_returns/ui/text_editor/editor.h"
 #include "game/titles/lightning_returns/ui/window_menu_win32.h"
@@ -21,6 +23,7 @@ namespace novafix::game::adapters::lightning_returns {
 namespace {
 
 constexpr CapabilityMask kCapabilities =
+    CapabilityBit(Capability::FramePacing) |
     CapabilityBit(Capability::HighFpsFacialTiming) |
     CapabilityBit(Capability::DynamicPrompts) |
     CapabilityBit(Capability::ControllerHotplug) |
@@ -45,11 +48,16 @@ constexpr std::array<BuildDescriptor, 1> kBuilds{{
     },
 }};
 
-constexpr std::array<FeatureDescriptor, 12> kFeatures{{
+constexpr std::array<FeatureDescriptor, 14> kFeatures{{
+    {"frame-pacing", Capability::FramePacing,
+     &lr_frame_pacing::Initialize, &lr_frame_pacing::Pump, nullptr},
     {"native-addon-menu", Capability::NativeMenuExtensions,
      nullptr, &lr_native_menu::Pump, nullptr},
     {"high-fps-facial-timing", Capability::HighFpsFacialTiming,
      &facial_animation_timing::Initialize, &facial_animation_timing::Pump,
+     nullptr},
+    {"map-navigation-timing", Capability::FramePacing,
+     &map_navigation_timing::Initialize, &map_navigation_timing::Pump,
      nullptr},
     {"dynamic-prompts", Capability::DynamicPrompts,
      &lr_prompts::Initialize, nullptr, nullptr},

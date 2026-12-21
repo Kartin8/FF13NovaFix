@@ -1,6 +1,7 @@
 #include "overlay/panels/input_panel.h"
 
 #include "game/core/game_profile.h"
+#include "game/titles/lightning_returns/ui/native_menu_bridge.h"
 #include "overlay/input/overlay_hotkey.h"
 #include "settings/input_settings.h"
 #include "overlay/panels/settings_widgets.h"
@@ -151,6 +152,10 @@ void DrawInputPanel() {
                 g_settings.promptMode = static_cast<settings::PromptMode>(mode);
                 SaveSettings();
             }
+        }
+
+        if (game::CurrentProfile().title == game::Title::LightningReturns) {
+            game::lr_native_menu_bridge::DrawInputSettings();
         }
 
         DrawFastControllerReconnectSetting();

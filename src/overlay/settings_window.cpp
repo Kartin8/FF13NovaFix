@@ -3,6 +3,7 @@
 #include "common/module_path.h"
 #include "compat/compatibility.h"
 #include "game/core/game_profile.h"
+#include "game/titles/lightning_returns/ui/native_menu_bridge.h"
 #include "overlay/input/overlay_gamepad.h"
 #include "overlay/overlay.h"
 #include "overlay/overlay_style.h"
@@ -105,8 +106,10 @@ struct TabEntry {
 };
 
 PanelDrawFn DrawTabBar() {
-    const bool showGraphics = game::CurrentProfile().title !=
-                              game::Title::LightningReturns;
+    const bool showGraphics =
+        game::CurrentProfile().title != game::Title::LightningReturns ||
+        game::lr_native_menu_bridge::Available() ||
+        game::Supports(game::Capability::FieldOfView);
     if (g_selectedTab > 5u || (!showGraphics && g_selectedTab == 1u)) {
         g_selectedTab = 0u;
     }

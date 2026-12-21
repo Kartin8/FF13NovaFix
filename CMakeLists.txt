@@ -72,6 +72,7 @@ set(NOVAFIX_SOURCES
     src/game/shared/graceful_shutdown.cpp
     src/game/shared/language_override.cpp
     src/game/shared/timing/facial_animation_timing.cpp
+    src/game/shared/timing/map_navigation_timing.cpp
     src/game/shared/ui/startup_module_notification.cpp
     src/game/steam/steam_achievement_queue.cpp
     src/game/steam/steam_keyboard.cpp
@@ -144,6 +145,7 @@ set(NOVAFIX_SOURCES
     src/game/titles/lightning_returns/rendering/simd_math_opt.cpp
     src/game/titles/lightning_returns/resources/loader_opt.cpp
     src/game/titles/lightning_returns/timing/fast_mutex.cpp
+    src/game/titles/lightning_returns/timing/frame_pacing_runtime.cpp
     src/game/titles/lightning_returns/naming/chocobo_name.cpp
     src/game/titles/lightning_returns/naming/map_marker_name.cpp
     src/game/titles/lightning_returns/naming/schemata_name.cpp
@@ -152,6 +154,7 @@ set(NOVAFIX_SOURCES
     src/game/titles/lightning_returns/snapshot/message_editor_redirect.cpp
     src/game/titles/lightning_returns/snapshot/mode_controller.cpp
     src/game/titles/lightning_returns/snapshot/outerworld_menu.cpp
+    src/game/titles/lightning_returns/ui/native_menu_bridge.cpp
     src/game/titles/lightning_returns/ui/window_menu_win32.cpp
     src/game/titles/lightning_returns/ui/button_guides/registry.cpp
     src/game/titles/lightning_returns/ui/button_guides/snapshot_hud_guide.cpp

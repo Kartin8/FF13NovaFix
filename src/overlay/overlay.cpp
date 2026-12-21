@@ -46,7 +46,6 @@ std::recursive_mutex g_contextMutex;
 bool g_imguiReady = false;
 enum class InitializationFailure {
     None,
-    Context,
     Win32,
     Direct3D9,
 };
@@ -104,14 +103,7 @@ bool Initialize(IDirect3DDevice9* device) {
     if (!device || !g_window) return false;
 
     IMGUI_CHECKVERSION();
-    if (!ImGui::CreateContext()) {
-        if (ShouldLogInitializationFailure(
-                InitializationFailure::Context, device)) {
-            LogError("Dear ImGui context creation failed for device=%p; repeats suppressed",
-                     device);
-        }
-        return false;
-    }
+    if (!ImGui::CreateContext()) return false;
     ImGuiIO& io = ImGui::GetIO();
     io.IniFilename = ui::state::ImGuiIniPath();
     io.LogFilename = nullptr;

@@ -53,7 +53,6 @@ struct MemorySnapshot {
     double vaTotalMiB = 0.0;
     double workingSetMiB = 0.0;
     bool hasWorkingSet = false;
-    bool largeAddressAware = false;
     bool valid = false;
 };
 
@@ -74,7 +73,6 @@ const MemorySnapshot& QueryMemorySnapshot() {
         cached.vaTotalMiB = static_cast<double>(mem.ullTotalVirtual) / kMiB;
         cached.vaUsedMiB =
             static_cast<double>(mem.ullTotalVirtual - mem.ullAvailVirtual) / kMiB;
-        cached.largeAddressAware = mem.ullTotalVirtual > (2560ull * 1024ull * 1024ull);
         cached.valid = true;
     }
 
@@ -327,30 +325,23 @@ void DrawFrameTimeGraph(const performance::FrameStatisticsSnapshot& stats) {
     DrawSeries(dl, plotMin, plotMax, stats.frameTimes.data(),
                stats.sampleCount, stats.kCapacity, maxMs, kFrameCol, 1.4f);
 
-    const ImVec2 legMin(plotMin.x + 8.0f * scale, plotMin.y + 6.0f * scale);
-    const float legRowH = labelSize + 3.0f * scale;
-    const ImVec2 legMax(legMin.x + 104.0f * scale, legMin.y + legRowH * 3.0f + 6.0f * scale);
-    dl->AddRectFilled(legMin, legMax, IM_COL32(12, 15, 20, 205), 2.0f);
-    dl->AddRect(legMin, legMax, IM_COL32(60, 72, 92, 180), 2.0f);
-
-    const float swatch = 7.0f * scale;
-    const float swX = legMin.x + 6.0f * scale;
-    const float txX = swX + swatch + 5.0f * scale;
-    const struct { const char* label; ImU32 color; } kLegend[3] = {
-        {"Frame Time", kFrameCol},
-        {"Game CPU", kCpuCol},
-        {"Present", kPresentCol},
-    };
-    for (int i = 0; i < 3; ++i) {
-        const float rowY = legMin.y + 4.0f * scale + legRowH * static_cast<float>(i);
-        dl->AddRectFilled(ImVec2(swX, rowY + 2.0f * scale),
-                          ImVec2(swX + swatch, rowY + 2.0f * scale + swatch),
-                          kLegend[i].color);
-        dl->AddText(font, labelSize, ImVec2(txX, rowY),
-                    IM_COL32(230, 236, 244, 240), kLegend[i].label);
-    }
-
     dl->PopClipRect();
+}
+
+void DrawPerfCard(const char* label, const char* value, ImU32 dotColor = 0u) {
+    if (dotColor != 0u) {
+        const float sz = ImGui::GetFontSize() * 0.50f;
+        const ImVec2 pos = ImGui::GetCursorScreenPos();
+        const float yOff = (ImGui::GetTextLineHeight() - sz) * 0.5f;
+        ImGui::GetWindowDrawList()->AddRectFilled(
+            ImVec2(pos.x, pos.y + yOff),
+            ImVec2(pos.x + sz, pos.y + yOff + sz),
+            dotColor, 1.5f);
+        ImGui::Dummy(ImVec2(sz, ImGui::GetTextLineHeight()));
+        ImGui::SameLine(0.0f, 5.0f * overlay::style::CurrentUiScale());
+    }
+    ImGui::TextColored(ImVec4(0.68f, 0.73f, 0.80f, 1.0f), "%s", label);
+    ImGui::TextUnformatted(value);
 }
 
 void DrawPerformanceSection() {
@@ -368,51 +359,44 @@ void DrawPerformanceSection() {
     DrawFrameTimeGraph(stats);
     ImGui::Spacing();
 
-    constexpr ImGuiTableFlags tableFlags =
-        ImGuiTableFlags_SizingStretchProp |
-        ImGuiTableFlags_RowBg |
+    const float avgFps = 1000.0f / stats.averageFrameMs;
+    const float cpuShare =
+        std::clamp((stats.averageCpuMs / stats.averageFrameMs) * 100.0f, 0.0f, 100.0f);
+    const float presentShare =
+        std::clamp((stats.averagePresentMs / stats.averageFrameMs) * 100.0f, 0.0f, 100.0f);
+
+    char fpsBuf[32]{};
+    char frameBuf[32]{};
+    char lowBuf[32]{};
+    char cpuBuf[40]{};
+    char presentBuf[40]{};
+    char worstBuf[32]{};
+    std::snprintf(fpsBuf, sizeof(fpsBuf), "%.1f", avgFps);
+    std::snprintf(frameBuf, sizeof(frameBuf), "%.2f ms", stats.averageFrameMs);
+    std::snprintf(lowBuf, sizeof(lowBuf), "%.1f", stats.onePercentLowFps);
+    std::snprintf(cpuBuf, sizeof(cpuBuf), "%.2f ms (%.0f%%)", stats.averageCpuMs, cpuShare);
+    std::snprintf(presentBuf, sizeof(presentBuf), "%.2f ms (%.0f%%)", stats.averagePresentMs, presentShare);
+    std::snprintf(worstBuf, sizeof(worstBuf), "%.2f ms", stats.worstFrameMs);
+
+    const float scale = overlay::style::CurrentUiScale();
+    constexpr ImGuiTableFlags cardFlags =
+        ImGuiTableFlags_SizingStretchSame |
+        ImGuiTableFlags_BordersInnerV |
         ImGuiTableFlags_PadOuterX;
-    if (ImGui::BeginTable("##PerfTable", 4, tableFlags)) {
-        ImGui::TableSetupColumn("Metric", ImGuiTableColumnFlags_WidthStretch, 1.2f);
-        ImGui::TableSetupColumn("Current", ImGuiTableColumnFlags_WidthStretch, 0.9f);
-        ImGui::TableSetupColumn("Average", ImGuiTableColumnFlags_WidthStretch, 0.9f);
-        ImGui::TableSetupColumn("Info", ImGuiTableColumnFlags_WidthStretch, 1.15f);
-        ImGui::TableHeadersRow();
-
-        const float avgFps = 1000.0f / stats.averageFrameMs;
-        const float cpuShare =
-            std::clamp((stats.averageCpuMs / stats.averageFrameMs) * 100.0f, 0.0f, 100.0f);
-        const float presentShare =
-            std::clamp((stats.averagePresentMs / stats.averageFrameMs) * 100.0f, 0.0f, 100.0f);
-        const float lowMs =
-            stats.onePercentLowFps > 0.0f ? (1000.0f / stats.onePercentLowFps) : 0.0f;
+    ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, ImVec2(8.0f * scale, 4.0f * scale));
+    if (ImGui::BeginTable("##PerfGrid", 3, cardFlags)) {
+        ImGui::TableNextRow();
+        ImGui::TableSetColumnIndex(0); DrawPerfCard("Average FPS", fpsBuf);
+        ImGui::TableSetColumnIndex(1); DrawPerfCard("Frame time", frameBuf, IM_COL32(95, 175, 250, 255));
+        ImGui::TableSetColumnIndex(2); DrawPerfCard("1% low", lowBuf);
 
         ImGui::TableNextRow();
-        ImGui::TableNextColumn(); ImGui::TextUnformatted("Frame Time");
-        ImGui::TableNextColumn(); ImGui::Text("%.2f ms", stats.currentFrameMs);
-        ImGui::TableNextColumn(); ImGui::Text("%.2f ms", stats.averageFrameMs);
-        ImGui::TableNextColumn(); ImGui::Text("%.1f FPS", avgFps);
-
-        ImGui::TableNextRow();
-        ImGui::TableNextColumn(); ImGui::TextUnformatted("Game CPU");
-        ImGui::TableNextColumn(); ImGui::Text("%.2f ms", stats.currentCpuMs);
-        ImGui::TableNextColumn(); ImGui::Text("%.2f ms", stats.averageCpuMs);
-        ImGui::TableNextColumn(); ImGui::Text("%.0f%% of frame", cpuShare);
-
-        ImGui::TableNextRow();
-        ImGui::TableNextColumn(); ImGui::TextUnformatted("Present");
-        ImGui::TableNextColumn(); ImGui::Text("%.2f ms", stats.currentPresentMs);
-        ImGui::TableNextColumn(); ImGui::Text("%.2f ms", stats.averagePresentMs);
-        ImGui::TableNextColumn(); ImGui::Text("%.0f%% of frame", presentShare);
-
-        ImGui::TableNextRow();
-        ImGui::TableNextColumn(); ImGui::TextUnformatted("1% Low");
-        ImGui::TableNextColumn(); ImGui::Text("%.2f ms", lowMs);
-        ImGui::TableNextColumn(); ImGui::Text("%.1f FPS", stats.onePercentLowFps);
-        ImGui::TableNextColumn(); ImGui::Text("Worst %.2f ms", stats.worstFrameMs);
-
+        ImGui::TableSetColumnIndex(0); DrawPerfCard("Game CPU", cpuBuf, IM_COL32(92, 204, 138, 255));
+        ImGui::TableSetColumnIndex(1); DrawPerfCard("Present", presentBuf, IM_COL32(235, 160, 70, 255));
+        ImGui::TableSetColumnIndex(2); DrawPerfCard("Worst frame", worstBuf);
         ImGui::EndTable();
     }
+    ImGui::PopStyleVar();
 }
 
 void InfoRow(const char* name, const char* value) {
@@ -434,43 +418,19 @@ void DrawMemorySection() {
         return;
     }
 
-    const float vaFraction = mem.vaTotalMiB > 0.0
-        ? static_cast<float>(std::clamp(mem.vaUsedMiB / mem.vaTotalMiB, 0.0, 1.0))
-        : 0.0f;
-
-    char vaBuf[80]{};
-    std::snprintf(vaBuf, sizeof(vaBuf), "%.0f / %.0f MiB (%.1f%%, %s)",
-                  mem.vaUsedMiB, mem.vaTotalMiB, vaFraction * 100.0f,
-                  mem.largeAddressAware ? "LAA" : "2 GiB");
+    char vaBuf[48]{};
+    std::snprintf(vaBuf, sizeof(vaBuf), "%.0f / %.0f MiB",
+                  mem.vaUsedMiB, mem.vaTotalMiB);
     char wsBuf[32]{};
     std::snprintf(wsBuf, sizeof(wsBuf), "%.1f MiB", mem.workingSetMiB);
 
-    if (ImGui::BeginTable("##MemoryVaTable", 2,
+    if (ImGui::BeginTable("##MemoryTable", 2,
                           ImGuiTableFlags_SizingStretchProp |
                               ImGuiTableFlags_PadOuterX)) {
         ImGui::TableSetupColumn("Name", ImGuiTableColumnFlags_WidthStretch, 0.45f);
         ImGui::TableSetupColumn("Value", ImGuiTableColumnFlags_WidthStretch, 0.55f);
         InfoRow("Virtual Address Space", vaBuf);
-        ImGui::EndTable();
-    }
-
-    ImVec4 barColor(0.28f, 0.68f, 0.45f, 1.0f);
-    if (vaFraction >= 0.85f) {
-        barColor = ImVec4(0.88f, 0.28f, 0.24f, 1.0f);
-    } else if (vaFraction >= 0.70f) {
-        barColor = ImVec4(0.90f, 0.62f, 0.22f, 1.0f);
-    }
-    ImGui::PushStyleColor(ImGuiCol_PlotHistogram, barColor);
-    ImGui::ProgressBar(vaFraction, ImVec2(-1.0f, 5.0f), "");
-    ImGui::PopStyleColor();
-
-    if (mem.hasWorkingSet &&
-        ImGui::BeginTable("##MemoryWsTable", 2,
-                          ImGuiTableFlags_SizingStretchProp |
-                              ImGuiTableFlags_PadOuterX)) {
-        ImGui::TableSetupColumn("Name", ImGuiTableColumnFlags_WidthStretch, 0.45f);
-        ImGui::TableSetupColumn("Value", ImGuiTableColumnFlags_WidthStretch, 0.55f);
-        InfoRow("Working Set (RAM)", wsBuf);
+        if (mem.hasWorkingSet) InfoRow("Working Set (RAM)", wsBuf);
         ImGui::EndTable();
     }
 }
