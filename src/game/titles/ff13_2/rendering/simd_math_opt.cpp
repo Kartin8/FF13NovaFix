@@ -1,6 +1,5 @@
 #include "game/titles/ff13_2/rendering/simd_math_opt.h"
 
-#include "diagnostics/log.h"
 #include "game/core/game_profile.h"
 #include "game/core/image_view.h"
 #include "game/shared/rendering/simd_math_helpers.h"
@@ -325,57 +324,38 @@ BOOL CALLBACK Initialize(PINIT_ONCE, PVOID, PVOID*) {
     if (!image) return TRUE;
     const uintptr_t base = reinterpret_cast<uintptr_t>(image->Bytes().data());
 
-    unsigned installed = 0u;
-    if (InstallPrefixHook(*image, g_packColorDetour, "ff13-2-simd:pack-color",
-                          kPackColorRva, reinterpret_cast<void*>(&PackColorHook),
-                          kPackColorPrefix)) {
-        ++installed;
-    }
-    if (InstallPrefixHook(*image, g_colorCtorDetour, "ff13-2-simd:color-ctor",
-                          kColorCtorRva, reinterpret_cast<void*>(&ColorCtorHook),
-                          kColorCtorPrefix)) {
-        ++installed;
-    }
-    if (InstallPrefixHook(*image, g_packUiVertexDetour, "ff13-2-simd:pack-ui-vertex",
-                          kPackUiVertexRva, reinterpret_cast<void*>(&PackUiVertexHook),
-                          kPackUiVertexPrefix)) {
-        ++installed;
-    }
-    if (InstallPrefixHook(*image, g_mat4MulVec4Detour, "ff13-2-simd:mat4-mul-vec4",
-                          kMat4MulVec4Rva,
-                          reinterpret_cast<void*>(&simd_math::Mat4MulVec4Hook),
-                          kMat4MulVec4Prefix)) {
-        ++installed;
-    }
-    if (InstallPrefixHook(*image, g_mat4MulMat4Detour, "ff13-2-simd:mat4-mul-mat4",
-                          kMat4MulMat4Rva,
-                          reinterpret_cast<void*>(&simd_math::Mat4MulMat4Hook),
-                          kMat4MulMat4Prefix)) {
-        ++installed;
-    }
-    if (InstallPrefixHook(*image, g_mat4CopyDetour, "ff13-2-simd:mat4-copy",
-                          kMat4CopyRva, reinterpret_cast<void*>(&Mat4CopyHook),
-                          kMat4CopyPrefix)) {
-        ++installed;
-    }
-    if (InstallPrefixHook(*image, g_mat4TransposeDetour, "ff13-2-simd:mat4-transpose",
-                          kMat4TransposeRva,
-                          reinterpret_cast<void*>(&Mat4TransposeHook),
-                          kMat4TransposePrefix)) {
-        ++installed;
-    }
-    if (InstallPrefixHook(*image, g_quatToMat4Detour, "ff13-2-simd:quat-to-mat4",
-                          kQuatToMat4Rva,
-                          reinterpret_cast<void*>(&QuatToMat4Hook),
-                          kQuatToMat4Prefix)) {
-        ++installed;
-    }
-    if (InstallPrefixHook(*image, g_quatMulDetour, "ff13-2-simd:quat-mul",
-                          kQuatMulRva,
-                          reinterpret_cast<void*>(&QuatMulHook),
-                          kQuatMulPrefix)) {
-        ++installed;
-    }
+    InstallPrefixHook(*image, g_packColorDetour, "ff13-2-simd:pack-color",
+                      kPackColorRva, reinterpret_cast<void*>(&PackColorHook),
+                      kPackColorPrefix);
+    InstallPrefixHook(*image, g_colorCtorDetour, "ff13-2-simd:color-ctor",
+                      kColorCtorRva, reinterpret_cast<void*>(&ColorCtorHook),
+                      kColorCtorPrefix);
+    InstallPrefixHook(*image, g_packUiVertexDetour, "ff13-2-simd:pack-ui-vertex",
+                      kPackUiVertexRva, reinterpret_cast<void*>(&PackUiVertexHook),
+                      kPackUiVertexPrefix);
+    InstallPrefixHook(*image, g_mat4MulVec4Detour, "ff13-2-simd:mat4-mul-vec4",
+                      kMat4MulVec4Rva,
+                      reinterpret_cast<void*>(&simd_math::Mat4MulVec4Hook),
+                      kMat4MulVec4Prefix);
+    InstallPrefixHook(*image, g_mat4MulMat4Detour, "ff13-2-simd:mat4-mul-mat4",
+                      kMat4MulMat4Rva,
+                      reinterpret_cast<void*>(&simd_math::Mat4MulMat4Hook),
+                      kMat4MulMat4Prefix);
+    InstallPrefixHook(*image, g_mat4CopyDetour, "ff13-2-simd:mat4-copy",
+                      kMat4CopyRva, reinterpret_cast<void*>(&Mat4CopyHook),
+                      kMat4CopyPrefix);
+    InstallPrefixHook(*image, g_mat4TransposeDetour, "ff13-2-simd:mat4-transpose",
+                      kMat4TransposeRva,
+                      reinterpret_cast<void*>(&Mat4TransposeHook),
+                      kMat4TransposePrefix);
+    InstallPrefixHook(*image, g_quatToMat4Detour, "ff13-2-simd:quat-to-mat4",
+                      kQuatToMat4Rva,
+                      reinterpret_cast<void*>(&QuatToMat4Hook),
+                      kQuatToMat4Prefix);
+    InstallPrefixHook(*image, g_quatMulDetour, "ff13-2-simd:quat-mul",
+                      kQuatMulRva,
+                      reinterpret_cast<void*>(&QuatMulHook),
+                      kQuatMulPrefix);
     {
         constexpr uintptr_t kEmitCallOff = 0x113u; // 0xC5EA93 - 0xC5E980
         const auto depthSlice =
@@ -393,17 +373,14 @@ BOOL CALLBACK Initialize(PINIT_ONCE, PVOID, PVOID*) {
                 depthBucketSortTarget[kEmitCallOff] == 0xE8u &&
                 resolvedCallee == base + kEmitSortedItemRva) {
                 g_emitSortedItem = reinterpret_cast<EmitSortedItemFn>(resolvedCallee);
-                if (g_depthBucketSortDetour.Install(
-                        "ff13-2-opt:depth-bucket-sort", depthBucketSortTarget,
-                        reinterpret_cast<void*>(&DepthBucketSortHook),
-                        std::as_bytes(std::span{kDepthBucketSortPrefix}))) {
-                    ++installed;
-                }
+                g_depthBucketSortDetour.Install(
+                    "ff13-2-opt:depth-bucket-sort", depthBucketSortTarget,
+                    reinterpret_cast<void*>(&DepthBucketSortHook),
+                    std::as_bytes(std::span{kDepthBucketSortPrefix}));
             }
         }
     }
 
-    Log("XIII-2 SSE2/CPU hot-path optimization installed: %u/10 hooks", installed);
     return TRUE;
 }
 

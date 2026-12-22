@@ -1,6 +1,5 @@
 #include "game/titles/lightning_returns/rendering/render_opt.h"
 
-#include "diagnostics/log.h"
 #include "game/core/game_profile.h"
 #include "game/core/image_view.h"
 #include "game/shared/audio/auto_se_debug_bypass.h"
@@ -244,8 +243,6 @@ BOOL CALLBACK InitializeImpl(PINIT_ONCE, PVOID, PVOID*) {
     }
 
     if (autoSeCount > 0u || skinning || matCount > 0u) {
-        Log("LR render opt installed: autoSeDebug=%u/2 skinning=%s materialBatch=%u/2",
-            autoSeCount, skinning ? "on" : "off", matCount);
         g_installed.store(true, std::memory_order_release);
     }
     return TRUE;

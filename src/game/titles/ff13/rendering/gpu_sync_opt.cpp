@@ -1,6 +1,5 @@
 #include "game/titles/ff13/rendering/gpu_sync_opt.h"
 
-#include "diagnostics/log.h"
 #include "game/core/game_profile.h"
 #include "game/core/image_view.h"
 #include "patch/detour32.h"
@@ -16,14 +15,8 @@
 namespace novafix::game::ff13_gpu_sync_opt {
 namespace {
 
-// Crystal Tools FF13 drains the GPU to 0 frames in flight twice per frame:
-// once between 3D and UI (sub_E8D440) and once after Present (sub_E8D460),
-// plus an extra debug GPU-timestamp query (sub_EAFD50) on each flush.
-//
-// Replacing the mid-frame flush with state reset only and pipelining the
-// end-of-frame event query (wait N-1, issue N) lets CPU and GPU overlap
-// while keeping max 1 frame in flight and preserving full idle flushes on
-// shutdown/reset/capture paths.
+// stalls the GPU twice a frame (mid-frame 0xA8D440 + end-of-frame 0xA8D460)
+// skip the mid-frame wait and wait on last frame's query at Present instead
 constexpr uintptr_t kMidFrameFlushRva  = 0x00A8D440u;
 constexpr uintptr_t kEndFrameSyncRva   = 0x00A8D460u;
 constexpr uintptr_t kWaitFramePaceRva  = 0x00A8D560u;
@@ -161,7 +154,6 @@ BOOL CALLBACK Initialize(PINIT_ONCE, PVOID, PVOID*) {
         !image->At(kPresentResetRtRva, 1u) ||
         !image->At(kWaitFramePaceRva, 1u) ||
         !image->At(kDeviceGlobalRva, sizeof(IDirect3DDevice9*))) {
-        LogWarning("XIII pipelined GPU sync skipped: RVA out of image bounds");
         return TRUE;
     }
 
@@ -186,7 +178,6 @@ BOOL CALLBACK Initialize(PINIT_ONCE, PVOID, PVOID*) {
         waitPaceResolved != base + kWaitFramePaceRva ||
         memcmp(idleTarget, kWaitGpuIdlePrefix2, sizeof(kWaitGpuIdlePrefix2)) != 0 ||
         encodedDeviceAddr != expectedDeviceAddr) {
-        LogWarning("XIII pipelined GPU sync skipped: byte contract mismatch");
         return TRUE;
     }
 
@@ -219,11 +210,9 @@ BOOL CALLBACK Initialize(PINIT_ONCE, PVOID, PVOID*) {
         g_midFrameDetour.Revert();
         g_waitGpuIdleDetour.Revert();
         g_origWaitGpuIdle = nullptr;
-        LogWarning("XIII pipelined GPU sync skipped: detour install failed");
         return TRUE;
     }
 
-    Log("XIII pipelined GPU sync installed: removed mid-frame flush & debug timestamp stall, 1-frame-in-flight overlap");
     return TRUE;
 }
 

@@ -1,7 +1,6 @@
 #include "game/titles/ff13_2/ui/qte/qte_prompt_lifecycle.h"
 
 #include "diagnostics/hook_profiler.h"
-#include "diagnostics/log.h"
 #include "game/core/image_view.h"
 #include "game/titles/ff13_2/ui/qte/qte_visual_bundles.h"
 #include "patch/detour32.h"
@@ -62,7 +61,6 @@ std::atomic_ullong g_epochGeneration{0u};
 std::atomic_ullong g_appliedAtlasGeneration{0u};
 std::atomic_ullong g_pendingAtlasGeneration{0u};
 std::atomic_flag g_applyingAtlas = ATOMIC_FLAG_INIT;
-std::atomic_bool g_destructorUnderflowLogged{false};
 thread_local bool g_insideAtlasApplication{};
 
 NativeMode SelectEpochMode() {
@@ -118,10 +116,6 @@ void ReleaseEpoch() {
         g_activeOwners.load(std::memory_order_relaxed);
     if (previousOwners == 0u) {
         ReleaseSRWLockExclusive(&g_epochLock);
-        if (!g_destructorUnderflowLogged.exchange(
-                true, std::memory_order_acq_rel)) {
-            LogWarning("XIII-2 QTE owner destructor observed without an active visual epoch");
-        }
         return;
     }
 
@@ -281,15 +275,12 @@ bool InstallDetours(const ImageView& image) {
         return false;
     }
 
-    const bool bindingInstalled = g_textureBindingDetour.Install(
+    (void)g_textureBindingDetour.Install(
         "ff13-2-qte-atlas-late-load",
         const_cast<std::byte*>(textureBindingRange->data()),
         reinterpret_cast<void*>(&TextureBindingHook),
         std::as_bytes(std::span{kTextureBindingPrefix}),
         reinterpret_cast<void**>(&g_originalTextureBinding));
-    if (!bindingInstalled) {
-        LogWarning("XIII-2 QTE atlas late-load gate unavailable: owner mode locking remains active");
-    }
     return true;
 }
 

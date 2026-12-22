@@ -1,7 +1,6 @@
 #include "display/dpi_awareness.h"
 
 #include "compat/platform.h"
-#include "diagnostics/log.h"
 
 #include <windows.h>
 
@@ -36,10 +35,7 @@ void InitializeDpiAwareness() {
             return;
         }
     }
-    if (!SetProcessDPIAware()) {
-        Log("DPI awareness request was not accepted: error=%lu preserving=host-policy",
-            GetLastError());
-    }
+    SetProcessDPIAware();
 }
 
 bool AdjustWindowBoundsForDpi(RECT* bounds, DWORD style, BOOL hasMenu,

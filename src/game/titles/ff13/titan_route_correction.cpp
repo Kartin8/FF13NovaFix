@@ -1,7 +1,6 @@
 #include "game/titles/ff13/titan_route_correction.h"
 
 #include "diagnostics/hook_profiler.h"
-#include "diagnostics/log.h"
 #include "game/core/game_profile.h"
 #include "game/core/image_view.h"
 #include "patch/detour32.h"
@@ -284,7 +283,6 @@ BOOL CALLBACK Initialize(PINIT_ONCE, PVOID, PVOID*) {
 
     const auto image = ImageView::FromModule(GetModuleHandleW(nullptr));
     if (!image) {
-        LogWarning("XIII Titan route correction disabled: main image unavailable");
         return TRUE;
     }
 
@@ -300,7 +298,6 @@ BOOL CALLBACK Initialize(PINIT_ONCE, PVOID, PVOID*) {
                                               sizeof(FrameManager*));
     if (!moveControl || !signedTurnAngle || !yawDeadZoneGate ||
         !yawDeadZoneDecision || !yawAngleReturn || !frameManagerGlobal) {
-        LogWarning("XIII Titan high-FPS route correction disabled: contract unavailable");
         return TRUE;
     }
 
@@ -331,7 +328,6 @@ BOOL CALLBACK Initialize(PINIT_ONCE, PVOID, PVOID*) {
     if (!installed) {
         RevertTitanSteeringCorrection();
         g_frameManagerGlobal = nullptr;
-        LogWarning("XIII Titan high-FPS route correction disabled: hook installation failed");
     }
     return TRUE;
 }

@@ -1,7 +1,6 @@
 #include "game/titles/ff13_2/animation/root_motion.h"
 
 #include "diagnostics/hook_profiler.h"
-#include "diagnostics/log.h"
 #include "game/shared/timing/frame_pacing.h"
 #include "game/core/game_profile.h"
 #include "game/core/image_view.h"
@@ -75,7 +74,6 @@ BOOL CALLBACK Initialize(PINIT_ONCE, PVOID, PVOID*) {
     }
     const auto image = ImageView::FromModule(GetModuleHandleW(nullptr));
     if (!image) {
-        LogWarning("XIII-2 root-motion correction disabled: main image unavailable");
         return TRUE;
     }
     const auto taskRange = image->At(
@@ -85,7 +83,6 @@ BOOL CALLBACK Initialize(PINIT_ONCE, PVOID, PVOID*) {
     if (!taskRange || !quantumRange ||
         std::memcmp(taskRange->data(), kRootMoveTaskPrefix.data(),
                     kRootMoveTaskPrefix.size()) != 0) {
-        LogWarning("XIII-2 root-motion correction disabled: executable contract mismatch");
         return TRUE;
     }
     std::byte* task = const_cast<std::byte*>(taskRange->data());
@@ -94,7 +91,6 @@ BOOL CALLBACK Initialize(PINIT_ONCE, PVOID, PVOID*) {
             reinterpret_cast<void*>(&RootMoveTaskHook),
             std::as_bytes(std::span{kRootMoveTaskPrefix}),
             reinterpret_cast<void**>(&g_original))) {
-        LogWarning("XIII-2 root-motion correction disabled: detour ownership failed");
         return TRUE;
     }
     g_authoredQuantum = reinterpret_cast<const std::uint32_t*>(
@@ -121,8 +117,6 @@ void Pump() {
     const bool previous = g_correct.load(std::memory_order_relaxed);
     if (previous != correct) {
         g_correct.store(correct, std::memory_order_release);
-        Log("XIII-2 root-motion delta correction %s",
-            correct ? "active" : "inactive");
     }
 
 }

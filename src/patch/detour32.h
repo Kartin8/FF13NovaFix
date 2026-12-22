@@ -45,7 +45,7 @@ private:
     };
 
     bool FinalizeQueuedEnable(bool appliedByBatch);
-    bool CommitEnabledHook(std::string_view featureName, void** originalOut);
+    bool CommitEnabledHook(void** originalOut);
 
     void* target_{};
     void* trampoline_{};

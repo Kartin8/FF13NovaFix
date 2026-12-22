@@ -248,9 +248,6 @@ bool Discover(HMODULE module, std::wstring_view source) {
 
     plugin_descriptor::ReadControls(descriptor, plugin);
     plugin_descriptor::ReadNativeMenus(descriptor, plugin);
-    Log("Add-on API registered: source=%ls id=%s controls=%zu nativeMenus=%zu game=%u",
-        plugin.source.c_str(), plugin.id.c_str(), plugin.controls.size(),
-        plugin.nativeMenus.size(), g_host.game);
     g_hasNativeMenus = g_hasNativeMenus || !plugin.nativeMenus.empty();
     g_plugins.push_back(std::move(plugin));
     return true;

@@ -87,7 +87,6 @@ std::atomic_bool g_remoteStorageExceptionActive{};
 std::atomic_bool g_callbackRegistrationExceptionActive{};
 std::atomic_bool g_callbackUnregistrationExceptionActive{};
 std::atomic_bool g_runCallbacksExceptionActive{};
-std::atomic_bool g_achievementReactivationFailureLogged{};
 
 constexpr std::uint64_t AchievementRetryDelayMs(bool storeWasAttempted) {
     return storeWasAttempted ? 60'000ULL : 1'000ULL;
@@ -418,10 +417,7 @@ void HardenNoopCallbacksLocked() {
         void* callback = bytes + offset;
         auto* flags = static_cast<unsigned char*>(callback) + kCallbackFlagsOffset;
         if ((*flags & kCallbackRegistered) == 0u) continue;
-        if (!guarded_call::Run([&] { g_originalUnregisterCallback(callback); })) {
-            LogWarning("Unable to detach sgw.dll no-op Steam callback at +0x%zX",
-                       offset);
-        }
+        (void)guarded_call::Run([&] { g_originalUnregisterCallback(callback); });
     }
     g_hardenedStatsObject = stats;
 }
@@ -439,7 +435,6 @@ bool __fastcall ReliableAchievement(void* /*self*/, void*, int index) {
     }
     ReleaseSRWLockShared(&g_bridgeLock);
     if (identifier.empty() || !statePtr) {
-        LogWarning("sgw.dll rejected invalid achievement index: %d", index);
         return true;
     }
 
@@ -479,16 +474,7 @@ void TryInstallAchievementHookLocked() {
         const bool stillOwned =
             *g_achievementSlot == reinterpret_cast<void*>(&ReliableAchievement);
         if (!stillOwned && g_achievementClaim != 0) {
-            if (patch::registry::ReactivateVtableClaim(g_achievementClaim)) {
-                g_achievementReactivationFailureLogged.store(
-                    false, std::memory_order_release);
-            } else if (!g_achievementReactivationFailureLogged.exchange(
-                           true, std::memory_order_acq_rel)) {
-                LogError("sgw.dll achievement hook lost ownership and was not reactivated; repeats suppressed");
-            }
-        } else if (stillOwned) {
-            g_achievementReactivationFailureLogged.store(
-                false, std::memory_order_release);
+            (void)patch::registry::ReactivateVtableClaim(g_achievementClaim);
         }
         return;
     }
@@ -518,13 +504,8 @@ void RetryAchievements() {
 
 bool PatchOptionalImport(HMODULE bridge, const char* name, void* replacement,
                          void** original) {
-    if (PatchModuleImport(bridge, "sgw.dll", "steam_api.dll", name,
-                          replacement, original)) {
-        return true;
-    }
-    LogWarning("sgw.dll optional hardening unavailable: %s import contract mismatch",
-               name);
-    return false;
+    return PatchModuleImport(bridge, "sgw.dll", "steam_api.dll", name,
+                             replacement, original);
 }
 
 void TryInstall() {
@@ -544,7 +525,6 @@ void TryInstall() {
             reinterpret_cast<void*>(&ProtectedRemoteStorage),
             reinterpret_cast<void**>(&g_originalRemoteStorage))) {
         g_terminal.store(true, std::memory_order_release);
-        LogWarning("sgw.dll hardening disabled: SteamRemoteStorage import contract mismatch");
         g_installing.clear(std::memory_order_release);
         return;
     }

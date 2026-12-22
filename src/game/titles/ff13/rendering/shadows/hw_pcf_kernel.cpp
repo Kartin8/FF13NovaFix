@@ -1,6 +1,5 @@
 #include "game/titles/ff13/rendering/shadows/hw_pcf_kernel.h"
 
-#include "diagnostics/log.h"
 #include "game/core/image_view.h"
 #include "game/titles/ff13/rendering/shadows/hw_pcf.h"
 #include "patch/detour32.h"
@@ -107,13 +106,11 @@ void InstallApplyParamHookOnce() noexcept {
 
     const auto fnSpan = image->At(kApplyParamRva, kApplyParamTableOff + 11u);
     if (!fnSpan) {
-        LogWarning("FF13 hardware shadow PCF: ApplyParam RVA out of range; keeping 4-tap offsets");
         return;
     }
     const BYTE* const fnBytes =
         reinterpret_cast<const BYTE*>(fnSpan->data());
     if (std::memcmp(fnBytes, kApplyParamPrefix, sizeof(kApplyParamPrefix)) != 0) {
-        LogWarning("FF13 hardware shadow PCF: ApplyParam prologue mismatch; keeping 4-tap offsets");
         return;
     }
     const BYTE* const guardInsn = fnBytes + kApplyParamGuardOff;
@@ -121,7 +118,6 @@ void InstallApplyParamHookOnce() noexcept {
     constexpr BYTE kTableLoadOp[7] = {0xC7, 0x84, 0x24, 0xC8, 0x02, 0x00, 0x00};
     if (guardInsn[0] != 0x8Bu || guardInsn[1] != 0x15u ||
         std::memcmp(tableInsn, kTableLoadOp, sizeof(kTableLoadOp)) != 0) {
-        LogWarning("FF13 hardware shadow PCF: ApplyParam table layout mismatch; keeping 4-tap offsets");
         return;
     }
 
@@ -135,7 +131,6 @@ void InstallApplyParamHookOnce() noexcept {
         static_cast<uintptr_t>(tableAddr));
     if (!image->Contains(guardPtr, sizeof(uint32_t)) ||
         !image->Contains(tablePtr, sizeof(kVanilla4Tap))) {
-        LogWarning("FF13 hardware shadow PCF: ApplyParam table addresses out of image");
         return;
     }
 
@@ -147,14 +142,9 @@ void InstallApplyParamHookOnce() noexcept {
         reinterpret_cast<void*>(&ApplyParamHook),
         std::as_bytes(std::span{kApplyParamPrefix}),
         reinterpret_cast<void**>(&g_origApplyParam));
-    if (ok) {
-        LogDebug("FF13 hardware shadow PCF: hooked ApplyParam (guard=%p table=%p)",
-                 static_cast<void*>(g_tableInitGuard),
-                 static_cast<void*>(g_k4TapTable));
-    } else {
+    if (!ok) {
         g_tableInitGuard = nullptr;
         g_k4TapTable = nullptr;
-        LogWarning("FF13 hardware shadow PCF: ApplyParam detour failed; keeping 4-tap offsets");
     }
 }
 

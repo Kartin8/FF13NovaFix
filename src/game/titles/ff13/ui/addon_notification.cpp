@@ -6,7 +6,6 @@
 #include "game/core/image_view.h"
 #include "game/shared/ui/startup_module_notification.h"
 #include "patch/detour32.h"
-#include "patch/memory_access.h"
 
 #include <windows.h>
 
@@ -21,8 +20,8 @@
 namespace novafix::game::ff13_addon_notification {
 namespace {
 
-// Original, LAA and Nova/community XIII builds share this runtime layout
-// Fingerprint the executable and validate both live detour prefixes
+// Original, LAA and Nova/community XIII builds share this runtime layout.
+// Fingerprint the executable and validate all three live detour prefixes.
 constexpr std::uint32_t kStartupLogoCompleteRva = 0x007DDFB0u;
 constexpr std::uint32_t kProductUpdateCompleteRva = 0x0060B7F0u;
 constexpr std::uint32_t kAllocatorRva = 0x004F8F00u;
@@ -70,14 +69,9 @@ bool CanOpenPluginNativeMessage() {
         startup_module_notification::Pending()) {
         return false;
     }
-    auto* const managerSlot = At<std::uintptr_t*>(kGuiManagerSlotRva);
-    return patch::memory::IsReadable(managerSlot, sizeof(*managerSlot)) &&
-           *managerSlot != 0u &&
-           patch::memory::IsReadable(
-               reinterpret_cast<const void*>(*managerSlot + 2156u),
-               sizeof(std::uintptr_t)) &&
-           *reinterpret_cast<const std::uintptr_t*>(
-               *managerSlot + 2156u) != 0u;
+    const std::uintptr_t manager = *At<std::uintptr_t*>(kGuiManagerSlotRva);
+    return manager != 0u &&
+           *reinterpret_cast<const std::uintptr_t*>(manager + 2156u) != 0u;
 }
 
 void* OpenMessage(const char* message, std::uint32_t mode,
@@ -98,25 +92,18 @@ void* OpenMessage(const char* message, std::uint32_t mode,
     using ProductLookupFn = void* (__thiscall*)(void*, int, int);
     using SelectChoiceFn = int (__thiscall*)(void*, int);
 
-    auto* managerSlot = At<std::uintptr_t*>(kGuiManagerSlotRva);
-    if (!message || !*message ||
-        !patch::memory::IsReadable(managerSlot, sizeof(*managerSlot)) ||
-        !*managerSlot ||
-        !patch::memory::IsReadable(
-            reinterpret_cast<const void*>(*managerSlot + 2156u),
-            sizeof(std::uintptr_t))) {
+    const std::uintptr_t manager = *At<std::uintptr_t*>(kGuiManagerSlotRva);
+    if (!message || !*message || !manager) {
         return nullptr;
     }
     void* product{};
     if (showAcknowledgeButton) {
         const int productId = At<ChoiceFactoryFn>(kChoiceFactoryRva)(
-            reinterpret_cast<void*>(*managerSlot), 0, 400, 0, 0,
+            reinterpret_cast<void*>(manager), 0, 400, 0, 0,
             message, 1, 0.0f, 0, 0, 1, 1);
         void* const wrapper = At<ProductLookupFn>(kProductLookupRva)(
-            reinterpret_cast<void*>(*managerSlot), productId, 0);
-        if (!wrapper || !patch::memory::IsReadable(wrapper, sizeof(void*))) {
-            return nullptr;
-        }
+            reinterpret_cast<void*>(manager), productId, 0);
+        if (!wrapper) return nullptr;
         void** const wrapperVtable = *static_cast<void***>(wrapper);
         if (!wrapperVtable || !wrapperVtable[1]) return nullptr;
         using GetProductFn = void* (__thiscall*)(void*);
@@ -128,7 +115,7 @@ void* OpenMessage(const char* message, std::uint32_t mode,
         if (!product) return nullptr;
         *reinterpret_cast<std::uintptr_t*>(
             static_cast<std::byte*>(product) + 76u) =
-            *reinterpret_cast<std::uintptr_t*>(*managerSlot + 2156u);
+            *reinterpret_cast<std::uintptr_t*>(manager + 2156u);
         At<InitializeFn>(kMessageInitializeRva)(
             product, 0, 0, 64, 1, message, 0, 0, 2, 0, 0);
     }
@@ -146,10 +133,6 @@ void* OpenMessage(const char* message, std::uint32_t mode,
         static_cast<std::byte*>(product) + 56u);
     *flags |= 0x88u;
     void** vtable = *static_cast<void***>(product);
-    if (!vtable ||
-        !patch::memory::IsReadable(vtable, 67u * sizeof(void*))) {
-        return nullptr;
-    }
     reinterpret_cast<OpenFn>(vtable[66])(product, 0, 1);
     if (showAcknowledgeButton) {
         At<SelectChoiceFn>(kSelectChoiceRva)(product, 1);
@@ -185,24 +168,16 @@ void* OpenPluginNativeMessage(
 }
 
 bool ClosePluginNativeMessage(void* product) {
-    if (!product || !patch::memory::IsReadable(product, sizeof(void*))) {
-        return false;
-    }
+    if (!product) return false;
     void** const vtable = *static_cast<void***>(product);
-    if (!vtable ||
-        !patch::memory::IsReadable(vtable, 68u * sizeof(void*)) ||
-        !vtable[67]) {
-        return false;
-    }
+    if (!vtable || !vtable[67]) return false;
     using CloseFn = int (__thiscall*)(void*, int);
     reinterpret_cast<CloseFn>(vtable[67])(product, 0);
     return true;
 }
 
 bool FocusPluginNativeMessage(void* product) {
-    if (!product || !patch::memory::IsReadable(product, 136u)) {
-        return false;
-    }
+    if (!product) return false;
     const auto* const selection = reinterpret_cast<const std::int32_t*>(
         static_cast<const std::byte*>(product) + 132u);
     if (*selection >= 0) return true;

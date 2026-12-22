@@ -1,6 +1,5 @@
 #include "game/titles/lightning_returns/resources/loader_opt.h"
 
-#include "diagnostics/log.h"
 #include "game/core/game_profile.h"
 #include "game/core/image_view.h"
 #include "patch/detour32.h"
@@ -169,8 +168,6 @@ BOOL CALLBACK InitializeImpl(PINIT_ONCE, PVOID, PVOID*) {
     }
 
     if (decodeCv || sleepCount > 0u) {
-        Log("LR loader opt installed: decodeCv=%s shortSleeps=%u/4",
-            decodeCv ? "on" : "off", sleepCount);
         g_installed.store(true, std::memory_order_release);
     }
     return TRUE;

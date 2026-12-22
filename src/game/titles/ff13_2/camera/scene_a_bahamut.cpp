@@ -1,6 +1,5 @@
 #include "game/titles/ff13_2/camera/scene_a_bahamut.h"
 
-#include "diagnostics/log.h"
 #include "game/core/game_profile.h"
 #include "game/core/image_view.h"
 #include "game/shared/timing/frame_pacing.h"
@@ -70,7 +69,6 @@ BOOL CALLBACK InitializeOnce(PINIT_ONCE, PVOID, PVOID*) {
     if (!image || !context || !nativeAcos ||
         std::memcmp(context->data(), kAcosContext.data(),
                     kAcosContext.size()) != 0) {
-        LogWarning("XIII-2 Scene A camera correction disabled: executable contract mismatch");
         return TRUE;
     }
 
@@ -80,7 +78,6 @@ BOOL CALLBACK InitializeOnce(PINIT_ONCE, PVOID, PVOID*) {
         reinterpret_cast<std::uintptr_t>(&ClampedAcosStub));
     if (!replacement) {
         g_nativeAcos = nullptr;
-        LogWarning("XIII-2 Scene A camera correction disabled: clamp stub is outside call range");
         return TRUE;
     }
 
@@ -92,15 +89,12 @@ BOOL CALLBACK InitializeOnce(PINIT_ONCE, PVOID, PVOID*) {
     if (!transaction.Add(
             0u, std::as_bytes(std::span{kAcosCall}), *replacement)) {
         g_nativeAcos = nullptr;
-        LogWarning("XIII-2 Scene A camera correction disabled: invalid call redirect");
         return TRUE;
     }
     const patch::ApplyStatus status = transaction.Apply();
     if (status != patch::ApplyStatus::Applied &&
         status != patch::ApplyStatus::AlreadyApplied) {
         g_nativeAcos = nullptr;
-        LogWarning("XIII-2 Scene A camera correction disabled: patch status=%s",
-                   patch::ApplyStatusName(status));
         return TRUE;
     }
 

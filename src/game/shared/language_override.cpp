@@ -19,8 +19,6 @@
 #include <cstdint>
 #include <cstring>
 #include <optional>
-#include <string>
-#include <utility>
 
 namespace novafix::game::language_override {
 namespace {
@@ -67,9 +65,6 @@ Title g_title{Title::Unknown};
 std::uintptr_t g_imageBase{};
 std::atomic_bool g_installed{};
 std::atomic_bool g_applied{};
-std::atomic_int g_appliedLanguage{-1};
-std::atomic_int g_appliedArea{-1};
-std::atomic_int g_appliedVoice{-1};
 
 #if defined(_MSC_VER)
 #define NOVAFIX_RETURN_ADDRESS() _ReturnAddress()
@@ -106,9 +101,6 @@ void Apply() {
 
     const settings::GameSettings settings = settings::ActiveGame();
     if (!settings.overrideLanguageSettings) {
-        g_appliedLanguage.store(*language, std::memory_order_release);
-        g_appliedArea.store(*area, std::memory_order_release);
-        g_appliedVoice.store(*voice, std::memory_order_release);
         g_applied.store(true, std::memory_order_release);
         return;
     }
@@ -121,9 +113,6 @@ void Apply() {
     *voice = settings.voiceLanguage == settings::VoiceLanguage::Japanese
         ? 1u : 0u;
 
-    g_appliedLanguage.store(*language, std::memory_order_release);
-    g_appliedArea.store(*area, std::memory_order_release);
-    g_appliedVoice.store(*voice, std::memory_order_release);
     g_applied.store(true, std::memory_order_release);
 }
 
@@ -141,7 +130,6 @@ bool ApplyLightningReturnsInterface() {
         const_cast<std::byte*>(bytes->data()));
     if (*language < -1 || *language > 10) return false;
     *language = *nativeId;
-    g_appliedLanguage.store(*language, std::memory_order_release);
     return true;
 }
 
@@ -365,27 +353,11 @@ bool ApplyVoiceLanguage(Title title, settings::VoiceLanguage language) {
 }
 
 void Report() {
-    if (!g_installed.load(std::memory_order_acquire)) {
-        LogWarning("Game language override unavailable: startup checkpoint hook failed");
-        return;
+    if (!g_installed.load(std::memory_order_acquire) ||
+        (!g_applied.load(std::memory_order_acquire) &&
+         g_title != Title::LightningReturns)) {
+        LogWarning("Game language override unavailable");
     }
-    if (!g_applied.load(std::memory_order_acquire)) {
-        if (g_title == Title::LightningReturns) return;
-        LogWarning("Game language override unavailable: startup checkpoint was missed");
-        return;
-    }
-    if (g_title == Title::LightningReturns) {
-        const int language =
-            g_appliedLanguage.load(std::memory_order_acquire);
-        LogDebug("Game language startup state: interface=%s voice=Game setting",
-                 language >= 0 ? std::to_string(language).c_str() : "Steam");
-        return;
-    }
-    LogDebug("Game language applied: language=%d area=%d voice=%s",
-             g_appliedLanguage.load(std::memory_order_acquire),
-             g_appliedArea.load(std::memory_order_acquire),
-             g_appliedVoice.load(std::memory_order_acquire) != 0
-                 ? "Japanese" : "English");
 }
 
 } // namespace novafix::game::language_override

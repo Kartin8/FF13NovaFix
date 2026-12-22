@@ -1,6 +1,5 @@
 #include "game/titles/ff13/rendering/shadows/hw_pcf_shader.h"
 
-#include "diagnostics/log.h"
 #include "game/titles/ff13/rendering/shadows/hw_pcf_kernel.h"
 
 #include <cstdint>
@@ -77,9 +76,7 @@ __forceinline DWORD FloatBits(float v) noexcept {
 }
 
 uint32_t FindShadowSamplerMask(const DWORD* tokens, UINT tokenCount,
-                               bool& sawCtab,
                                bool usedConst[kMaxPs30Consts]) noexcept {
-    sawCtab = false;
     uint32_t mask = 0u;
     UINT i = 1u;
     while (i < tokenCount) {
@@ -90,7 +87,6 @@ uint32_t FindShadowSamplerMask(const DWORD* tokens, UINT tokenCount,
             const UINT count = (t >> 16) & 0x7FFFu;
             if (i + 1u + count > tokenCount) break;
             if (count >= 8u && tokens[i + 1u] == kCtabFourCC) {
-                sawCtab = true;
                 const BYTE* const blob =
                     reinterpret_cast<const BYTE*>(&tokens[i + 2u]);
                 const UINT blobSize = (count - 1u) * 4u;
@@ -204,9 +200,8 @@ UINT PatchShadowReceiverBytecode(const DWORD* src, UINT shadowWidth,
 
     bool usedConst[kMaxPs30Consts]{};
     const uint32_t shadowSamplerMask =
-        FindShadowSamplerMask(src, srcLen, stats.sawCtab, usedConst);
+        FindShadowSamplerMask(src, srcLen, usedConst);
     if (shadowSamplerMask == 0u) return 0u;
-    stats.sawShadowCtab = true;
 
     InsnSpan insns[kMaxInsns];
     UINT insnCount = 0u;
@@ -417,16 +412,6 @@ UINT PatchShadowReceiverBytecode(const DWORD* src, UINT shadowWidth,
             }
 
             if (!validCmp) {
-                static volatile LONG s_constMismatchLogs = 0;
-                const LONG ml = InterlockedIncrement(&s_constMismatchLogs);
-                if (ml <= 6) {
-                    LogDebug("FF13 hw-shadow cmp mismatch[%ld]: refMinusD=%d ok=(%d,%d) v=(%.4f,%.4f) cS1=0x%08lX cS2=0x%08lX one=0x%08lX defs=%u",
-                             ml, isRefMinusDepth ? 1 : 0, ok1 ? 1 : 0, ok2 ? 1 : 0,
-                             static_cast<double>(v1), static_cast<double>(v2),
-                             static_cast<unsigned long>(cS1),
-                             static_cast<unsigned long>(cS2),
-                             static_cast<unsigned long>(defOneTok), defCount);
-                }
                 continue;
             }
             taps[tapCount++] = {

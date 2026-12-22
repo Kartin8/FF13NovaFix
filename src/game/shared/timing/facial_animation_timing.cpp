@@ -1,7 +1,6 @@
 #include "game/shared/timing/facial_animation_timing.h"
 
 #include "diagnostics/hook_profiler.h"
-#include "diagnostics/log.h"
 #include "game/shared/timing/frame_pacing.h"
 #include "game/core/game_profile.h"
 #include "game/core/image_view.h"
@@ -157,7 +156,6 @@ struct FacialContract {
     bool useXiii2WallDelta{};
     FacialLayout layout{};
     std::size_t transitionRateOffset{};
-    const char* title{};
 };
 
 std::optional<FacialContract> ContractFor(Title title) {
@@ -165,15 +163,15 @@ std::optional<FacialContract> ContractFor(Title title) {
     case Title::FinalFantasyXIII:
         return FacialContract{kFf13FacialUpdateRva, kReference30HzTicks,
                               false, FacialLayout::Ff13,
-                              kXiiiTransitionRatesOffset, "XIII"};
+                              kXiiiTransitionRatesOffset};
     case Title::FinalFantasyXIII2:
         return FacialContract{kXiii2FacialUpdateRva, kXiii2Reference30HzTicks,
                               true, FacialLayout::Xiii2,
-                              kXiiiTransitionRatesOffset, "XIII-2"};
+                              kXiiiTransitionRatesOffset};
     case Title::LightningReturns:
         return FacialContract{kLrFacialUpdateRva, kReference60HzTicks,
                               false, FacialLayout::LightningReturns,
-                              kLrTransitionRatesOffset, "LR"};
+                              kLrTransitionRatesOffset};
     case Title::Unknown:
         return std::nullopt;
     }
@@ -403,21 +401,16 @@ BOOL CALLBACK Initialize(PINIT_ONCE, PVOID, PVOID*) {
     const auto contract = ContractFor(CurrentProfile().title);
     if (!image || !contract ||
         !Supports(Capability::HighFpsFacialTiming)) {
-        LogWarning("High-FPS animation fix disabled: unsupported executable image");
         return TRUE;
     }
 
     const auto prefix = ValidatedPrefix(*image, *contract);
     if (!prefix) {
-        LogWarning("High-FPS animation fix disabled: %s facial update contract mismatch",
-            contract->title);
         return TRUE;
     }
 
     const auto updateRange = image->At(contract->updateRva, prefix->size());
     if (!updateRange) {
-        LogWarning("High-FPS animation fix disabled: %s facial RVA outside image",
-            contract->title);
         return TRUE;
     }
     std::byte* address = const_cast<std::byte*>(updateRange->data());
@@ -432,8 +425,6 @@ BOOL CALLBACK Initialize(PINIT_ONCE, PVOID, PVOID*) {
                           reinterpret_cast<void*>(&FacialUpdateHook),
                           *prefix,
                           reinterpret_cast<void**>(&g_originalUpdate))) {
-        LogWarning("High-FPS animation fix disabled: %s facial update detour failed",
-            contract->title);
         return TRUE;
     }
 
@@ -455,8 +446,7 @@ void Pump() {
     bool enabled = false;
     if (settings.highFpsCorrectness &&
         CurrentProfile().title == Title::LightningReturns) {
-        // LR facial correction is independent of NovaFix's presentation and
-        // limiter settings. Drive it only from the measured render interval.
+        // LR facial morphs are tuned for 60 Hz; drive from measured frame time.
         enabled = ShouldEnableCorrection(
             performance::CurrentFrameMilliseconds(), 0u);
     } else if (settings.highFpsCorrectness &&

@@ -57,10 +57,6 @@ constexpr std::array<const char*, static_cast<std::size_t>(Point::Count)>
         "lr.prompts.platform-query-total",
         "lr.schemata.navigate-total",
         "lr.schemata.navigate-original",
-        "lr.schemata.confirm-total",
-        "lr.schemata.confirm-original",
-        "lr.schemata.update-total",
-        "lr.schemata.update-original",
     }};
 
 constexpr std::size_t kBuiltinPointCount =

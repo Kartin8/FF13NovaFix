@@ -47,10 +47,6 @@ enum class Point : std::uint8_t {
     LrPlatformQueryOwn,
     LrSchemataNavigateOwn,
     LrSchemataNavigateOriginal,
-    LrSchemataConfirmOwn,
-    LrSchemataConfirmOriginal,
-    LrSchemataUpdateOwn,
-    LrSchemataUpdateOriginal,
     Count,
 };
 

@@ -70,11 +70,7 @@ bool g_currentPsPatched = false;
 bool g_syncingStage = false;
 
 ShaderEntry g_shaderMap[kShaderMapCapacity]{};
-UINT g_patchedShaderCount = 0u;
-UINT g_expandedShaderCount = 0u;
 UINT g_patchFailCount = 0u;
-UINT g_ctabSeenCount = 0u;
-UINT g_shadowCtabSeenCount = 0u;
 UINT g_maxPs30Slots = 0u;
 
 void UpdateActiveFast() noexcept {
@@ -233,10 +229,6 @@ HRESULT STDMETHODCALLTYPE CreateTextureHook(
                     };
                     UpdateActiveFast();
                     ReleaseSRWLockExclusive(&g_lock);
-                    LogDebug("FF13 hardware shadow PCF: paired %ux%u R32F=%p -> D24X8=%p (dev=%p)",
-                             width, height, static_cast<const void*>(*texture),
-                             static_cast<const void*>(hwTex),
-                             static_cast<const void*>(self));
                 } else {
                     ReleaseSRWLockExclusive(&g_lock);
                     hwSurf->Release();
@@ -383,9 +375,6 @@ void InstallDeviceHooks(IDirect3DDevice9* device) {
     if (newlyRegistered) {
         InterlockedExchange(&g_installed, 1);
         UpdateActiveFast();
-        LogDebug("FF13 hardware shadow PCF (experimental): hooks installed on table=%p (dev=%p ps30Slots=%u)",
-                 static_cast<const void*>(table),
-                 static_cast<const void*>(device), g_maxPs30Slots);
     }
 }
 
@@ -467,8 +456,6 @@ void OnCreatePixelShader(IDirect3DDevice9* device, const DWORD* bytecode,
     const UINT patchedLen = PatchShadowReceiverBytecode(
         bytecode, ActiveShadowWidth(), g_maxPs30Slots, patched,
         static_cast<UINT>(sizeof(patched) / sizeof(patched[0])), stats);
-    if (stats.sawCtab) ++g_ctabSeenCount;
-    if (stats.sawShadowCtab) ++g_shadowCtabSeenCount;
     if (patchedLen == 0u) return;
 
     IDirect3DPixelShader9* hwPcfPs = nullptr;
@@ -476,15 +463,7 @@ void OnCreatePixelShader(IDirect3DDevice9* device, const DWORD* bytecode,
     if (SUCCEEDED(hr) && hwPcfPs) {
         AcquireSRWLockExclusive(&g_lock);
         StoreShaderVariant(origShader, hwPcfPs);
-        ++g_patchedShaderCount;
-        if (stats.expanded16Tap) ++g_expandedShaderCount;
-        const UINT count = g_patchedShaderCount;
-        const UINT expCount = g_expandedShaderCount;
         ReleaseSRWLockExclusive(&g_lock);
-        if (count == 1u || (count % 100u) == 0u) {
-            Log("FF13 hardware shadow PCF: patched %u receiver pixel shaders (16tap=%u ctab=%u shadowCtab=%u)",
-                count, expCount, g_ctabSeenCount, g_shadowCtabSeenCount);
-        }
     } else {
         AcquireSRWLockExclusive(&g_lock);
         ++g_patchFailCount;

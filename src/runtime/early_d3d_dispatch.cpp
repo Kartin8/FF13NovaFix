@@ -1,7 +1,6 @@
 #include "runtime/early_d3d_dispatch.h"
 
 #include "patch/iat_hook.h"
-#include "diagnostics/log.h"
 #include "common/module_path.h"
 #include "compat/addons/addon_loader.h"
 #include "patch/memory_access.h"
@@ -64,10 +63,6 @@ FARPROC WINAPI GetProcAddressHook(HMODULE module, LPCSTR name) {
     g_forwardingToOuterLayer = true;
     FARPROC result = reinterpret_cast<GetProcAddressFn>(outer)(module, name);
     g_forwardingToOuterLayer = false;
-
-    const std::wstring owner = path::ModuleFile(path::ModuleForAddress(outer));
-    Log("D3D factory call forwarded to add-on: export=%s owner=%ls result=%p",
-        name, owner.empty() ? L"<unknown>" : owner.c_str(), result);
     return result;
 }
 

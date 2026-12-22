@@ -3,7 +3,6 @@
 #include "game/shared/timing/cutscene_terminal_frame.h"
 
 #include "diagnostics/hook_profiler.h"
-#include "diagnostics/log.h"
 #include "game/core/image_view.h"
 #include "patch/detour32.h"
 #include "performance/frame_metrics.h"
@@ -724,14 +723,12 @@ bool ValidateContract(const Contract& contract) {
 
 bool Install(const Contract& contract) {
     if (!ValidateContract(contract)) {
-        LogWarning("Cutscene terminal-frame fix disabled: invalid contract");
         return false;
     }
 
     const HMODULE executable = GetModuleHandleW(nullptr);
     const auto image = ImageView::FromModule(executable);
     if (!image) {
-        LogWarning("Cutscene terminal-frame fix unavailable: main image missing");
         return false;
     }
 
@@ -741,16 +738,12 @@ bool Install(const Contract& contract) {
         const auto referenceStep = image->Address32(
             g_contract.liveReferenceStepRva, sizeof(std::int32_t));
         if (!referenceStep) {
-            LogWarning(
-                "Cutscene terminal-frame fix unavailable: cut clock rejected");
             return false;
         }
         g_liveReferenceStep = reinterpret_cast<const std::int32_t*>(
             static_cast<std::uintptr_t>(*referenceStep));
     }
     if (!ValidateRuntimeVtables(*image)) {
-        LogWarning(
-            "Cutscene terminal-frame fix unavailable: vtable contract rejected");
         return false;
     }
 
@@ -761,8 +754,6 @@ bool Install(const Contract& contract) {
         endpointInstalled && InstallBlendHooks(*image);
     if (!blendGuardsInstalled) {
         if (coreInstalled) RevertCoreHooks();
-        LogWarning(
-            "Cutscene terminal-frame fix disabled: contract/install failure");
         return false;
     }
 

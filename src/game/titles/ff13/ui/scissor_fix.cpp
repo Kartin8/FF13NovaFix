@@ -1,6 +1,5 @@
 #include "game/titles/ff13/ui/scissor_fix.h"
 
-#include "diagnostics/log.h"
 #include "game/core/game_profile.h"
 #include "game/core/image_view.h"
 #include "game/titles/ff13/camera/aspect_ratio.h"
@@ -53,7 +52,6 @@ thread_local unsigned g_bypassDepth = 0;
 BOOL CALLBACK Initialize(PINIT_ONCE, PVOID, PVOID*) {
     const auto image = ImageView::FromModule(GetModuleHandleW(nullptr));
     if (!image || !Supports(Capability::HighResolutionScissor)) {
-        LogWarning("High-resolution UI clipping fix disabled: unsupported executable image");
         return TRUE;
     }
 
@@ -66,8 +64,6 @@ BOOL CALLBACK Initialize(PINIT_ONCE, PVOID, PVOID*) {
         const auto siteRange = image->At(site.rva, site.expected.size());
         if (!siteRange) {
             g_transaction.reset();
-            LogWarning("High-resolution UI clipping fix disabled: patch RVA 0x%X is out of range",
-                site.rva);
             return TRUE;
         }
         std::array<std::byte, 7> nops{};
@@ -75,8 +71,6 @@ BOOL CALLBACK Initialize(PINIT_ONCE, PVOID, PVOID*) {
         if (!g_transaction->Add(site.rva, std::as_bytes(site.expected),
                                 std::span<const std::byte>(nops.data(), site.expected.size()))) {
             g_transaction.reset();
-            LogWarning("High-resolution UI clipping fix disabled: invalid patch at RVA 0x%X",
-                site.rva);
             return TRUE;
         }
     }
@@ -111,8 +105,6 @@ void Pump() {
             g_active.store(true, std::memory_order_release);
         } else {
             g_supported = false;
-            LogWarning("High-resolution UI clipping fix disabled: patch status=%s",
-                patch::ApplyStatusName(status));
         }
     } else if (!desired && g_transaction->IsApplied()) {
         if (g_transaction->Revert()) {

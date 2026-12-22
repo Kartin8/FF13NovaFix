@@ -78,8 +78,6 @@ bool ScheduleCurrentProcessRestart(HWND gameWindow) {
     if (!DuplicateHandle(GetCurrentProcess(), GetCurrentProcess(),
                          GetCurrentProcess(), &inheritableParent,
                          SYNCHRONIZE | PROCESS_TERMINATE, TRUE, 0)) {
-        LogError("Could not duplicate parent process handle for restart: error=%lu",
-                 GetLastError());
         return false;
     }
 
@@ -134,12 +132,8 @@ bool ScheduleCurrentProcessRestart(HWND gameWindow) {
     }
     CloseHandle(process.hThread);
     CloseHandle(process.hProcess);
-    Log("Restart helper scheduled: process=%lu", GetCurrentProcessId());
-    const game::shutdown::RequestResult shutdown =
-        game::shutdown::RequestApplicationShutdown();
-    if (shutdown != game::shutdown::RequestResult::Requested) {
-        LogWarning("Native shutdown unavailable: reason=%s fallback=WM_CLOSE",
-            game::shutdown::RequestResultName(shutdown));
+    if (game::shutdown::RequestApplicationShutdown() !=
+        game::shutdown::RequestResult::Requested) {
         if (gameWindow && IsWindow(gameWindow)) PostMessageW(gameWindow, WM_CLOSE, 0, 0);
     }
     return true;

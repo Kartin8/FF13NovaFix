@@ -1,10 +1,8 @@
 #include "game/titles/ff13/timing/frame_pacing_runtime.h"
 
-#include "diagnostics/log.h"
 #include "game/core/game_profile.h"
 #include "game/core/image_view.h"
 #include "game/shared/timing/frame_pacing.h"
-#include "patch/memory_access.h"
 #include "patch/transaction.h"
 
 #include <windows.h>
@@ -32,7 +30,6 @@ constexpr std::array<std::uint8_t, 5> kNops{
 INIT_ONCE g_initializeOnce = INIT_ONCE_STATIC_INIT;
 std::atomic_bool g_supported{};
 float** g_frameStatePointer{};
-float* g_frameState{};
 std::unique_ptr<patch::Transaction> g_setterPatch;
 
 void WriteFloat(float* address, float value) {
@@ -61,7 +58,6 @@ BOOL CALLBACK InitializeImpl(PINIT_ONCE, PVOID, PVOID*) {
     const auto image = ImageView::FromModule(GetModuleHandleW(nullptr));
     if (CurrentProfile().title != Title::FinalFantasyXIII || !image ||
         !Supports(Capability::FramePacing)) {
-        LogWarning("Frame pacing fix disabled: unsupported executable or no title contract");
         return TRUE;
     }
 
@@ -71,14 +67,12 @@ BOOL CALLBACK InitializeImpl(PINIT_ONCE, PVOID, PVOID*) {
     if (!setterRange || !statePointerRange ||
         std::memcmp(setterRange->data(), kSetterBytes.data(),
                     kSetterBytes.size()) != 0) {
-        LogWarning("Frame pacing fix disabled: XIII executable contract mismatch");
         return TRUE;
     }
 
     std::byte* const setter =
         const_cast<std::byte*>(setterRange->data());
     if (!InstallSetterPatch(setter)) {
-        LogWarning("Frame pacing fix disabled: XIII setter ownership failed");
         return TRUE;
     }
 
@@ -94,20 +88,17 @@ bool Activate() {
         return false;
     }
     float* state = *g_frameStatePointer;
-    if (!patch::memory::IsWritable(state, sizeof(float) * 2u)) return false;
+    if (!state) return false;
 
     if (g_setterPatch && !g_setterPatch->IsApplied()) {
         const patch::ApplyStatus status = g_setterPatch->Apply();
         if (status != patch::ApplyStatus::Applied &&
             status != patch::ApplyStatus::AlreadyApplied) {
-            LogWarning("Frame pacing fix disabled: setter patch status=%s",
-                patch::ApplyStatusName(status));
             g_supported.store(false, std::memory_order_release);
             return false;
         }
     }
 
-    g_frameState = state;
     WriteFloat(state, kDisabledGamePacer);
     WriteFloat(state + 1, kDisabledGamePacer);
     frame_pacing::state::ownershipActive.store(
@@ -132,26 +123,18 @@ void Pump() {
         return;
     }
 
-    float* replacement = g_frameStatePointer
-        ? *g_frameStatePointer : nullptr;
-    if (replacement != g_frameState) {
-        if (!patch::memory::IsWritable(
-                replacement, sizeof(float) * 2u)) {
-            g_frameState = nullptr;
-            frame_pacing::state::ownershipActive.store(
-                false, std::memory_order_release);
-            Log("Smooth frame pacing is waiting for a recreated game timing object");
-            return;
-        }
-        g_frameState = replacement;
-        Log("Smooth frame pacing rebound to a recreated game timing object");
+    float* const state = g_frameStatePointer ? *g_frameStatePointer : nullptr;
+    if (!state) {
+        frame_pacing::state::ownershipActive.store(
+            false, std::memory_order_release);
+        return;
     }
 
-    if (!SameFloat(g_frameState[0], kDisabledGamePacer)) {
-        WriteFloat(g_frameState, kDisabledGamePacer);
+    if (!SameFloat(state[0], kDisabledGamePacer)) {
+        WriteFloat(state, kDisabledGamePacer);
     }
-    if (!SameFloat(g_frameState[1], kDisabledGamePacer)) {
-        WriteFloat(g_frameState + 1, kDisabledGamePacer);
+    if (!SameFloat(state[1], kDisabledGamePacer)) {
+        WriteFloat(state + 1, kDisabledGamePacer);
     }
 }
 

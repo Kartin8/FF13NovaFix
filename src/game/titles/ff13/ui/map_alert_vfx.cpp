@@ -1,6 +1,5 @@
 #include "game/titles/ff13/ui/map_alert_vfx.h"
 
-#include "diagnostics/log.h"
 #include "display/aspect_ratio.h"
 #include "game/core/image_view.h"
 #include "game/shared/ui/map_alert_transform.h"
@@ -123,19 +122,13 @@ void Install(const ImageView& image) {
                     kViewportPrefix.size()) != 0 ||
         !expected || !replacement ||
         !patch.Add(kCreateCallRva, *expected, *replacement)) {
-        LogWarning("XIII map-alert VFX layout unavailable: call contract mismatch");
         return;
     }
     g_create = reinterpret_cast<CreateFn>(creator);
     g_position = reinterpret_cast<PositionFn>(positionFn);
     g_width = reinterpret_cast<ViewportExtentFn>(widthFn);
     g_height = reinterpret_cast<ViewportExtentFn>(heightFn);
-    const auto status = patch.Apply();
-    if (status != patch::ApplyStatus::Applied &&
-        status != patch::ApplyStatus::AlreadyApplied) {
-        LogWarning("XIII map-alert VFX layout unavailable: status=%s",
-                   patch::ApplyStatusName(status));
-    }
+    (void)patch.Apply();
 }
 
 } // namespace novafix::game::ff13_ui::map_alert_vfx

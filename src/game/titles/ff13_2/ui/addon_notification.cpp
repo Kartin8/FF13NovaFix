@@ -6,7 +6,6 @@
 #include "game/core/image_view.h"
 #include "game/shared/ui/startup_module_notification.h"
 #include "patch/detour32.h"
-#include "patch/memory_access.h"
 
 #include <windows.h>
 #include <intrin.h>
@@ -96,19 +95,14 @@ void* OpenMessage(const char* message, std::uint32_t mode,
     if (!message || !*message) return nullptr;
     void* product{};
     if (showAcknowledgeButton) {
-        auto** const manager = At<void**>(kGuiManagerGlobalRva);
-        if (!patch::memory::IsReadable(manager, sizeof(*manager)) ||
-            !*manager) {
-            return nullptr;
-        }
+        void* const manager = *At<void**>(kGuiManagerGlobalRva);
+        if (!manager) return nullptr;
         const int productId = At<ChoiceFactoryFn>(kChoiceFactoryRva)(
-            *manager, 0, 400, 0, 0, message, 1, 0.0f,
+            manager, 0, 400, 0, 0, message, 1, 0.0f,
             0, 0, 1, 1, 0);
         void* const wrapper = At<ProductLookupFn>(kProductLookupRva)(
-            *manager, productId, 1);
-        if (!wrapper || !patch::memory::IsReadable(wrapper, sizeof(void*))) {
-            return nullptr;
-        }
+            manager, productId, 1);
+        if (!wrapper) return nullptr;
         void** const wrapperVtable = *static_cast<void***>(wrapper);
         if (!wrapperVtable || !wrapperVtable[1]) return nullptr;
         using GetProductFn = void* (__thiscall*)(void*);
@@ -117,15 +111,9 @@ void* OpenMessage(const char* message, std::uint32_t mode,
         product = At<CreateFn>(kOpenRawMessageRva)(
             const_cast<char*>(message));
     }
-    if (!product || !patch::memory::IsReadable(product, sizeof(void*))) {
-        return nullptr;
-    }
+    if (!product) return nullptr;
     void** vtable = *static_cast<void***>(product);
-    if (!vtable ||
-        !patch::memory::IsReadable(vtable, 96u * sizeof(void*)) ||
-        !vtable[95]) {
-        return nullptr;
-    }
+    if (!vtable || !vtable[95]) return nullptr;
     const bool timed =
         mode == NOVAFIX_PLUGIN_NATIVE_NOTIFICATION_TIMED;
     At<AlignFn>(kMessageAlignRva)(
@@ -155,9 +143,6 @@ void* OpenPluginNativeMessage(
     bool reportFailure) {
     std::vector<char> native;
     if (!startup_module_notification::NativeText(message, native)) {
-        if (reportFailure) {
-            LogWarning("XIII-2 add-on native notification conversion failed");
-        }
         return nullptr;
     }
     const bool acknowledge =
@@ -177,24 +162,16 @@ void* OpenPluginNativeMessage(
 }
 
 bool ClosePluginNativeMessage(void* product) {
-    if (!product || !patch::memory::IsReadable(product, sizeof(void*))) {
-        return false;
-    }
+    if (!product) return false;
     void** const vtable = *static_cast<void***>(product);
-    if (!vtable ||
-        !patch::memory::IsReadable(vtable, 97u * sizeof(void*)) ||
-        !vtable[96]) {
-        return false;
-    }
+    if (!vtable || !vtable[96]) return false;
     using CloseFn = int (__thiscall*)(void*, int);
     reinterpret_cast<CloseFn>(vtable[96])(product, 0);
     return true;
 }
 
 bool FocusPluginNativeMessage(void* product) {
-    if (!product || !patch::memory::IsReadable(product, 132u)) {
-        return false;
-    }
+    if (!product) return false;
     const auto* const selection = reinterpret_cast<const std::int32_t*>(
         static_cast<const std::byte*>(product) + 128u);
     if (*selection >= 0) return true;
@@ -263,7 +240,6 @@ void __fastcall BattleLoadHook(void* battleLoader, void*, int mode) {
         startup_module_notification::Clear();
         g_startupBarrierActive.store(false, std::memory_order_release);
         g_dialogOpen.store(false, std::memory_order_release);
-        LogWarning("XIII-2 Xbox-equivalent startup message could not be opened: continuing without persisting the notification signature");
     }
 
     if (g_originalBattleLoad) g_originalBattleLoad(battleLoader, mode);
@@ -318,7 +294,7 @@ bool Install(const ImageView& image) {
         kMessageCloseRva, kMessageClosePrefix.size());
     if (!startupBattleLoad || !completion || !messageClose) return false;
 
-    // Wait for CEG to expose GameMain; install both hooks together on retry
+    // Wait for CEG to expose GameMain; install all three hooks together on retry
     if (std::memcmp(startupBattleLoad->data(),
                     startupBattleLoadPrefix.data(),
                     startupBattleLoadPrefix.size()) != 0) {

@@ -1,6 +1,5 @@
 #include "game/titles/ff13_2/ui/main_menu_frame.h"
 
-#include "diagnostics/log.h"
 #include "display/aspect_ratio.h"
 #include "game/core/game_profile.h"
 #include "game/core/image_view.h"
@@ -610,7 +609,6 @@ BOOL CALLBACK InitializeOnce(PINIT_ONCE, PVOID, PVOID*) {
         !MatchesContract(*image, kGuiListUpdateRva, kGuiListUpdatePrefix) ||
         !MatchesContract(*image, kInventoryConstructRva,
                          kInventoryConstructPrefix)) {
-        LogWarning("XIII-2 main-menu wide layout disabled: executable contract mismatch");
         return TRUE;
     }
     g_imageBase = reinterpret_cast<std::uintptr_t>(image->Bytes().data());
@@ -637,7 +635,6 @@ BOOL CALLBACK InitializeOnce(PINIT_ONCE, PVOID, PVOID*) {
         g_inventoryConstructDetour.RevertAndClear(g_originalInventoryConstruct);
         g_listUpdateDetour.RevertAndClear(g_originalListUpdate);
         g_drawDetour.RevertAndClear(g_originalDraw);
-        LogWarning("XIII-2 main-menu wide layout disabled: detour installation failed");
         return TRUE;
     }
 

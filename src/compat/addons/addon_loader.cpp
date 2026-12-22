@@ -246,7 +246,6 @@ BOOL CALLBACK LoadAll(PINIT_ONCE, PVOID, PVOID*) {
     const std::wstring ownPath = path::ModuleFile(ownModule);
     const std::wstring directory = path::Directory(ownPath);
     if (directory.empty()) {
-        LogWarning("Add-on loader disabled: NovaFix directory unavailable");
         return TRUE;
     }
 
@@ -273,8 +272,6 @@ BOOL CALLBACK LoadAll(PINIT_ONCE, PVOID, PVOID*) {
         !CreateDirectoryW(primaryDirectory.c_str(), nullptr)) {
         const DWORD error = GetLastError();
         if (error != ERROR_ALREADY_EXISTS) {
-            LogWarning("Add-on directory creation failed: path=%ls error=%lu",
-                primaryDirectory.c_str(), error);
             return TRUE;
         }
     }

@@ -1,7 +1,5 @@
 #include "input/xinput_backend.h"
 
-#include "diagnostics/log.h"
-
 #include <windows.h>
 #include <xinput.h>
 
@@ -35,12 +33,10 @@ BOOL CALLBACK Initialize(PINIT_ONCE, PVOID, PVOID*) {
             g_module = module;
             g_getState = getState;
             g_setState = setState;
-            Log("XInput backend: library=%ls", library);
             return TRUE;
         }
         FreeLibrary(module);
     }
-    Log("XInput backend unavailable");
     return TRUE;
 }
 

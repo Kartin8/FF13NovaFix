@@ -1,6 +1,5 @@
 #include "game/shared/controllers/controller_hotplug.h"
 
-#include "diagnostics/log.h"
 #include "game/core/game_profile.h"
 #include "game/shared/controllers/controller_hotplug_backend.h"
 #include "settings/performance_settings.h"
@@ -26,7 +25,6 @@ void MaintainSettingState() {
 
 BOOL CALLBACK Initialize(PINIT_ONCE, PVOID, PVOID*) {
     if (!Supports(Capability::ControllerHotplug) || !backend::Initialize()) {
-        LogWarning("Smart controller hotplug disabled: unsupported native backend");
         return TRUE;
     }
 

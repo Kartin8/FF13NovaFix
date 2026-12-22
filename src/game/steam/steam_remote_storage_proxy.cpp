@@ -101,12 +101,8 @@ bool ReadLocalMeta(const char* name, std::int32_t* outSize,
     return true;
 }
 
-// Synchronous, main-thread ISteamRemoteStorage proxy for FF13-2.
-// Vanilla FF13-2 stores saves in %LOCALAPPDATA%\SquareEnix\FinalFantasyXIII-2\save
-// when Steam Cloud is Off, and in Steam userdata\<id>\292140\remote when On,
-// with zero sync between the two. Keeping local %LOCALAPPDATA% authoritative
-// and mirroring writes synchronously to ISteamRemoteStorage ensures both modes
-// always see the same saves without background threads or Steamworks races.
+// keep local %LOCALAPPDATA% saves as source of truth and mirror writes
+// to Steam Cloud on the main thread so turning cloud on/off sees the same saves
 class Proxy final : public Interface {
 public:
     void SetRemote(Interface* remote) {

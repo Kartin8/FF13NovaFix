@@ -1,6 +1,5 @@
 #include "game/titles/ff13/timing/step_counter_correction.h"
 
-#include "diagnostics/log.h"
 #include "game/core/game_profile.h"
 #include "game/core/image_view.h"
 #include "patch/transaction.h"
@@ -67,7 +66,6 @@ BOOL CALLBACK InitializeOnce(PINIT_ONCE, PVOID, PVOID*) {
     const auto vanillaConst = image->At(kVanillaConstRva, sizeof(float));
     const auto frameMgr = image->At(kFrameManagerGlobalRva, sizeof(FrameManager*));
     if (!block || !vanillaConst || !frameMgr) {
-        LogWarning("XIII step counter fix disabled: executable contract mismatch");
         return TRUE;
     }
 
@@ -82,7 +80,6 @@ BOOL CALLBACK InitializeOnce(PINIT_ONCE, PVOID, PVOID*) {
            kSuffixBytes, sizeof(kSuffixBytes));
     if (nativeThreshold != kVanillaThresholdSq ||
         memcmp(block->data(), expectedBlock, sizeof(expectedBlock)) != 0) {
-        LogWarning("XIII step counter fix disabled: executable contract mismatch");
         return TRUE;
     }
 
@@ -105,15 +102,12 @@ BOOL CALLBACK InitializeOnce(PINIT_ONCE, PVOID, PVOID*) {
                  sizeof(expectedDispBytes)},
                 {reinterpret_cast<const ImageByte*>(replacementDispBytes),
                  sizeof(replacementDispBytes)})) {
-        LogWarning("XIII step counter fix disabled: transaction build failed");
         return TRUE;
     }
 
     const patch::ApplyStatus status = tx.Apply();
     if (status != patch::ApplyStatus::Applied &&
         status != patch::ApplyStatus::AlreadyApplied) {
-        LogWarning("XIII step counter fix disabled: patch status=%s",
-                   patch::ApplyStatusName(status));
         return TRUE;
     }
 

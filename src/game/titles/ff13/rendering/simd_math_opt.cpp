@@ -1,6 +1,5 @@
 #include "game/titles/ff13/rendering/simd_math_opt.h"
 
-#include "diagnostics/log.h"
 #include "game/core/game_profile.h"
 #include "game/core/image_view.h"
 #include "game/shared/rendering/simd_math_helpers.h"
@@ -206,51 +205,37 @@ BOOL CALLBACK Initialize(PINIT_ONCE, PVOID, PVOID*) {
 
     const uint32_t expectedCookie = static_cast<uint32_t>(base + kSecurityCookieRva);
 
-    unsigned installed = 0u;
-    if (InstallCookieGuardedHook(
-            *image, g_mat4MulVec4UnalignedDetour, "ff13-simd:mat4-mul-vec4-unaligned",
-            kMat4MulVec4UnalignedRva,
-            reinterpret_cast<void*>(&simd_math::Mat4MulVec4Hook),
-            kMat4MulVec4UnalignedPrefix, expectedCookie)) {
-        ++installed;
-    }
-    if (InstallCookieGuardedHook(
-            *image, g_mat4MulVec4Detour, "ff13-simd:mat4-mul-vec4",
-            kMat4MulVec4Rva,
-            reinterpret_cast<void*>(&simd_math::Mat4MulVec4Hook),
-            kMat4MulVec4Prefix, expectedCookie)) {
-        ++installed;
-    }
-    if (InstallCookieGuardedHook(
-            *image, g_mat4MulMat4Detour, "ff13-simd:mat4-mul-mat4",
-            kMat4MulMat4Rva,
-            reinterpret_cast<void*>(&simd_math::Mat4MulMat4Hook),
-            kMat4MulMat4Prefix, expectedCookie)) {
-        ++installed;
-    }
-    if (InstallCookieGuardedHook(
-            *image, g_mat3MulVec3Detour, "ff13-simd:mat3-mul-vec3",
-            kMat3MulVec3Rva,
-            reinterpret_cast<void*>(&Mat3MulVec3Hook),
-            kMat3MulVec3Prefix, expectedCookie)) {
-        ++installed;
-    }
-    if (InstallCookieGuardedHook(
-            *image, g_vec4DotDetour, "ff13-simd:vec4-dot",
-            kVec4DotRva,
-            reinterpret_cast<void*>(&Vec4DotHook),
-            kVec4DotPrefix, expectedCookie)) {
-        ++installed;
-    }
-    if (InstallCookieGuardedHook(
-            *image, g_testAabbOccludedDetour, "ff13-simd:occlusion-aabb",
-            kTestAabbOccludedRva,
-            reinterpret_cast<void*>(&TestAabbOccludedHook),
-            kTestAabbOccludedPrefix, expectedCookie)) {
-        ++installed;
-    }
+    (void)InstallCookieGuardedHook(
+        *image, g_mat4MulVec4UnalignedDetour, "ff13-simd:mat4-mul-vec4-unaligned",
+        kMat4MulVec4UnalignedRva,
+        reinterpret_cast<void*>(&simd_math::Mat4MulVec4Hook),
+        kMat4MulVec4UnalignedPrefix, expectedCookie);
+    (void)InstallCookieGuardedHook(
+        *image, g_mat4MulVec4Detour, "ff13-simd:mat4-mul-vec4",
+        kMat4MulVec4Rva,
+        reinterpret_cast<void*>(&simd_math::Mat4MulVec4Hook),
+        kMat4MulVec4Prefix, expectedCookie);
+    (void)InstallCookieGuardedHook(
+        *image, g_mat4MulMat4Detour, "ff13-simd:mat4-mul-mat4",
+        kMat4MulMat4Rva,
+        reinterpret_cast<void*>(&simd_math::Mat4MulMat4Hook),
+        kMat4MulMat4Prefix, expectedCookie);
+    (void)InstallCookieGuardedHook(
+        *image, g_mat3MulVec3Detour, "ff13-simd:mat3-mul-vec3",
+        kMat3MulVec3Rva,
+        reinterpret_cast<void*>(&Mat3MulVec3Hook),
+        kMat3MulVec3Prefix, expectedCookie);
+    (void)InstallCookieGuardedHook(
+        *image, g_vec4DotDetour, "ff13-simd:vec4-dot",
+        kVec4DotRva,
+        reinterpret_cast<void*>(&Vec4DotHook),
+        kVec4DotPrefix, expectedCookie);
+    (void)InstallCookieGuardedHook(
+        *image, g_testAabbOccludedDetour, "ff13-simd:occlusion-aabb",
+        kTestAabbOccludedRva,
+        reinterpret_cast<void*>(&TestAabbOccludedHook),
+        kTestAabbOccludedPrefix, expectedCookie);
 
-    Log("XIII SSE2/CPU hot-path optimization installed: %u/6 hooks", installed);
     return TRUE;
 }
 
@@ -259,6 +244,7 @@ BOOL CALLBACK Initialize(PINIT_ONCE, PVOID, PVOID*) {
 bool Initialize() {
     InitOnceExecuteOnce(&g_initOnce, &Initialize, nullptr, nullptr);
     return g_mat4MulVec4Detour.IsInstalled() ||
+           g_mat4MulVec4UnalignedDetour.IsInstalled() ||
            g_mat4MulMat4Detour.IsInstalled() ||
            g_mat3MulVec3Detour.IsInstalled() ||
            g_vec4DotDetour.IsInstalled() ||

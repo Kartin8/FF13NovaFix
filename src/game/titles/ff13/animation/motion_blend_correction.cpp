@@ -1,7 +1,6 @@
 #include "game/titles/ff13/animation/motion_blend_correction.h"
 
 #include "diagnostics/hook_profiler.h"
-#include "diagnostics/log.h"
 #include "game/core/game_profile.h"
 #include "game/core/image_view.h"
 #include "patch/detour32.h"
@@ -214,7 +213,6 @@ BOOL CALLBACK Initialize(PINIT_ONCE, PVOID, PVOID*) {
 
     const auto image = ImageView::FromModule(GetModuleHandleW(nullptr));
     if (!image) {
-        LogWarning("XIII motion blend correction disabled: main image unavailable");
         return TRUE;
     }
 
@@ -230,9 +228,6 @@ BOOL CALLBACK Initialize(PINIT_ONCE, PVOID, PVOID*) {
                     kEffectiveJointWeightPrefix.data(),
                     kEffectiveJointWeightPrefix.size()) == 0;
     if (!activationMatches || !effectiveWeightMatches) {
-        LogWarning("XIII motion blend correction disabled: contract mismatch "
-            "activation=%d weight=%d", activationMatches,
-            effectiveWeightMatches);
         return TRUE;
     }
 
@@ -255,7 +250,6 @@ BOOL CALLBACK Initialize(PINIT_ONCE, PVOID, PVOID*) {
                 g_originalLayerActivation);
         }
         g_originalEffectiveJointWeight = nullptr;
-        LogWarning("XIII motion blend correction disabled: hook installation failed");
         return TRUE;
     }
     return TRUE;

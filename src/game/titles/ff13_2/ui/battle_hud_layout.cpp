@@ -1,6 +1,5 @@
 #include "game/titles/ff13_2/ui/battle_hud_layout.h"
 
-#include "diagnostics/log.h"
 #include "display/aspect_ratio.h"
 #include "game/core/game_profile.h"
 #include "game/core/image_view.h"
@@ -191,7 +190,6 @@ static BOOL CALLBACK InitializeOnce(PINIT_ONCE, PVOID, PVOID*) {
         !SigMatches(*image, kProductUpdateRva, kSig_ProductUpdate) ||
         !SigMatches(*image, kNodeTransformRva, kSig_NodeTransform) ||
         !SigMatches(*image, kCursorTargetRva,  kSig_CursorTarget)) {
-        LogWarning("XIII-2 battle HUD layout disabled: executable contract mismatch");
         return TRUE;
     }
 
@@ -217,7 +215,6 @@ static BOOL CALLBACK InitializeOnce(PINIT_ONCE, PVOID, PVOID*) {
         g_cursorDetour.RevertAndClear(oCursorTarget);
         g_nodeDetour.RevertAndClear(oNodeTransform);
         g_productDetour.RevertAndClear(oProductUpdate);
-        LogWarning("XIII-2 battle HUD layout disabled: detour installation failed");
     }
     return TRUE;
 }

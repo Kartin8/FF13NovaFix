@@ -2,7 +2,6 @@
 #include "compat/addons/native_notification_text.h"
 
 #include "common/guarded_call.h"
-#include "diagnostics/log.h"
 #include "input/xinput_backend.h"
 
 #include <windows.h>
@@ -246,7 +245,6 @@ void ExecuteCloseAction(const Backend& backend, void* product) {
         g_active.closeRequested = false;
         g_acknowledgementReleasePending = false;
     }
-    LogWarning("Add-on notification close failed");
 }
 
 void ExecuteFocusAction(const Backend& backend, void* product) {

@@ -18,7 +18,6 @@ constexpr BYTE kMethodPrefix15[15] = {
 constexpr BYTE kBarrierSleepCall[5] = {0xE8, 0x65, 0xDD, 0x35, 0x00};
 
 constexpr fair_mutex::TitleContract kContract{
-    "LR",
     "lr-fast-mutex:create",
     "lr-fast-mutex:destroy",
     "lr-fast-mutex:lock-ret1",

@@ -1,7 +1,6 @@
 #include "game/titles/ff13_2/rendering/stream_binding_opt.h"
 
 #include "d3d9/device/redundant_state_filter.h"
-#include "diagnostics/log.h"
 #include "game/core/game_profile.h"
 #include "game/core/image_view.h"
 #include "patch/detour32.h"
@@ -15,7 +14,6 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
-#include <memory>
 #include <span>
 
 namespace novafix::game::xiii2_stream_binding_opt {
@@ -367,9 +365,52 @@ WrappedTextureCache g_wrappedTexCache{};
 volatile LONG g_directRawTex0 = 0;
 volatile LONG g_directRawTex1 = 0;
 
+__forceinline bool IsDirectRawBypass(const void* rawTex) noexcept {
+    if (!rawTex) return false;
+    const uintptr_t rawAddr = reinterpret_cast<uintptr_t>(rawTex);
+    const uintptr_t bypass0 =
+        static_cast<uintptr_t>(static_cast<uint32_t>(ReadAcquire(&g_directRawTex0)));
+    const uintptr_t bypass1 =
+        static_cast<uintptr_t>(static_cast<uint32_t>(ReadAcquire(&g_directRawTex1)));
+    return rawAddr == bypass0 || rawAddr == bypass1;
+}
+
+__forceinline void RecordWrapperTextureShadow(DWORD stage,
+                                              void* wrappedTex) noexcept {
+    if (stage < 16u) {
+        g_wrapperTextures[stage] = wrappedTex;
+        *g_wrapperStateFlags |= 1u;
+    } else if (stage >= 0x101u && stage < 0x105u) {
+        g_wrapperVtxTextures[stage - 0x101u] = wrappedTex;
+        *g_wrapperStateFlags |= 2u;
+    }
+}
+
 HRESULT STDMETHODCALLTYPE DeviceProxySetTextureHook(
     BYTE* proxyDevice, DWORD stage, void* wrappedTex) {
     if (!d3d9::redundant_state_filter::IsEnabledFast()) {
+        if (wrappedTex && proxyDevice &&
+            (ReadAcquire(&g_directRawTex0) != 0 ||
+             ReadAcquire(&g_directRawTex1) != 0)) {
+            IDirect3DDevice9* const realDev =
+                *reinterpret_cast<IDirect3DDevice9* const*>(proxyDevice + 8u);
+            IDirect3DDevice9* const activeDev =
+                d3d9::redundant_state_filter::ActiveDevice();
+            if (activeDev && realDev && activeDev != realDev) {
+                void* rawTex = wrappedTex;
+                if (*g_wrapperMagicEnabled != 0u) {
+                    rawTex = UnwrapMagicFast(g_texMagicHints, wrappedTex);
+                }
+                if (IsDirectRawBypass(rawTex)) {
+                    const HRESULT hr = activeDev->SetTexture(
+                        stage, static_cast<IDirect3DBaseTexture9*>(rawTex));
+                    if (SUCCEEDED(hr)) {
+                        RecordWrapperTextureShadow(stage, wrappedTex);
+                    }
+                    return hr;
+                }
+            }
+        }
         return g_originalDeviceSetTexture(proxyDevice, stage, wrappedTex);
     }
     uint32_t slot = 20u;
@@ -389,7 +430,7 @@ HRESULT STDMETHODCALLTYPE DeviceProxySetTextureHook(
     }
 
     // Use TrackedDevice() rather than realDev so the cache stays active when
-    // add-ons (e.g. HD HUD, ReShade, Special K) wrap IDirect3DDevice9.
+    // add-ons wrap IDirect3DDevice9.
     IDirect3DDevice9* const trackedDev = d3d9::redundant_state_filter::TrackedDevice();
     LONG gen = 0;
     uint32_t texEpoch = 0u;
@@ -429,26 +470,13 @@ HRESULT STDMETHODCALLTYPE DeviceProxySetTextureHook(
         rawTex = UnwrapMagicFast(g_texMagicHints, wrappedTex);
     }
     IDirect3DDevice9* targetDev = realDev;
-    if (trackedDev && trackedDev != realDev && rawTex) {
-        const uintptr_t rawAddr = reinterpret_cast<uintptr_t>(rawTex);
-        const uintptr_t bypass0 =
-            static_cast<uintptr_t>(static_cast<uint32_t>(ReadAcquire(&g_directRawTex0)));
-        const uintptr_t bypass1 =
-            static_cast<uintptr_t>(static_cast<uint32_t>(ReadAcquire(&g_directRawTex1)));
-        if (rawAddr == bypass0 || rawAddr == bypass1) {
-            targetDev = trackedDev;
-        }
+    if (trackedDev && trackedDev != realDev && IsDirectRawBypass(rawTex)) {
+        targetDev = trackedDev;
     }
     const HRESULT hr = targetDev->SetTexture(
         stage, static_cast<IDirect3DBaseTexture9*>(rawTex));
     if (SUCCEEDED(hr)) {
-        if (slot < 16u) {
-            g_wrapperTextures[slot] = wrappedTex;
-            *g_wrapperStateFlags |= 1u;
-        } else {
-            g_wrapperVtxTextures[slot - 16u] = wrappedTex;
-            *g_wrapperStateFlags |= 2u;
-        }
+        RecordWrapperTextureShadow(stage, wrappedTex);
         if (hasEpoch) {
             LONG genAfter = 0;
             uint32_t texEpochAfter = 0u;
@@ -856,32 +884,22 @@ void InstallBindStreamsOpt(const ImageView& image, uintptr_t base) {
 
     if (memcmp(target, kExpectedBindPrologue, sizeof(kExpectedBindPrologue)) != 0 ||
         target[5] != 0xBFu) {
-        LogWarning("XIII-2 stream binding opt skipped: prologue mismatch at RVA 0x%X",
-                   static_cast<unsigned>(kBindStreamsRva));
         return;
     }
 
     uint32_t encodedSlotsAddr = 0u;
     memcpy(&encodedSlotsAddr, target + 6, sizeof(encodedSlotsAddr));
     if (encodedSlotsAddr != expectedSlotsAddr) {
-        LogWarning("XIII-2 stream binding opt skipped: slots addr mismatch at RVA 0x%X",
-                   static_cast<unsigned>(kBindStreamsRva));
         return;
     }
 
     const std::span<const std::byte> prefix(
         reinterpret_cast<const std::byte*>(kExpectedBindPrologue),
         sizeof(kExpectedBindPrologue));
-    if (!g_bindDetour.Install(
-            "ff13-2-stream-binding-opt", target,
-            reinterpret_cast<void*>(&BindStreamsAndDeclHook),
-            prefix, nullptr)) {
-        LogWarning("XIII-2 stream binding opt skipped: detour install failed");
-        return;
-    }
-
-    Log("XIII-2 stream binding opt installed: RVA=0x%X",
-        static_cast<unsigned>(kBindStreamsRva));
+    g_bindDetour.Install(
+        "ff13-2-stream-binding-opt", target,
+        reinterpret_cast<void*>(&BindStreamsAndDeclHook),
+        prefix, nullptr);
 }
 
 void InstallGpuTimestampSyncOpt(const ImageView& image, uintptr_t base) {
@@ -897,8 +915,6 @@ void InstallGpuTimestampSyncOpt(const ImageView& image, uintptr_t base) {
     if (target[0] != 0xA1u ||
         encodedRiCoreAddr != expectedRiCoreAddr ||
         memcmp(target + 5, kExpectedSyncMovEcx, sizeof(kExpectedSyncMovEcx)) != 0) {
-        LogWarning("XIII-2 debug GPU timestamp flush bypass skipped: byte contract mismatch at RVA 0x%X",
-                   static_cast<unsigned>(kGpuTimestampSyncRva));
         return;
     }
 
@@ -906,16 +922,10 @@ void InstallGpuTimestampSyncOpt(const ImageView& image, uintptr_t base) {
     memcpy(livePrefix, target, sizeof(livePrefix));
     const std::span<const std::byte> prefix(
         reinterpret_cast<const std::byte*>(livePrefix), sizeof(livePrefix));
-    if (!g_syncDetour.Install(
-            "ff13-2-gpu-timestamp-flush-bypass", target,
-            reinterpret_cast<void*>(&GpuTimestampSyncHook),
-            prefix, reinterpret_cast<void**>(&g_originalSync))) {
-        LogWarning("XIII-2 debug GPU timestamp flush bypass skipped: detour install failed");
-        return;
-    }
-
-    Log("XIII-2 debug GPU timestamp flush bypass installed: RVA=0x%X",
-        static_cast<unsigned>(kGpuTimestampSyncRva));
+    g_syncDetour.Install(
+        "ff13-2-gpu-timestamp-flush-bypass", target,
+        reinterpret_cast<void*>(&GpuTimestampSyncHook),
+        prefix, reinterpret_cast<void**>(&g_originalSync));
 }
 
 void InstallQixBarrierOpt(const ImageView& image) {
@@ -926,24 +936,16 @@ void InstallQixBarrierOpt(const ImageView& image) {
         const_cast<BYTE*>(reinterpret_cast<const BYTE*>(range->data()));
     if (memcmp(target, kExpectedQixBarrierPrefix,
                sizeof(kExpectedQixBarrierPrefix)) != 0) {
-        LogWarning("XIII-2 Qix barrier spin opt skipped: byte contract mismatch at RVA 0x%X",
-                   static_cast<unsigned>(kQixBarrierRva));
         return;
     }
 
     const std::span<const std::byte> prefix(
         reinterpret_cast<const std::byte*>(kExpectedQixBarrierPrefix),
         sizeof(kExpectedQixBarrierPrefix));
-    if (!g_qixBarrierDetour.Install(
-            "ff13-2-qix-barrier-spin-opt", target,
-            reinterpret_cast<void*>(&QixBarrierHook),
-            prefix, nullptr)) {
-        LogWarning("XIII-2 Qix barrier spin opt skipped: detour install failed");
-        return;
-    }
-
-    Log("XIII-2 Qix barrier spin opt installed: RVA=0x%X",
-        static_cast<unsigned>(kQixBarrierRva));
+    g_qixBarrierDetour.Install(
+        "ff13-2-qix-barrier-spin-opt", target,
+        reinterpret_cast<void*>(&QixBarrierHook),
+        prefix, nullptr);
 }
 
 bool InstallWrapperRegistryOpt(const ImageView& image, uintptr_t base) {
@@ -972,7 +974,6 @@ bool InstallWrapperRegistryOpt(const ImageView& image, uintptr_t base) {
     };
 
     if (!matchesPrologue(regTarget) || !matchesPrologue(unregTarget)) {
-        LogWarning("XIII-2 D3D9 wrapper registry O(1) opt skipped: prologue mismatch");
         return false;
     }
 
@@ -1009,11 +1010,11 @@ bool InstallWrapperRegistryOpt(const ImageView& image, uintptr_t base) {
     if (!ok) {
         g_wrapperUnregDetour.Revert();
         g_wrapperRegDetour.Revert();
-        LogWarning("XIII-2 D3D9 wrapper registry O(1) opt skipped: detour install failed");
+        HeapFree(GetProcessHeap(), 0, g_wrapperHash);
+        g_wrapperHash = nullptr;
         return false;
     }
 
-    Log("XIII-2 D3D9 wrapper registry O(1) + Present qsort bypass installed");
     return true;
 }
 
@@ -1030,24 +1031,16 @@ void InstallDeviceSetTextureOpt(const ImageView& image, uintptr_t base) {
     if (memcmp(target, kExpectedDeviceSetTexturePrefix,
                sizeof(kExpectedDeviceSetTexturePrefix)) != 0 ||
         encodedMagicAddr != expectedMagicAddr) {
-        LogWarning("XIII-2 DeviceProxy::SetTexture cache skipped: byte contract mismatch at RVA 0x%X",
-                   static_cast<unsigned>(kDeviceProxySetTextureRva));
         return;
     }
 
     const std::span<const std::byte> prefix(
         reinterpret_cast<const std::byte*>(kExpectedDeviceSetTexturePrefix),
         sizeof(kExpectedDeviceSetTexturePrefix));
-    if (!g_deviceSetTextureDetour.Install(
-            "ff13-2-device-proxy-set-texture-cache", target,
-            reinterpret_cast<void*>(&DeviceProxySetTextureHook),
-            prefix, reinterpret_cast<void**>(&g_originalDeviceSetTexture))) {
-        LogWarning("XIII-2 DeviceProxy::SetTexture cache skipped: detour install failed");
-        return;
-    }
-
-    Log("XIII-2 DeviceProxy::SetTexture cache installed: RVA=0x%X",
-        static_cast<unsigned>(kDeviceProxySetTextureRva));
+    g_deviceSetTextureDetour.Install(
+        "ff13-2-device-proxy-set-texture-cache", target,
+        reinterpret_cast<void*>(&DeviceProxySetTextureHook),
+        prefix, reinterpret_cast<void**>(&g_originalDeviceSetTexture));
 }
 
 void InstallDeviceSetStreamOpt(const ImageView& image, uintptr_t base) {
@@ -1072,24 +1065,16 @@ void InstallDeviceSetStreamOpt(const ImageView& image, uintptr_t base) {
         target[0x15u] != 0x04u || target[0x16u] != 0x80u || target[0x17u] != 0x3Du ||
         encodedMagicAddr != static_cast<uint32_t>(base + kWrapperMagicEnabledRva) ||
         target[0x1Cu] != 0x00u) {
-        LogWarning("XIII-2 DeviceProxy::SetStreamSource O(1) unwrap skipped: byte contract mismatch at RVA 0x%X",
-                   static_cast<unsigned>(kDeviceProxySetStreamSrcRva));
         return;
     }
 
     const std::span<const std::byte> prefix(
         reinterpret_cast<const std::byte*>(kExpectedDeviceSetStreamPrefix),
         sizeof(kExpectedDeviceSetStreamPrefix));
-    if (!g_deviceSetStreamDetour.Install(
-            "ff13-2-device-proxy-set-stream-unwrap", target,
-            reinterpret_cast<void*>(&DeviceProxySetStreamSourceHook),
-            prefix, reinterpret_cast<void**>(&g_originalDeviceSetStream))) {
-        LogWarning("XIII-2 DeviceProxy::SetStreamSource O(1) unwrap skipped: detour install failed");
-        return;
-    }
-
-    Log("XIII-2 DeviceProxy::SetStreamSource O(1) unwrap installed: RVA=0x%X",
-        static_cast<unsigned>(kDeviceProxySetStreamSrcRva));
+    g_deviceSetStreamDetour.Install(
+        "ff13-2-device-proxy-set-stream-unwrap", target,
+        reinterpret_cast<void*>(&DeviceProxySetStreamSourceHook),
+        prefix, reinterpret_cast<void**>(&g_originalDeviceSetStream));
 }
 
 void InstallUploadSkinningOpt(const ImageView& image) {
@@ -1100,23 +1085,15 @@ void InstallUploadSkinningOpt(const ImageView& image) {
         const_cast<BYTE*>(reinterpret_cast<const BYTE*>(range->data()));
     if (memcmp(target, kExpectedUploadSkinningBytes,
                sizeof(kExpectedUploadSkinningBytes)) != 0) {
-        LogWarning("XIII-2 batched skinning palette upload skipped: byte contract mismatch at RVA 0x%X",
-                   static_cast<unsigned>(kUploadSkinningPaletteRva));
         return;
     }
 
     const std::span<const std::byte> prefix(
         reinterpret_cast<const std::byte*>(kExpectedUploadSkinningBytes), 7u);
-    if (!g_uploadSkinningDetour.Install(
-            "ff13-2-batched-skinning-upload", target,
-            reinterpret_cast<void*>(&UploadSkinningPaletteHook),
-            prefix, nullptr)) {
-        LogWarning("XIII-2 batched skinning palette upload skipped: detour install failed");
-        return;
-    }
-
-    Log("XIII-2 batched skinning palette upload installed: RVA=0x%X",
-        static_cast<unsigned>(kUploadSkinningPaletteRva));
+    g_uploadSkinningDetour.Install(
+        "ff13-2-batched-skinning-upload", target,
+        reinterpret_cast<void*>(&UploadSkinningPaletteHook),
+        prefix, nullptr);
 }
 
 void InstallApplyMaterialParamsOpt(const ImageView& image, uintptr_t base) {
@@ -1154,8 +1131,6 @@ void InstallApplyMaterialParamsOpt(const ImageView& image, uintptr_t base) {
         psCurAddr != expectedPsAddr ||
         psBytes[0x51u] != 0x8Bu || psBytes[0x52u] != 0x0Du ||
         psDevAddr != expectedDevAddr) {
-        LogWarning("XIII-2 batched material constant apply skipped: byte contract mismatch at RVA 0x%X",
-                   static_cast<unsigned>(kApplyMaterialParamsRva));
         return;
     }
 
@@ -1166,16 +1141,10 @@ void InstallApplyMaterialParamsOpt(const ImageView& image, uintptr_t base) {
     const std::span<const std::byte> prefix(
         reinterpret_cast<const std::byte*>(kExpectedApplyMaterialParamsPrefix),
         sizeof(kExpectedApplyMaterialParamsPrefix));
-    if (!g_applyMaterialParamsDetour.Install(
-            "ff13-2-batched-material-params", target,
-            reinterpret_cast<void*>(&ApplyMaterialParamsHook),
-            prefix, reinterpret_cast<void**>(&g_originalApplyMaterialParams))) {
-        LogWarning("XIII-2 batched material constant apply skipped: detour install failed");
-        return;
-    }
-
-    Log("XIII-2 batched material constant apply installed: RVA=0x%X",
-        static_cast<unsigned>(kApplyMaterialParamsRva));
+    g_applyMaterialParamsDetour.Install(
+        "ff13-2-batched-material-params", target,
+        reinterpret_cast<void*>(&ApplyMaterialParamsHook),
+        prefix, reinterpret_cast<void**>(&g_originalApplyMaterialParams));
 }
 
 BOOL CALLBACK Initialize(PINIT_ONCE, PVOID, PVOID*) {
@@ -1196,7 +1165,6 @@ BOOL CALLBACK Initialize(PINIT_ONCE, PVOID, PVOID*) {
         !image->At(kWrapperTexturesRva, sizeof(void*) * 16u) ||
         !image->At(kWrapperVtxTexturesRva, sizeof(void*) * 4u) ||
         !image->At(kWrapperStateFlagsRva, sizeof(uint32_t))) {
-        LogWarning("XIII-2 stream binding opt skipped: globals outside image");
         return TRUE;
     }
 

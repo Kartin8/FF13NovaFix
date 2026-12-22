@@ -67,8 +67,6 @@ ExternalDispatch ResolveNewAddonDispatch(const char* exportName,
         "d3d9.dll", exportName);
     std::wstring ownerPath;
     if (ExternalCallable(imported, proxyExport, ownerPath)) {
-        Log("D3D export resolves to add-on: %s owner=%ls",
-            exportName, ownerPath.c_str());
         return {true, imported};
     }
 
@@ -96,8 +94,6 @@ ExternalDispatch ResolveNewAddonDispatch(const char* exportName,
             reinterpret_cast<void*>(resolved), proxyExport, ownerPath)) {
         return {};
     }
-    Log("D3D export resolved via add-on resolver: %s owner=%ls",
-        exportName, ownerPath.c_str());
     return {true, reinterpret_cast<void*>(resolved)};
 }
 

@@ -1,6 +1,5 @@
 #include "game/titles/ff13_2/resources/loader_opt.h"
 
-#include "diagnostics/log.h"
 #include "game/core/game_profile.h"
 #include "game/core/image_view.h"
 #include "patch/detour32.h"
@@ -242,31 +241,20 @@ BOOL CALLBACK InitializeImpl(PINIT_ONCE, PVOID, PVOID*) {
     if (!image) return TRUE;
     const uintptr_t base = reinterpret_cast<uintptr_t>(image->Bytes().data());
 
-    const bool decodeCv = InstallDecodeRingCv(*image, base);
+    bool anyApplied = InstallDecodeRingCv(*image, base);
+    anyApplied |= PatchCallSite(*image, base, "ff13-2-bgloader-queue-sleep",
+                                kBgLoaderWaitSleepRva, kExpectedBgLoaderSleep,
+                                reinterpret_cast<void*>(&ShortLoaderSleepHook));
+    anyApplied |= PatchCallSite(*image, base, "ff13-2-file-raw-wait-sleep",
+                                kFileRawWaitSleepRva, kExpectedFileRawSleep,
+                                reinterpret_cast<void*>(&ShortLoaderSleepHook));
+    anyApplied |= PatchCallSite(*image, base, "ff13-2-file-comp-wait-sleep",
+                                kFileCompWaitSleepRva, kExpectedFileCompSleep,
+                                reinterpret_cast<void*>(&ShortLoaderSleepHook));
+    anyApplied |= PatchCallSite(*image, base, "ff13-2-loader-bg-wait-sleep",
+                                kLoaderBgWaitSleepRva, kExpectedLoaderBgSleep,
+                                reinterpret_cast<void*>(&ShortLoaderSleepHook));
 
-    unsigned sleepCount = 0u;
-    if (PatchCallSite(*image, base, "ff13-2-bgloader-queue-sleep",
-                      kBgLoaderWaitSleepRva, kExpectedBgLoaderSleep,
-                      reinterpret_cast<void*>(&ShortLoaderSleepHook))) {
-        ++sleepCount;
-    }
-    if (PatchCallSite(*image, base, "ff13-2-file-raw-wait-sleep",
-                      kFileRawWaitSleepRva, kExpectedFileRawSleep,
-                      reinterpret_cast<void*>(&ShortLoaderSleepHook))) {
-        ++sleepCount;
-    }
-    if (PatchCallSite(*image, base, "ff13-2-file-comp-wait-sleep",
-                      kFileCompWaitSleepRva, kExpectedFileCompSleep,
-                      reinterpret_cast<void*>(&ShortLoaderSleepHook))) {
-        ++sleepCount;
-    }
-    if (PatchCallSite(*image, base, "ff13-2-loader-bg-wait-sleep",
-                      kLoaderBgWaitSleepRva, kExpectedLoaderBgSleep,
-                      reinterpret_cast<void*>(&ShortLoaderSleepHook))) {
-        ++sleepCount;
-    }
-
-    unsigned texFastPathCount = 0u;
     if (image->At(kD3dxCreateTexThunkRva, 6u) &&
         image->At(kD3dxCreateVolThunkRva, 6u) &&
         image->At(kD3dxCreateCubeThunkRva, 6u)) {
@@ -277,27 +265,21 @@ BOOL CALLBACK InitializeImpl(PINIT_ONCE, PVOID, PVOID*) {
         g_originalD3dxCreateVol = reinterpret_cast<D3dxCreateVolFn>(
             base + kD3dxCreateVolThunkRva);
 
-        if (PatchCallSite(*image, base, "ff13-2-fast-create-texture",
-                          kD3dxCreateTexCallRva, kExpectedD3dxCreateTex,
-                          reinterpret_cast<void*>(&FastD3dxCreateTexture))) {
-            ++texFastPathCount;
-        }
-        if (PatchCallSite(*image, base, "ff13-2-fast-create-cube-texture",
-                          kD3dxCreateCubeCallRva, kExpectedD3dxCreateCube,
-                          reinterpret_cast<void*>(&FastD3dxCreateCubeTexture))) {
-            ++texFastPathCount;
-        }
-        if (PatchCallSite(*image, base, "ff13-2-fast-create-volume-texture",
-                          kD3dxCreateVolCallRva, kExpectedD3dxCreateVol,
-                          reinterpret_cast<void*>(&FastD3dxCreateVolumeTexture))) {
-            ++texFastPathCount;
-        }
+        anyApplied |= PatchCallSite(
+            *image, base, "ff13-2-fast-create-texture",
+            kD3dxCreateTexCallRva, kExpectedD3dxCreateTex,
+            reinterpret_cast<void*>(&FastD3dxCreateTexture));
+        anyApplied |= PatchCallSite(
+            *image, base, "ff13-2-fast-create-cube-texture",
+            kD3dxCreateCubeCallRva, kExpectedD3dxCreateCube,
+            reinterpret_cast<void*>(&FastD3dxCreateCubeTexture));
+        anyApplied |= PatchCallSite(
+            *image, base, "ff13-2-fast-create-volume-texture",
+            kD3dxCreateVolCallRva, kExpectedD3dxCreateVol,
+            reinterpret_cast<void*>(&FastD3dxCreateVolumeTexture));
     }
 
-    const bool anyApplied = decodeCv || sleepCount > 0u || texFastPathCount > 0u;
     if (anyApplied) {
-        Log("XIII-2 loader opt installed: decodeCv=%s shortSleeps=%u/4 directTex=%u/3",
-            decodeCv ? "on" : "off", sleepCount, texFastPathCount);
         g_installed.store(true, std::memory_order_release);
     }
     return TRUE;

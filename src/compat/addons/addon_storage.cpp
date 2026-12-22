@@ -2,7 +2,6 @@
 
 #include "common/module_path.h"
 #include "diagnostics/hook_profiler.h"
-#include "diagnostics/log.h"
 #include "patch/iat_hook.h"
 
 #include <windows.h>
@@ -457,8 +456,7 @@ void Configure(std::wstring_view gameDirectory) {
 
 void Register(HMODULE module, std::wstring_view addonPath) {
     const std::size_t size = ModuleImageSize(module);
-    const std::wstring addonPathText(addonPath);
-    const std::wstring directory = path::Directory(addonPathText);
+    const std::wstring directory = path::Directory(addonPath);
     if (!module || !size || directory.empty()) return;
 
     const std::uintptr_t begin = reinterpret_cast<std::uintptr_t>(module);
@@ -503,16 +501,8 @@ void Register(HMODULE module, std::wstring_view addonPath) {
     };
 
     const std::string owner = OwnerName(module);
-    unsigned installed{};
     for (const HookSpec& spec : specs) {
-        if (HookImport(module, owner, spec.name, spec.hook, spec.import)) {
-            ++installed;
-        }
-    }
-
-    if (installed) {
-        Log("Add-on INI storage: path=%ls hooks=%u",
-            addonPathText.c_str(), installed);
+        HookImport(module, owner, spec.name, spec.hook, spec.import);
     }
 }
 

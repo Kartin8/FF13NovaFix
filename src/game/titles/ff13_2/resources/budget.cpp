@@ -1,6 +1,5 @@
 #include "game/titles/ff13_2/resources/budget.h"
 
-#include "diagnostics/log.h"
 #include "game/core/game_profile.h"
 #include "game/core/image_view.h"
 #include "patch/detour32.h"
@@ -18,7 +17,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <memory>
 #include <span>
 
 namespace novafix::game::xiii2_resource_budget {
@@ -188,7 +186,6 @@ void InstallThreadDelegateWake(const ImageView& image, uintptr_t base) {
     if (!image.At(kExecuteQueueRva, sizeof(kExpectedExecutePrefix)) ||
         !image.At(kDelegateFullSleepRva, sizeof(kExpectedFullSleepCall)) ||
         !image.At(kDelegateWaitSleepRva, sizeof(kExpectedWaitSleepCall))) {
-        LogWarning("XIII-2 ThreadDelegate wake opt skipped: RVA outside image");
         return;
     }
 
@@ -198,7 +195,6 @@ void InstallThreadDelegateWake(const ImageView& image, uintptr_t base) {
                sizeof(kExpectedFullSleepCall)) != 0 ||
         memcmp(waitSleepSite, kExpectedWaitSleepCall,
                sizeof(kExpectedWaitSleepCall)) != 0) {
-        LogWarning("XIII-2 ThreadDelegate wake opt skipped: byte contract mismatch");
         return;
     }
 
@@ -209,7 +205,6 @@ void InstallThreadDelegateWake(const ImageView& image, uintptr_t base) {
         reinterpret_cast<uintptr_t>(waitSleepSite),
         reinterpret_cast<uintptr_t>(&DelegateWaitHook));
     if (!fullCall || !waitCall) {
-        LogWarning("XIII-2 ThreadDelegate wake opt skipped: relative call out of range");
         return;
     }
 
@@ -221,7 +216,6 @@ void InstallThreadDelegateWake(const ImageView& image, uintptr_t base) {
             reinterpret_cast<void*>(&ExecuteDelegateQueueHook),
             execSpan,
             reinterpret_cast<void**>(&g_originalExecuteQueue))) {
-        LogWarning("XIII-2 ThreadDelegate wake opt skipped: execute detour failed");
         return;
     }
 
@@ -250,11 +244,9 @@ void InstallThreadDelegateWake(const ImageView& image, uintptr_t base) {
     }
     if (!applied) {
         g_executeQueueDetour.RevertAndClear(g_originalExecuteQueue);
-        LogWarning("XIII-2 ThreadDelegate wake opt skipped: call patch failed");
         return;
     }
 
-    bool battlePatched = false;
     if (image.At(kBattleWaitSleepRva, sizeof(kExpectedBattleSleepCall))) {
         BYTE* const battleSite = reinterpret_cast<BYTE*>(base + kBattleWaitSleepRva);
         if (memcmp(battleSite, kExpectedBattleSleepCall,
@@ -267,25 +259,17 @@ void InstallThreadDelegateWake(const ImageView& image, uintptr_t base) {
                     "ff13-2-battle-loader-cv-wait",
                     std::span<std::byte>(reinterpret_cast<std::byte*>(battleSite), 5u),
                     patch::registry::Kind::Detour);
-                const bool bAdded = btx.Add(
-                    0u,
-                    std::span<const std::byte>(
-                        reinterpret_cast<const std::byte*>(kExpectedBattleSleepCall),
-                        sizeof(kExpectedBattleSleepCall)),
-                    *battleCall);
-                if (bAdded) {
-                    const patch::ApplyStatus bStatus = btx.Apply();
-                    battlePatched = (bStatus == patch::ApplyStatus::Applied ||
-                                     bStatus == patch::ApplyStatus::AlreadyApplied);
+                if (btx.Add(
+                        0u,
+                        std::span<const std::byte>(
+                            reinterpret_cast<const std::byte*>(kExpectedBattleSleepCall),
+                            sizeof(kExpectedBattleSleepCall)),
+                        *battleCall)) {
+                    (void)btx.Apply();
                 }
             }
         }
     }
-
-    Log("XIII-2 ThreadDelegate CV wake installed: exec=0x%X wait=0x%X battle=%s",
-        static_cast<unsigned>(kExecuteQueueRva),
-        static_cast<unsigned>(kDelegateWaitSleepRva),
-        battlePatched ? "on" : "off");
 }
 
 BOOL CALLBACK Initialize(PINIT_ONCE, PVOID, PVOID*) {
@@ -296,16 +280,13 @@ BOOL CALLBACK Initialize(PINIT_ONCE, PVOID, PVOID*) {
 
     const auto image = ImageView::FromModule(GetModuleHandleW(nullptr));
     if (!image) {
-        LogWarning("XIII-2 resource budget correction disabled: main image unavailable");
         return TRUE;
     }
 
     const auto bytes = image->Bytes();
     const auto getter = image->At(kBudgetGetterRva, kBudgetGetterSize);
     const auto storage = image->At(kBudgetStorageRva, sizeof(uint32_t));
-    const auto storageAddress = image->Address32(kBudgetStorageRva, sizeof(uint32_t));
-    if (!getter || !storage || !storageAddress) {
-        LogWarning("XIII-2 resource budget correction disabled: image is smaller than its RVA contract");
+    if (!getter || !storage) {
         return TRUE;
     }
 
@@ -313,8 +294,6 @@ BOOL CALLBACK Initialize(PINIT_ONCE, PVOID, PVOID*) {
         const_cast<BYTE*>(reinterpret_cast<const BYTE*>(getter->data()));
     const void* const budgetStorage = storage->data();
     if (!HasExpectedGetterContract(target, budgetStorage)) {
-        LogWarning("XIII-2 resource budget correction disabled: byte contract mismatch at RVA 0x%X",
-                   static_cast<unsigned>(kBudgetGetterRva));
         return TRUE;
     }
 
@@ -331,7 +310,6 @@ BOOL CALLBACK Initialize(PINIT_ONCE, PVOID, PVOID*) {
             livePrefix,
             reinterpret_cast<void**>(&g_originalBudgetGetter))) {
         g_imageBase = nullptr;
-        LogWarning("XIII-2 resource budget correction disabled: detour ownership failed");
         return TRUE;
     }
 

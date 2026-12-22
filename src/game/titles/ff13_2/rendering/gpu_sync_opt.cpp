@@ -1,6 +1,5 @@
 #include "game/titles/ff13_2/rendering/gpu_sync_opt.h"
 
-#include "diagnostics/log.h"
 #include "game/core/game_profile.h"
 #include "game/core/image_view.h"
 #include "patch/detour32.h"
@@ -18,19 +17,9 @@
 namespace novafix::game::xiii2_gpu_sync_opt {
 namespace {
 
-// Crystal Tools FF13-2 (ffxiii2img.exe) already pipelines 1 frame in flight via
-// its native IssueEventQuery (0x804E7A -> 0x81CC70) and WaitEventQuery
-// (0x804E64 -> 0x81CCA0) pair, but EndFrame (0x8027B0 -> 0x8027C2 -> 0x81CD10
-// -> 0x81CBE0) ALSO drains the GPU to 0 frames in flight after every Present by
-// allocating/waiting/releasing a brand-new D3DQUERYTYPE_EVENT.
-//
-// Meanwhile WaitEventQuery (0x81CCA0) busy-spins with D3DGETDATA_FLUSH +
-// Sleep(0), burning ~100% of a core and starving driver/DXVK threads.
-//
-// NOPing the redundant 0x8027C2 post-Present drain (leaving 0x8027DD for
-// frame_pacing_runtime and 0x81CBE0 intact for reset/shutdown flushes) and
-// replacing 0x81CCA0 with flush-once + responsive backoff restores clean
-// 1-frame-in-flight CPU/GPU overlap with zero extra D3D9 query allocations.
+// game already does a 1-frame event query pair (0x81CC70 / 0x81CCA0)
+// but EndFrame (0x8027C2) also makes and waits on a fresh query every Present
+// nop the extra wait and replace the Sleep(0) spin in 0x81CCA0
 constexpr uintptr_t kEndFrameRva             = 0x008027B0u;
 constexpr uintptr_t kEndFrameWaitCallOffset  = 0x00000012u; // 0x8027C2
 constexpr uintptr_t kWaitEventQueryRva       = 0x0081CCA0u;
@@ -110,7 +99,6 @@ BOOL CALLBACK InitializeImpl(PINIT_ONCE, PVOID, PVOID*) {
     const auto waitEventSlice = image->At(kWaitEventQueryRva, 12u);
     if (!endSlice || !waitEventSlice ||
         !image->At(kRenderContextGlobalRva, sizeof(BYTE*))) {
-        LogWarning("XIII-2 GPU sync opt skipped: RVA out of image bounds");
         return TRUE;
     }
 
@@ -135,7 +123,6 @@ BOOL CALLBACK InitializeImpl(PINIT_ONCE, PVOID, PVOID*) {
         waitEventTarget[0] != 0xA1u ||
         encodedContextAddr != expectedContextAddr ||
         std::memcmp(waitEventTarget + 5u, kWaitEventTail7, sizeof(kWaitEventTail7)) != 0) {
-        LogWarning("XIII-2 GPU sync opt skipped: byte contract mismatch");
         return TRUE;
     }
 
@@ -173,11 +160,9 @@ BOOL CALLBACK InitializeImpl(PINIT_ONCE, PVOID, PVOID*) {
             g_endFrameNopPatch.reset();
         }
         g_waitEventDetour.Revert();
-        LogWarning("XIII-2 GPU sync opt skipped: patch install failed");
         return TRUE;
     }
 
-    Log("XIII-2 GPU sync opt installed: bypassed post-Present full GPU drain + responsive event query backoff");
     return TRUE;
 }
 

@@ -1,6 +1,5 @@
 #include "game/titles/ff13_2/rendering/shadows/optimization.h"
 
-#include "diagnostics/log.h"
 #include "d3d9/shaders/alpha_shadow_variants.h"
 #include "d3d9/shaders/shader_corrections.h"
 #include "game/core/game_profile.h"
@@ -46,7 +45,6 @@ ProducerResult ConfigureProducer() {
             Mode::FixedFunctionDepth)) {
         d3d9::shader_corrections::SetOpaqueShadowMode(Mode::Native);
         g_producerConfigured.store(false, std::memory_order_release);
-        Log("XIII-2 combined shadow producer retained native: fixed-depth draw contract unavailable");
         return ProducerResult::Failed;
     }
     if (!d3d9::shader_corrections::OpaqueShadowModeAvailable(
@@ -93,12 +91,7 @@ void ApplyRequestedState() {
 
     const xiii2_shadow_direct_atlas::Status updated =
         xiii2_shadow_direct_atlas::Snapshot();
-    if (updated.enabled) {
-        g_activationComplete.store(true, std::memory_order_release);
-    }
-    if (updated.failedClosed) {
-        LogWarning("XIII-2 shadow atlas failed: using the original packing path");
-        Log("XIII-2 fixed-depth shadows remain enabled after atlas failure");
+    if (updated.enabled || updated.failedClosed) {
         g_activationComplete.store(true, std::memory_order_release);
     }
 }

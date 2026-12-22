@@ -161,7 +161,6 @@ BOOL CALLBACK InitializeOnce(PINIT_ONCE, PVOID, PVOID*) {
     const auto release = image->At(kReleaseVoiceRva, sizeof(kReleaseVoicePrefix));
     if (!read || !write || !release ||
         memcmp(read->data(), kReadFilterBlock, sizeof(kReadFilterBlock)) != 0) {
-        LogWarning("XIII audio filter hang fix disabled: executable contract mismatch");
         return TRUE;
     }
 
@@ -170,14 +169,12 @@ BOOL CALLBACK InitializeOnce(PINIT_ONCE, PVOID, PVOID*) {
             "ff13-audio-filter-voice-release", const_cast<ImageByte*>(release->data()),
             reinterpret_cast<void*>(&ReleaseVoiceHook), Bytes(kReleaseVoicePrefix),
             reinterpret_cast<void**>(&g_releaseVoice))) {
-        LogWarning("XIII audio filter hang fix disabled: voice release hook failed");
         return TRUE;
     }
     if (!g_writeFilterDetour.Install(
             "ff13-audio-filter-write", const_cast<ImageByte*>(write->data()),
             reinterpret_cast<void*>(&WriteFilterHook), Bytes(kWriteFilterPrefix))) {
         g_releaseVoiceDetour.RevertAndClear(g_releaseVoice);
-        LogWarning("XIII audio filter hang fix disabled: filter update hook failed");
     }
     return TRUE;
 }

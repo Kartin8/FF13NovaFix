@@ -1,6 +1,5 @@
 #pragma once
 
-#include "diagnostics/log.h"
 #include "game/core/game_profile.h"
 #include "game/core/image_view.h"
 #include "patch/detour32.h"
@@ -53,9 +52,7 @@ __forceinline LONG64 PackTickets(LONG serving, LONG next) {
 }
 
 __declspec(noinline) inline void LockSlow(FairMutex* m, LONG myTicket) {
-    // Absorb short 1-10 us multi-thread critical sections in user-mode before
-    // falling back to kernel sleep (avoids SleepConditionVariableSRW / WakeAll
-    // thundering-herd storms on hot engine locks).
+    // spin a bit before sleeping so short locks don't hit the kernel
     for (int spin = 0; spin < 512; ++spin) {
         if (ReadAcquire(&m->servingTicket) == myTicket) return;
         YieldProcessor();
@@ -70,14 +67,10 @@ __declspec(noinline) inline void LockSlow(FairMutex* m, LONG myTicket) {
 }
 
 __declspec(noinline) inline void UnlockSlow(FairMutex* m) {
-    // Pin the mutex against concurrent DestroySlot until any wake finishes.
+    // keep DestroySlot from freeing this while we're waking waiters
     InterlockedIncrement(&m->unlockInFlight);
-    // Full-barrier release of the next ticket; spinning waiters pick it up
-    // immediately without touching waitLock or the kernel.
     InterlockedIncrement(&m->servingTicket);
-    // Dekker pair with LockSlow's InterlockedIncrement(&sleepingWaiters) +
-    // ReadAcquire(&servingTicket): guarantees no lost wakeup while skipping
-    // waitLock + WakeAllConditionVariable whenever all waiters are spinning.
+    // only take waitLock if someone is actually sleeping
     if (ReadAcquire(&m->sleepingWaiters) != 0) {
         AcquireSRWLockExclusive(&m->waitLock);
         WakeAllConditionVariable(&m->waitCv);
@@ -219,7 +212,6 @@ inline BOOL __fastcall UnlockHook(uintptr_t* self, void*) {
 }
 
 struct TitleContract {
-    const char* logPrefix;
     const char* createFeature;
     const char* destroyFeature;
     const char* lockRet1Feature;
@@ -269,8 +261,6 @@ inline bool InstallForTitle(const TitleContract& contract,
         static_cast<uint32_t>(contract.unlockRva), contract.methodPrefix.size());
     if (!createSlice || !destroySlice || !lockRet1Slice ||
         !lockSlice || !unlockSlice) {
-        LogWarning("%s fast mutex skipped: RVA out of image bounds",
-                   contract.logPrefix);
         return false;
     }
 
@@ -330,15 +320,7 @@ inline bool InstallForTitle(const TitleContract& contract,
             hooks.lock.Revert();
             hooks.lockRet1.Revert();
             hooks.destroy.Revert();
-            LogWarning("%s fast mutex skipped: detour install failed",
-                       contract.logPrefix);
-        } else {
-            Log("%s fast mutex installed: fair FIFO user-mode mutex replacing kernel Mutex",
-                contract.logPrefix);
         }
-    } else {
-        LogWarning("%s fast mutex skipped: byte contract mismatch",
-                   contract.logPrefix);
     }
 
     if (contract.barrierSleepCallRva == 0u || contract.barrierSleepCall.empty()) {
@@ -365,9 +347,8 @@ inline bool InstallForTitle(const TitleContract& contract,
             reinterpret_cast<std::byte*>(barrierSite),
             contract.barrierSleepCall.size()),
         patch::registry::Kind::Detour);
-    if (tx.Add(0u, std::as_bytes(contract.barrierSleepCall), *replacement) &&
-        tx.Apply() == patch::ApplyStatus::Applied) {
-        Log("%s worker-pool barrier spin-yield installed", contract.logPrefix);
+    if (tx.Add(0u, std::as_bytes(contract.barrierSleepCall), *replacement)) {
+        (void)tx.Apply();
     }
     return mutexInstalled;
 }

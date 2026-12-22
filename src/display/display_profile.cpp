@@ -1,6 +1,5 @@
 #include "display/display_profile.h"
 
-#include "diagnostics/log.h"
 #include "display/dpi_awareness.h"
 #include "display/monitor_layout.h"
 #include "settings/graphics_settings.h"
@@ -18,7 +17,6 @@ std::atomic<ULONGLONG> g_lastMaintenance{};
 std::atomic<settings::DisplayMode> g_effectiveDisplayMode{
     settings::DisplayMode::Windowed};
 std::atomic_bool g_initialWindowActivated{};
-std::atomic_bool g_bootstrapActivationDeferredLogged{};
 
 RECT CenteredBounds(const RECT& available, unsigned width, unsigned height) {
     const LONG availableWidth = available.right - available.left;
@@ -165,15 +163,7 @@ void ActivateInitialWindow(HWND window) {
     const LONG clientWidth = client.right - client.left;
     const LONG clientHeight = client.bottom - client.top;
     // LR starts with a 1x1 client area; defer activation until Reset gives it a usable surface
-    if (clientWidth < 640 || clientHeight < 480) {
-        if (!g_bootstrapActivationDeferredLogged.exchange(
-                true, std::memory_order_acq_rel)) {
-            Log("Initial window activation deferred: hwnd=%p client=%ldx%ld visible=%d",
-                window, clientWidth, clientHeight,
-                IsWindowVisible(window) ? 1 : 0);
-        }
-        return;
-    }
+    if (clientWidth < 640 || clientHeight < 480) return;
     if (g_initialWindowActivated.exchange(true, std::memory_order_acq_rel)) return;
 
     RECT current{};
@@ -230,9 +220,7 @@ void MaintainProfile(HWND window) {
             expected, false, std::memory_order_acq_rel);
     }
     g_lastMaintenance.store(now, std::memory_order_relaxed);
-    if (RepairWindow(window, settings::Active())) {
-        Log("Window profile repaired after focus, DPI, or monitor topology change");
-    }
+    RepairWindow(window, settings::Active());
 }
 
 } // namespace novafix::display

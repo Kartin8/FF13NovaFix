@@ -67,10 +67,6 @@ bool DetourBatchScope::Commit() {
 
     const MH_STATUS batchStatus = MH_ApplyQueued();
     const bool appliedByBatch = (batchStatus == MH_OK);
-    if (!appliedByBatch) {
-        LogWarning("MinHook batch apply failed (status=%s); falling back to per-hook enable",
-                   MH_StatusToString(batchStatus));
-    }
 
     bool allOk = true;
     for (Detour32* detour : batch) {
@@ -88,8 +84,7 @@ Detour32::~Detour32() {
     }
 }
 
-bool Detour32::CommitEnabledHook(std::string_view featureName,
-                                 void** originalOut) {
+bool Detour32::CommitEnabledHook(void** originalOut) {
     installedPrefix_.resize(expectedPrefix_.size());
     std::memcpy(installedPrefix_.data(), target_, installedPrefix_.size());
     if (installedPrefix_ == expectedPrefix_ ||
@@ -101,25 +96,10 @@ bool Detour32::CommitEnabledHook(std::string_view featureName,
         }
         registry::MarkFailure(claim_, registry::State::WriteFailed);
         if (!cleaned && state_ == State::Enabled) {
-            if (featureName.empty()) {
-                LogError("MinHook rollback incomplete: target=%p detour=active trampoline=retained",
-                         target_);
-            } else {
-                LogError("MinHook rollback incomplete: feature=%.*s target=%p detour=active trampoline=retained",
-                         static_cast<int>(featureName.size()),
-                         featureName.data(), target_);
-            }
             return false;
         }
         if (originalOut) *originalOut = nullptr;
         originalOut_ = nullptr;
-        if (featureName.empty()) {
-            Log("MinHook batch commit failed: target=%p", target_);
-        } else {
-            Log("MinHook commit failed: feature=%.*s target=%p",
-                static_cast<int>(featureName.size()), featureName.data(),
-                target_);
-        }
         return false;
     }
 
@@ -136,8 +116,6 @@ bool Detour32::FinalizeQueuedEnable(bool appliedByBatch) {
             if (originalOut_) *originalOut_ = nullptr;
             MH_RemoveHook(target_);
             registry::MarkFailure(claim_, registry::State::WriteFailed);
-            Log("MinHook fallback enable failed: target=%p status=%s",
-                target_, MH_StatusToString(status));
             state_ = State::Inactive;
             target_ = nullptr;
             trampoline_ = nullptr;
@@ -148,7 +126,7 @@ bool Detour32::FinalizeQueuedEnable(bool appliedByBatch) {
         }
     }
 
-    return CommitEnabledHook({}, originalOut_);
+    return CommitEnabledHook(originalOut_);
 }
 
 bool Detour32::Install(std::string_view featureName, void* target, void* hook,
@@ -158,9 +136,6 @@ bool Detour32::Install(std::string_view featureName, void* target, void* hook,
     if (!memory::IsReadable(target, expectedPrefix.size()) ||
         !memory::IsExecutable(target, expectedPrefix.size()) ||
         !memory::IsExecutable(hook, 1u)) {
-        Log("Detour validation failed: inaccessible range feature=%.*s target=%p hook=%p",
-            static_cast<int>(featureName.size()), featureName.data(), target,
-            hook);
         return false;
     }
     if (std::memcmp(target, expectedPrefix.data(), expectedPrefix.size()) != 0) {
@@ -176,9 +151,6 @@ bool Detour32::Install(std::string_view featureName, void* target, void* hook,
         registry::Reserve(featureName, std::span(&site, 1));
     claim_ = reservation.claim;
     if (reservation.status != registry::ReserveStatus::Reserved) {
-        Log("Detour reservation failed: feature=%.*s target=%p owner=%s",
-            static_cast<int>(featureName.size()), featureName.data(), target,
-            reservation.conflictOwner.c_str());
         return false;
     }
 
@@ -241,7 +213,7 @@ bool Detour32::Install(std::string_view featureName, void* target, void* hook,
 
     expectedPrefix_.assign(expectedPrefix.begin(), expectedPrefix.end());
     target_ = target;
-    return CommitEnabledHook(featureName, originalOut);
+    return CommitEnabledHook(originalOut);
 }
 
 bool Detour32::Revert() {

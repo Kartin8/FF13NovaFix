@@ -5,8 +5,6 @@
 namespace novafix::game::ff13_hw_shadow_pcf {
 
 struct ShaderPatchStats {
-    bool sawCtab{};
-    bool sawShadowCtab{};
     bool expanded16Tap{};
 };
 

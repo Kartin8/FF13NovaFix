@@ -1,6 +1,5 @@
 #include "game/titles/lightning_returns/rendering/simd_math_opt.h"
 
-#include "diagnostics/log.h"
 #include "game/core/game_profile.h"
 #include "game/core/image_view.h"
 #include "game/shared/rendering/simd_math_helpers.h"
@@ -66,26 +65,18 @@ BOOL CALLBACK Initialize(PINIT_ONCE, PVOID, PVOID*) {
     const auto image = ImageView::FromModule(GetModuleHandleW(nullptr));
     if (!image) return TRUE;
 
-    unsigned installed = 0u;
-    if (InstallPrefixHook(*image, g_mat4MulVec4Detour, "lr-simd:mat4-mul-vec4",
-                          kMat4MulVec4Rva,
-                          reinterpret_cast<void*>(&simd_math::Mat4MulVec4Hook),
-                          kAlignedPrologue16)) {
-        ++installed;
-    }
-    if (InstallPrefixHook(*image, g_mat4MulMat4Detour, "lr-simd:mat4-mul-mat4",
-                          kMat4MulMat4Rva,
-                          reinterpret_cast<void*>(&simd_math::Mat4MulMat4Hook),
-                          kMat4MulMat4Prefix16)) {
-        ++installed;
-    }
-    if (InstallPrefixHook(*image, g_aabbExpandDetour, "lr-simd:aabb-expand",
-                          kAabbExpandRva, reinterpret_cast<void*>(&AabbExpandHook),
-                          kAlignedPrologue16)) {
-        ++installed;
-    }
+    (void)InstallPrefixHook(*image, g_mat4MulVec4Detour, "lr-simd:mat4-mul-vec4",
+                            kMat4MulVec4Rva,
+                            reinterpret_cast<void*>(&simd_math::Mat4MulVec4Hook),
+                            kAlignedPrologue16);
+    (void)InstallPrefixHook(*image, g_mat4MulMat4Detour, "lr-simd:mat4-mul-mat4",
+                            kMat4MulMat4Rva,
+                            reinterpret_cast<void*>(&simd_math::Mat4MulMat4Hook),
+                            kMat4MulMat4Prefix16);
+    (void)InstallPrefixHook(*image, g_aabbExpandDetour, "lr-simd:aabb-expand",
+                            kAabbExpandRva, reinterpret_cast<void*>(&AabbExpandHook),
+                            kAlignedPrologue16);
 
-    Log("LR SSE2 hot-path optimization installed: %u/3 hooks", installed);
     return TRUE;
 }
 

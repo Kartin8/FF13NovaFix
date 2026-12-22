@@ -1,7 +1,6 @@
 #include "game/shared/controllers/controller_vibration.h"
 
 #include "diagnostics/hook_profiler.h"
-#include "diagnostics/log.h"
 #include "game/core/game_profile.h"
 #include "game/core/image_view.h"
 #include "input/xinput_backend.h"
@@ -51,31 +50,26 @@ struct VibrationContract {
     std::uint32_t backendRva;
     std::span<const std::uint8_t> backendPrefix;
     std::optional<VibrationCallSite> callSite;
-    const char* title;
 };
 
 std::optional<VibrationContract> ContractFor(Title title) {
     switch (title) {
     case Title::FinalFantasyXIII:
         return VibrationContract{
-            0x423400u, kFf13BackendPrefix, std::nullopt, "XIII"};
+            0x423400u, kFf13BackendPrefix, std::nullopt};
     case Title::FinalFantasyXIII2:
         return VibrationContract{
             0x696070u, kFf13_2BackendPrefix,
-            VibrationCallSite{0x2A7215u, kFf13_2VibrationCall},
-            "XIII-2"};
+            VibrationCallSite{0x2A7215u, kFf13_2VibrationCall}};
     case Title::LightningReturns:
         return VibrationContract{
             0x344D40u, kLrBackendPrefix,
-            VibrationCallSite{0x344525u, kLrVibrationCall},
-            "LR"};
+            VibrationCallSite{0x344525u, kLrVibrationCall}};
     case Title::Unknown:
         return std::nullopt;
     }
     return std::nullopt;
 }
-constexpr ULONGLONG kSlowOutputThresholdMs = 8u;
-constexpr ULONGLONG kSlowOutputLogIntervalMs = 30000u;
 
 std::uint16_t MotorSpeed(float amplitude, unsigned strengthPercent) {
     if (!std::isfinite(amplitude) || amplitude <= 0.0f ||
@@ -152,7 +146,6 @@ HANDLE g_outputEvent{};
 std::atomic_uint g_desiredOutput{};
 std::atomic_uint64_t g_outputRevision{};
 std::atomic_bool g_forceOutputRefresh{true};
-std::atomic_uint64_t g_lastSlowOutputLogAt{};
 
 // These values belong exclusively to the asynchronous output worker
 int g_appliedController{-1};
@@ -211,30 +204,10 @@ void RequestOutput(std::uint16_t lowFrequency,
 bool ApplyXInputOutput(int controller, std::uint32_t output) {
     const std::uint16_t low = LowMotor(output);
     const std::uint16_t high = HighMotor(output);
-    const ULONGLONG started = GetTickCount64();
-    bool sent = false;
-    {
-        hook_profiler::Scope profile(
-            hook_profiler::Point::ControllerVibrationSetState);
-        sent = input::xinput::SetVibration(
-            static_cast<unsigned>(controller), low, high);
-    }
-    const ULONGLONG elapsed = GetTickCount64() - started;
-    if (elapsed >= kSlowOutputThresholdMs) {
-        const ULONGLONG now = GetTickCount64();
-        ULONGLONG previous =
-            g_lastSlowOutputLogAt.load(std::memory_order_relaxed);
-        if (now - previous >= kSlowOutputLogIntervalMs &&
-            g_lastSlowOutputLogAt.compare_exchange_strong(
-                previous, now, std::memory_order_relaxed)) {
-            LogWarning(
-                "Slow asynchronous XInput vibration output: duration=%llums controller=%d low=%u high=%u result=%d",
-                static_cast<unsigned long long>(elapsed), controller,
-                static_cast<unsigned>(low), static_cast<unsigned>(high),
-                sent ? 1 : 0);
-        }
-    }
-    return sent;
+    hook_profiler::Scope profile(
+        hook_profiler::Point::ControllerVibrationSetState);
+    return input::xinput::SetVibration(
+        static_cast<unsigned>(controller), low, high);
 }
 
 void ApplyDesiredOutput(bool force) {
@@ -285,17 +258,14 @@ DWORD WINAPI VibrationOutputWorker(void*) {
     }
 }
 
-bool StartOutputWorker(DWORD& error) {
-    error = ERROR_SUCCESS;
+bool StartOutputWorker() {
     g_outputEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     if (!g_outputEvent) {
-        error = GetLastError();
         return false;
     }
     HANDLE worker = CreateThread(
         nullptr, 0, &VibrationOutputWorker, nullptr, 0, nullptr);
     if (!worker) {
-        error = GetLastError();
         CloseHandle(g_outputEvent);
         g_outputEvent = nullptr;
         return false;
@@ -369,11 +339,9 @@ BOOL CALLBACK Initialize(PINIT_ONCE, PVOID, PVOID*) {
     const auto image = ImageView::FromModule(GetModuleHandleW(nullptr));
     const auto contract = ContractFor(CurrentProfile().title);
     if (!image || !contract || !Supports(Capability::ControllerVibration)) {
-        LogWarning("Controller vibration disabled: unsupported or invalid executable image");
         return TRUE;
     }
     if (!input::xinput::Available()) {
-        LogWarning("Controller vibration disabled: no compatible XInput runtime was found");
         return TRUE;
     }
 
@@ -382,7 +350,6 @@ BOOL CALLBACK Initialize(PINIT_ONCE, PVOID, PVOID*) {
     if (!target ||
         std::memcmp(target->data(), contract->backendPrefix.data(),
                     contract->backendPrefix.size()) != 0) {
-        LogWarning("Controller vibration disabled: game backend contract mismatch");
         return TRUE;
     }
     const std::byte* address = target->data();
@@ -393,7 +360,6 @@ BOOL CALLBACK Initialize(PINIT_ONCE, PVOID, PVOID*) {
         if (!callRange ||
             std::memcmp(callRange->data(), callSite.expected.data(),
                         callSite.expected.size()) != 0) {
-            LogWarning("Controller vibration disabled: game call-site contract mismatch");
             return TRUE;
         }
         std::byte* call = const_cast<std::byte*>(callRange->data());
@@ -411,7 +377,6 @@ BOOL CALLBACK Initialize(PINIT_ONCE, PVOID, PVOID*) {
                 0u, std::as_bytes(callSite.expected), *replacementCall) ||
             callPatch->Apply() != patch::ApplyStatus::Applied) {
             g_originalBackend = nullptr;
-            LogWarning("Controller vibration disabled: call-site redirect failed");
             return TRUE;
         }
         g_backendCallPatch = std::move(callPatch);
@@ -421,29 +386,18 @@ BOOL CALLBACK Initialize(PINIT_ONCE, PVOID, PVOID*) {
                    reinterpret_cast<void*>(&VibrationBackendHook),
                    std::as_bytes(contract->backendPrefix),
                    reinterpret_cast<void**>(&g_originalBackend))) {
-        LogWarning("Controller vibration disabled: backend detour failed");
         return TRUE;
     }
 
-    DWORD workerError{};
-    if (!StartOutputWorker(workerError)) {
+    if (!StartOutputWorker()) {
         if (g_backendCallPatch) {
             if (g_backendCallPatch->Revert()) {
                 g_backendCallPatch.reset();
                 g_originalBackend = nullptr;
-            } else {
-                LogError(
-                    "Controller vibration hook rollback failed after output worker creation failure");
             }
         } else {
-            if (!g_backendDetour.RevertAndClear(g_originalBackend)) {
-                LogError(
-                    "Controller vibration detour rollback failed after output worker creation failure");
-            }
+            (void)g_backendDetour.RevertAndClear(g_originalBackend);
         }
-        LogWarning(
-            "Controller vibration disabled: asynchronous XInput output worker creation failed error=%lu",
-            workerError);
         return TRUE;
     }
 

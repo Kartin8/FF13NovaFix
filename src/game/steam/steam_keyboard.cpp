@@ -1,7 +1,6 @@
 #include "game/steam/steam_keyboard.h"
 
 #include "common/guarded_call.h"
-#include "diagnostics/log.h"
 
 #include <windows.h>
 
@@ -255,7 +254,6 @@ bool Open(std::string_view initialText, std::size_t maximumCharacters) {
     if (!opened) {
         std::scoped_lock lock(g_stateMutex);
         g_open.store(false, std::memory_order_release);
-        LogDebug("Steam gamepad text input unavailable");
         return false;
     }
     return true;

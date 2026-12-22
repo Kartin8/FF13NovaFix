@@ -67,10 +67,8 @@ int ActiveTitleMode() {
     return g_cachedMode;
 }
 
-// VFX drawing submits the model-space matrix after its unit matrices have
-// already been built. The root picture includes the wallpaper, so correcting
-// the GUI root would shrink the background alongside the logo. Instead scope
-// individual draw calls to top-level game VFX parts.
+// can't scale the GUI root here since it includes the wallpaper too,
+// only adjust top-level title VFX draws
 const char* TopLevelName(void* unit) {
     if (!unit) return nullptr;
     void* part = unit;

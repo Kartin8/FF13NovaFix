@@ -210,7 +210,6 @@ BOOL CALLBACK Initialize(PINIT_ONCE, PVOID, PVOID*) {
 
     const auto image = ImageView::FromModule(GetModuleHandleW(nullptr));
     if (!image) {
-        LogWarning("XIII-2 resource unwrap disabled: main image unavailable");
         return TRUE;
     }
 
@@ -221,15 +220,12 @@ BOOL CALLBACK Initialize(PINIT_ONCE, PVOID, PVOID*) {
         kResourceUnwrapRva, kResourceUnwrapPrefixSize);
     const auto flagRange = image->At(kWrapperModeFlagRva, sizeof(std::byte));
     if (!targetRange || !flagRange) {
-        LogWarning("XIII-2 resource unwrap disabled: image is smaller than its RVA contract");
         return TRUE;
     }
 
     std::byte* target = const_cast<std::byte*>(targetRange->data());
     const void* wrapperModeFlag = flagRange->data();
     if (!HasExpectedEntryContract(target, wrapperModeFlag)) {
-        LogWarning("XIII-2 resource unwrap disabled: byte contract mismatch at RVA 0x%X",
-            kResourceUnwrapRva);
         return TRUE;
     }
 
@@ -239,11 +235,9 @@ BOOL CALLBACK Initialize(PINIT_ONCE, PVOID, PVOID*) {
             "ff13-2-resource-unwrap", target,
             reinterpret_cast<void*>(&ResourceUnwrapHook),
             livePrefix, nullptr)) {
-        LogWarning("XIII-2 resource unwrap disabled: detour ownership failed");
         return TRUE;
     }
 
-    Log("XIII-2 resource unwrap: RVA=0x%X", kResourceUnwrapRva);
     return TRUE;
 }
 

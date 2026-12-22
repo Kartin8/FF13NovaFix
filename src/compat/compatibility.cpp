@@ -106,14 +106,6 @@ ForeignProduct ClassifyHandle(HANDLE file) {
     return ForeignProduct::None;
 }
 
-const char* ProductName(ForeignProduct product) {
-    switch (product) {
-    case ForeignProduct::None: return "none";
-    case ForeignProduct::FF13FixFamily: return "FF13Fix or FF13Fix PLUS";
-    }
-    return "unknown";
-}
-
 struct CachedClassification {
     std::wstring path;
     ForeignProduct product{ForeignProduct::None};
@@ -229,7 +221,7 @@ void EnsureScanned() {
 
 } // namespace
 
-static bool ShouldBlockFile(const std::wstring& filePath, const char* kind) {
+static bool ShouldBlockFile(const std::wstring& filePath) {
     if (filePath.empty()) return false;
     const ForeignProduct product = ClassifyFile(filePath);
     if (product == ForeignProduct::None) return false;
@@ -237,17 +229,15 @@ static bool ShouldBlockFile(const std::wstring& filePath, const char* kind) {
     AcquireSRWLockExclusive(&g_lock);
     Record(g_blocked, product, filePath);
     ReleaseSRWLockExclusive(&g_lock);
-    Log("Competing %s blocked: product=%s path=%ls",
-        kind, ProductName(product), filePath.c_str());
     return true;
 }
 
 bool ShouldBlockBackend(const std::wstring& filePath) {
-    return ShouldBlockFile(filePath, "D3D9 backend");
+    return ShouldBlockFile(filePath);
 }
 
 bool ShouldBlockExtraLibrary(const std::wstring& filePath) {
-    return ShouldBlockFile(filePath, "add-on");
+    return ShouldBlockFile(filePath);
 }
 
 bool AllowsNovaFixChanges() {

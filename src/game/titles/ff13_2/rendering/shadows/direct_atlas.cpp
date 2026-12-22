@@ -4,7 +4,6 @@
 #include "game/core/game_profile.h"
 #include "game/core/image_view.h"
 #include "patch/detour32.h"
-#include "patch/memory_access.h"
 #include "settings/graphics_settings.h"
 
 #include <windows.h>
@@ -135,7 +134,6 @@ struct TextureResource {
     ShadowSurfaceWrapper* surfaceOwner{};
     IDirect3DSurface9* nativeSurface{};
     D3DSURFACE_DESC textureDesc{};
-    D3DSURFACE_DESC surfaceDesc{};
 };
 
 struct ScreenResource {
@@ -195,15 +193,10 @@ std::atomic_bool g_enabled{false};
 std::atomic_bool g_factoryObserved{false};
 std::atomic_bool g_cascadesShrunk{false};
 std::atomic_bool g_failedClosed{false};
-std::atomic_bool g_failClosedLogged{false};
-std::atomic_bool g_validationFailureLogged{false};
-std::atomic_bool g_clearFailureLogged{false};
 
 thread_local FrameState g_frame{};
 thread_local ResourceSnapshot g_cachedSnapshot{};
 thread_local bool g_cacheValid{};
-
-// --- Layout policy ---
 
 bool IsValidLayout(const Layout& layout) {
     if (layout.cascadeWidth == 0u || layout.cascadeHeight == 0u ||
@@ -250,17 +243,6 @@ DWORD ConvertClearColor(uint32_t engineColor) {
            ((engineColor & 0x00FF0000u) >> 16u);
 }
 
-// --- Memory & COM validation ---
-
-template <typename T>
-bool ReadField(const void* object, ptrdiff_t offset, T& value) {
-    if (!object) return false;
-    const auto* addr = static_cast<const std::byte*>(object) + offset;
-    if (!patch::memory::IsReadable(addr, sizeof(T))) return false;
-    std::memcpy(&value, addr, sizeof(T));
-    return true;
-}
-
 template <typename T>
 T ReadTrusted(const void* object, ptrdiff_t offset) {
     T value{};
@@ -269,143 +251,57 @@ T ReadTrusted(const void* object, ptrdiff_t offset) {
     return value;
 }
 
-bool ValidateComObject(void* object) {
-    void** vtable{};
-    return ReadField(object, 0, vtable) && vtable &&
-           patch::memory::IsReadable(vtable, sizeof(void*) * 3u) &&
-           patch::memory::IsExecutable(vtable[0], 1u) &&
-           patch::memory::IsExecutable(vtable[1], 1u) &&
-           patch::memory::IsExecutable(vtable[2], 1u);
-}
-
-bool ResourceBelongsToDevice(IDirect3DResource9* resource,
-                             IDirect3DDevice9* expected) {
-    if (!resource || !expected) return false;
-    IDirect3DDevice9* owner{};
-    const HRESULT result = resource->GetDevice(&owner);
-    IUnknown* ownerId{};
-    IUnknown* expectedId{};
-    const bool matches =
-        SUCCEEDED(result) && owner &&
-        SUCCEEDED(owner->QueryInterface(
-            IID_IUnknown, reinterpret_cast<void**>(&ownerId))) &&
-        SUCCEEDED(expected->QueryInterface(
-            IID_IUnknown, reinterpret_cast<void**>(&expectedId))) &&
-        ownerId == expectedId;
-    if (expectedId) expectedId->Release();
-    if (ownerId) ownerId->Release();
-    if (owner) owner->Release();
-    return matches;
-}
-
 void FailClosed(const char* reason) {
     if (g_cascadesShrunk.load(std::memory_order_acquire)) {
         // Native cascades were already shrunk to 16x16 placeholders; disabling
         // aliasing permanently would leave broken 16x16 shadows for the session.
-        if (!g_failClosedLogged.exchange(true, std::memory_order_acq_rel)) {
-            LogWarning("XIII-2 cached direct atlas transient failure after cascade shrink: %s; keeping direct atlas armed for retry",
-                       reason);
-        }
         return;
     }
     g_enabled.store(false, std::memory_order_release);
-    g_failedClosed.store(true, std::memory_order_release);
-    if (!g_failClosedLogged.exchange(true, std::memory_order_acq_rel)) {
-        LogWarning("XIII-2 cached direct atlas failed closed: %s; native shadow resources forced until restart",
+    if (!g_failedClosed.exchange(true, std::memory_order_acq_rel)) {
+        LogWarning("XIII-2 direct shadow atlas failed: %s; falling back to native",
                    reason);
     }
 }
 
-void LogValidationFailure(const char* reason) {
-    if (!g_validationFailureLogged.exchange(true, std::memory_order_acq_rel)) {
-        Log("XIII-2 direct shadow atlas validation rejected: %s; native pipeline retained",
-            reason);
-    }
-}
-
-void LogResourceValidationFailure(const char* role, const char* component,
-                                  const char* reason) {
-    if (!g_validationFailureLogged.exchange(true, std::memory_order_acq_rel)) {
-        Log("XIII-2 direct shadow atlas validation rejected: %s %s %s; native pipeline retained",
-            role, component, reason);
-    }
-}
-
-// --- Resource snapshot validation ---
-
-bool ReadTexture(ShadowTextureWrapper* object, IDirect3DDevice9* device,
-                 TextureResource& output, const char*& failure) {
+bool ReadTexture(ShadowTextureWrapper* object, TextureResource& output) {
     output = {};
-    failure = nullptr;
     output.object = object;
-    if (!object || !patch::memory::IsReadable(object, sizeof(ShadowTextureWrapper))) {
-        failure = "wrapper fields";
-        return false;
-    }
+    if (!object) return false;
     output.logicalWidth = object->width;
     output.logicalHeight = object->height;
     output.surfaceOwner = object->surfaceOwner;
     if (!object->nativeAlias || object->nativeAlias != object->nativeOwned ||
         !output.surfaceOwner) {
-        failure = "native ownership slots";
-        return false;
-    }
-    if (!patch::memory::IsReadable(output.surfaceOwner,
-                                   sizeof(ShadowSurfaceWrapper))) {
-        failure = "surface wrapper fields";
         return false;
     }
     output.internalFormat = output.surfaceOwner->internalFormat;
     output.nativeSurface = output.surfaceOwner->nativeSurface;
     if (output.logicalWidth == 0u || output.logicalHeight == 0u ||
         !output.nativeSurface) {
-        failure = "logical dimensions or native surface";
-        return false;
-    }
-    if (!ValidateComObject(object->nativeOwned) ||
-        !ValidateComObject(output.nativeSurface)) {
-        failure = "COM object contract";
         return false;
     }
 
     output.nativeTexture = object->nativeOwned;
+    D3DSURFACE_DESC surfaceDesc{};
     if (FAILED(output.nativeTexture->GetLevelDesc(0u, &output.textureDesc)) ||
-        FAILED(output.nativeSurface->GetDesc(&output.surfaceDesc))) {
-        failure = "D3D9 descriptor query";
+        FAILED(output.nativeSurface->GetDesc(&surfaceDesc))) {
         return false;
     }
-    if (output.textureDesc.Width != output.surfaceDesc.Width ||
-        output.textureDesc.Height != output.surfaceDesc.Height ||
-        output.textureDesc.Format != output.surfaceDesc.Format) {
-        failure = "texture/surface descriptor mismatch";
-        return false;
-    }
-    if (!ResourceBelongsToDevice(output.nativeTexture, device) ||
-        !ResourceBelongsToDevice(output.nativeSurface, device)) {
-        failure = "D3D9 device ownership";
+    if (output.textureDesc.Width != surfaceDesc.Width ||
+        output.textureDesc.Height != surfaceDesc.Height ||
+        output.textureDesc.Format != surfaceDesc.Format) {
         return false;
     }
     return true;
 }
 
-bool ReadScreen(ShadowScreenWrapper* object, IDirect3DDevice9* device,
-                ScreenResource& output, const char* role) {
+bool ReadScreen(ShadowScreenWrapper* object, ScreenResource& output) {
     output = {};
     output.object = object;
-    if (!object || !patch::memory::IsReadable(object, sizeof(ShadowScreenWrapper))) {
-        LogResourceValidationFailure(role, "screen", "wrapper fields");
-        return false;
-    }
-    const char* failure{};
-    if (!ReadTexture(object->color, device, output.color, failure)) {
-        LogResourceValidationFailure(role, "color", failure);
-        return false;
-    }
-    if (!ReadTexture(object->depth, device, output.depth, failure)) {
-        LogResourceValidationFailure(role, "depth", failure);
-        return false;
-    }
-    return true;
+    if (!object) return false;
+    return ReadTexture(object->color, output.color) &&
+           ReadTexture(object->depth, output.depth);
 }
 
 bool UsesNativeCascadeStorage(const ResourceSnapshot& snapshot) {
@@ -426,36 +322,23 @@ bool UsesNativeCascadeStorage(const ResourceSnapshot& snapshot) {
 
 bool ReadSnapshot(void* renderer, ResourceSnapshot& output) {
     output = {};
-    if (!renderer || !g_deviceSlot ||
-        !patch::memory::IsReadable(g_deviceSlot, sizeof(void*)) ||
-        !*g_deviceSlot || !ValidateComObject(*g_deviceSlot)) {
-        LogValidationFailure("renderer or D3D9 device contract");
+    if (!renderer || !g_deviceSlot || !*g_deviceSlot) {
         return false;
     }
 
-    uint32_t splitCount{};
-    ShadowScreenWrapper* atlas{};
-    ShadowScreenWrapper* cascade0{};
-    ShadowScreenWrapper* cascade1{};
-    const bool splitOk = ReadField(renderer, kRendererSplitCountOffset, splitCount);
-    const bool atlasOk = ReadField(renderer, kRendererAtlasOffset, atlas);
-    const bool c0Ok = ReadField(renderer, kRendererCascade0Offset, cascade0);
-    const bool c1Ok = ReadField(renderer, kRendererCascade1Offset, cascade1);
-    if (!splitOk || splitCount != kExpectedSplitCount ||
-        !atlasOk || !atlas || !c0Ok || !cascade0 || !c1Ok || !cascade1) {
-        if (!g_validationFailureLogged.exchange(true, std::memory_order_acq_rel)) {
-            Log("XIII-2 direct shadow atlas validation rejected: renderer=%p split=%u readable=%d atlas=%p/%d cascade0=%p/%d cascade1=%p/%d; native pipeline retained",
-                renderer, splitCount, splitOk, atlas, atlasOk,
-                cascade0, c0Ok, cascade1, c1Ok);
-        }
+    const uint32_t splitCount = ReadTrusted<uint32_t>(renderer, kRendererSplitCountOffset);
+    auto* const atlas = ReadTrusted<ShadowScreenWrapper*>(renderer, kRendererAtlasOffset);
+    auto* const cascade0 = ReadTrusted<ShadowScreenWrapper*>(renderer, kRendererCascade0Offset);
+    auto* const cascade1 = ReadTrusted<ShadowScreenWrapper*>(renderer, kRendererCascade1Offset);
+    if (splitCount != kExpectedSplitCount || !atlas || !cascade0 || !cascade1) {
         return false;
     }
 
     output.renderer = renderer;
     output.device = static_cast<IDirect3DDevice9*>(*g_deviceSlot);
-    if (!ReadScreen(atlas, output.device, output.atlas, "packed-atlas") ||
-        !ReadScreen(cascade0, output.device, output.cascades[0], "cascade-0") ||
-        !ReadScreen(cascade1, output.device, output.cascades[1], "cascade-1")) {
+    if (!ReadScreen(atlas, output.atlas) ||
+        !ReadScreen(cascade0, output.cascades[0]) ||
+        !ReadScreen(cascade1, output.cascades[1])) {
         return false;
     }
 
@@ -492,11 +375,9 @@ bool ReadSnapshot(void* renderer, ResourceSnapshot& output) {
         output.atlas.depth.textureDesc.Height == output.layout.atlasHeight;
     if (!logicalDimensionsMatch || !formatsMatch ||
         !atlasPhysicalDimensionsMatch || !IsValidLayout(output.layout)) {
-        LogValidationFailure("format or dimension contract");
         return false;
     }
     if (!UsesNativeCascadeStorage(output)) {
-        LogValidationFailure("mixed or unexpected native storage ownership");
         return false;
     }
     return true;
@@ -534,23 +415,6 @@ bool CachedSnapshotMatches(void* renderer, const ResourceSnapshot& snapshot) {
     return true;
 }
 
-// --- Alias transaction ---
-
-bool AliasFieldsWritable(const ResourceSnapshot& snapshot) {
-    for (const auto& cascade : snapshot.cascades) {
-        const TextureResource* resources[2]{&cascade.color, &cascade.depth};
-        for (const TextureResource* res : resources) {
-            if (!patch::memory::IsWritable(&res->object->nativeAlias,
-                                           sizeof(void*) * 2u) ||
-                !patch::memory::IsWritable(&res->surfaceOwner->nativeSurface,
-                                           sizeof(void*))) {
-                return false;
-            }
-        }
-    }
-    return true;
-}
-
 void BeginCascadeAlias(ResourceSnapshot& snapshot,
                        AliasTransaction& transaction) {
     transaction.bindings = {{
@@ -580,8 +444,6 @@ void RestoreCascadeStorage(AliasTransaction& transaction) {
     transaction.active = false;
 }
 
-// --- Frame runtime ---
-
 bool PrepareFrame(void* renderer, ResourceSnapshot& snapshot,
                   AliasTransaction& transaction) {
     if (!g_hooksReady.load(std::memory_order_acquire) ||
@@ -590,19 +452,9 @@ bool PrepareFrame(void* renderer, ResourceSnapshot& snapshot,
     }
     if (!g_cacheValid || !CachedSnapshotMatches(renderer, g_cachedSnapshot)) {
         ResourceSnapshot refreshed{};
-        if (!ReadSnapshot(renderer, refreshed) ||
-            !AliasFieldsWritable(refreshed)) {
+        if (!ReadSnapshot(renderer, refreshed)) {
             g_cacheValid = false;
             FailClosed("shadow owner/device validation failed");
-            return false;
-        }
-        if (UsesReducedFarCascade(refreshed.layout) &&
-            !patch::memory::IsWritable(
-                static_cast<std::byte*>(renderer) +
-                    kRendererFarReceiverMatrixOffset,
-                sizeof(float) * 16u)) {
-            g_cacheValid = false;
-            FailClosed("far receiver matrix is not writable");
             return false;
         }
         g_cachedSnapshot = refreshed;
@@ -647,8 +499,6 @@ void PatchLogicalDimensions(void* screenObj, uint32_t logicalW,
         }
     }
 }
-
-// --- Native hooks ---
 
 void** __cdecl ScreenFactoryHook(
     void** output, int width, int height, int colorFormat, int depthFormat,
@@ -707,14 +557,6 @@ void** __cdecl ScreenFactoryHook(
             g_cascadesShrunk.store(true, std::memory_order_release);
             PatchLogicalDimensions(*output, static_cast<uint32_t>(width),
                                    static_cast<uint32_t>(height));
-            if (returnAddress == g_imageBase + kCascade0FactoryReturnRva) {
-                const uint32_t savedMb = static_cast<uint32_t>(
-                    (static_cast<uint64_t>(width) * height * 8ull * 2ull) /
-                    (1024ull * 1024ull));
-                Log("XIII-2 unused shadow cascades shrunk to %dx%d placeholders (logical %dx%d): saved ~%u MB VRAM",
-                    kCascadePlaceholderDim, kCascadePlaceholderDim,
-                    width, height, savedMb);
-            }
             return result;
         }
     }
@@ -761,9 +603,8 @@ int __cdecl ClearHook(int flags, uint32_t color, float depth, int stencil) {
     const DWORD clearColor = ConvertClearColor(color);
     const DWORD clearStencil = static_cast<DWORD>(stencil);
 
-    // Cascade 0 performs one full-atlas Clear(0, nullptr) with full viewport so
-    // the GPU uses Hardware Fast Clear and preserves Hi-Z compression.
-    // Cascade 1 skips its redundant clear since cascade 0 is viewport-clipped.
+    // cascade 0 clears the whole atlas once so fast clear / Hi-Z keep working,
+    // cascade 1 skips the extra clear
     if (g_frame.atlasCleared &&
         g_frame.clearedFlags == clearFlags &&
         g_frame.clearedColor == clearColor &&
@@ -806,10 +647,6 @@ int __cdecl ClearHook(int flags, uint32_t color, float depth, int stencil) {
         g_frame.clearedDepth = depth;
         g_frame.clearedStencil = clearStencil;
     } else {
-        if (!g_clearFailureLogged.exchange(true, std::memory_order_acq_rel)) {
-            Log("XIII-2 cached direct atlas fast clear result=0x%08lX",
-                static_cast<unsigned long>(result));
-        }
         if (g_cascadesShrunk.load(std::memory_order_acquire)) {
             return g_originalClear
                 ? g_originalClear(flags, color, depth, stencil) : result;
@@ -863,7 +700,6 @@ BOOL CALLBACK Initialize(PINIT_ONCE, PVOID, PVOID*) {
 
     const auto image = ImageView::FromModule(GetModuleHandleW(nullptr));
     if (!image) {
-        LogWarning("XIII-2 direct shadow atlas unavailable: image contract missing");
         return TRUE;
     }
     const auto factoryRange = image->At(kScreenFactoryRva, 8u);
@@ -881,7 +717,6 @@ BOOL CALLBACK Initialize(PINIT_ONCE, PVOID, PVOID*) {
     if (!factoryRange || !viewportRange || !clearRange || !shadowPassRange ||
         !deviceSlotRange || !colorOwnerRange || !depthOwnerRange ||
         !atlasReturnRange || !rendererFactoryAddress || !sceneDrawingAddress) {
-        LogWarning("XIII-2 direct shadow atlas unavailable: RVA contract outside image or x86 address space");
         return TRUE;
     }
 
@@ -914,7 +749,6 @@ BOOL CALLBACK Initialize(PINIT_ONCE, PVOID, PVOID*) {
         std::memcmp(clear, clearPrefix.data(), clearPrefix.size()) != 0 ||
         std::memcmp(shadowPass, kMainShadowPassPrefix.data(),
                     kMainShadowPassPrefix.size()) != 0) {
-        LogWarning("XIII-2 direct shadow atlas unavailable: executable contract mismatch");
         return TRUE;
     }
 
@@ -937,7 +771,6 @@ BOOL CALLBACK Initialize(PINIT_ONCE, PVOID, PVOID*) {
             reinterpret_cast<void**>(&g_originalFactory));
     if (!ok) {
         RevertHooks();
-        LogWarning("XIII-2 direct shadow atlas unavailable: atomic hook ownership rejected; native pipeline retained");
         return TRUE;
     }
 
@@ -958,8 +791,6 @@ bool Enable() {
     const bool factoryObserved = g_factoryObserved.load(std::memory_order_acquire);
     const bool failedClosed = g_failedClosed.load(std::memory_order_acquire);
     if (!installed || !factoryObserved || failedClosed) {
-        Log("XIII-2 cached direct atlas enable rejected: installed=%d factory=%d failed-closed=%d",
-            installed, factoryObserved, failedClosed);
         return false;
     }
     g_enabled.store(true, std::memory_order_release);

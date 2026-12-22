@@ -1,6 +1,5 @@
 #include "game/titles/ff13_2/rendering/hud_sampling.h"
 
-#include "diagnostics/log.h"
 #include "game/core/game_profile.h"
 #include "game/core/image_view.h"
 #include "patch/transaction.h"
@@ -42,7 +41,6 @@ BOOL CALLBACK InstallOnce(PINIT_ONCE, PVOID, PVOID*) {
         : std::nullopt;
     if (!image || !site ||
         std::memcmp(site->data(), kNativeBytes.data(), kNativeBytes.size()) != 0) {
-        LogWarning("XIII-2 high-resolution HUD sampling correction disabled: executable contract mismatch");
         return TRUE;
     }
 
@@ -59,15 +57,12 @@ BOOL CALLBACK InstallOnce(PINIT_ONCE, PVOID, PVOID*) {
                         std::as_bytes(std::span{kDecrementEdi}),
                         std::as_bytes(std::span{kNop}));
     if (!valid) {
-        LogWarning("XIII-2 high-resolution HUD sampling correction disabled: invalid patch definition");
         return TRUE;
     }
 
     const patch::ApplyStatus status = transaction.Apply();
     if (status != patch::ApplyStatus::Applied &&
         status != patch::ApplyStatus::AlreadyApplied) {
-        LogWarning("XIII-2 high-resolution HUD sampling correction disabled: patch status=%s",
-                   patch::ApplyStatusName(status));
         return TRUE;
     }
 

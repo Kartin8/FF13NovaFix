@@ -14,7 +14,6 @@ constexpr BYTE kMethodPrefix8[8] = {
 };
 
 constexpr fair_mutex::TitleContract kContract{
-    "XIII-2",
     "ff13-2-fast-mutex:create",
     "ff13-2-fast-mutex:destroy",
     "ff13-2-fast-mutex:lock-ret1",

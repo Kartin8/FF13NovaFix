@@ -10,7 +10,7 @@ struct Status {
 };
 
 // Install the cached-atlas hooks before Crystal Tools creates the shadow owner
-// Capture the matching depth surface during startup and enable only after the ownr is validated
+// Capture the matching depth surface during startup and enable once the atlas is created
 bool Initialize();
 bool Enable();
 Status Snapshot();

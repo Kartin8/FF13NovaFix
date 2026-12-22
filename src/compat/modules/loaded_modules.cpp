@@ -1,6 +1,5 @@
 #include "compat/modules/loaded_modules.h"
 
-#include "diagnostics/log.h"
 #include "common/module_path.h"
 #include "compat/addons/addon_loader.h"
 
@@ -115,14 +114,12 @@ BOOL CALLBACK Scan(PINIT_ONCE, PVOID, PVOID*) {
     const std::wstring ownPath = path::ModuleFile(path::OwnModule());
     const std::wstring novaDirectory = path::Directory(ownPath);
     if (ownPath.empty() || novaDirectory.empty()) {
-        Log("Loaded-module notification disabled: NovaFix path unavailable");
         return TRUE;
     }
 
     HANDLE snapshot = CreateToolhelp32Snapshot(
         TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, GetCurrentProcessId());
     if (snapshot == INVALID_HANDLE_VALUE) {
-        LogWarning("Loaded-module notification scan failed: error=%lu", GetLastError());
         return TRUE;
     }
 
@@ -146,10 +143,6 @@ BOOL CALLBACK Scan(PINIT_ONCE, PVOID, PVOID*) {
                              left.displayName.c_str(), -1,
                              right.displayName.c_str(), -1, TRUE) == CSTR_LESS_THAN;
               });
-    for (const Entry& entry : g_report.entries) {
-        Log("Loaded local module: name=%ls path=%ls",
-            entry.displayName.c_str(), entry.path.c_str());
-    }
     return TRUE;
 }
 

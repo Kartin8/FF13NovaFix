@@ -115,12 +115,7 @@ bool IsExternalPointerLayer(const Site& site) {
 memory::WriteResult WriteSiteBytes(const Site& site,
                                    std::span<const std::byte> bytes) {
     if (bytes.size() != site.replacement.size()) return {};
-    const memory::WriteResult result = memory::Write(site.address, bytes);
-    if (!result.protectionsRestored) {
-        LogWarning("Could not restore memory protection: address=%p",
-            site.address);
-    }
-    return result;
+    return memory::Write(site.address, bytes);
 }
 
 } // namespace
@@ -230,8 +225,6 @@ bool ReactivateVtableClaim(ClaimId claimId) {
             continue;
         }
         claim->state = State::IntegrityLost;
-        Log("Vtable reactivation refused: feature=%s address=%p",
-            claim->feature.c_str(), site.address);
         ReleaseSRWLockExclusive(&g_lock);
         return false;
     }
@@ -255,8 +248,6 @@ bool ReactivateVtableClaim(ClaimId claimId) {
                            claim->sites[rollbackIndex].expected);
         }
         claim->state = State::WriteFailed;
-        Log("Vtable reactivation failed: feature=%s address=%p",
-            claim->feature.c_str(), claim->sites[index].address);
         ReleaseSRWLockExclusive(&g_lock);
         return false;
     }

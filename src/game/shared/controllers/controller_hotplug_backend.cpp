@@ -1,7 +1,6 @@
 #include "game/shared/controllers/controller_hotplug_backend.h"
 
 #include "diagnostics/hook_profiler.h"
-#include "diagnostics/log.h"
 #include "game/core/game_profile.h"
 #include "game/core/image_view.h"
 #include "input/xinput_backend.h"
@@ -114,7 +113,6 @@ struct DirectInputListContract {
 
 struct Contract {
     Title title;
-    const char* titleName;
     Strategy strategy;
     std::uint32_t entryRva;
     std::span<const std::byte> entryPrefix;
@@ -124,7 +122,6 @@ struct Contract {
 constexpr std::array<Contract, 3> kContracts{{
     {
         Title::FinalFantasyXIII,
-        "XIII",
         Strategy::ValidatedDirectInputList,
         0x422690u,
         kFf13ScanPrefix,
@@ -132,7 +129,6 @@ constexpr std::array<Contract, 3> kContracts{{
     },
     {
         Title::FinalFantasyXIII2,
-        "XIII-2",
         Strategy::ValidatedDirectInputList,
         0x2A7560u,
         kFf13_2ScanPrefix,
@@ -140,7 +136,6 @@ constexpr std::array<Contract, 3> kContracts{{
     },
     {
         Title::LightningReturns,
-        "LR",
         Strategy::NativeAsyncRequest,
         0x3439F0u,
         kLrRescanRequestPrefix,
@@ -225,8 +220,6 @@ bool ShouldKeepExistingDirectInputDevices(int count) {
 bool RebuildDirectInputDeviceList(void* inputManager) {
     if (!g_contract || !g_contract->directInputList || !inputManager ||
         !g_nativeDevices || !g_nativeDeviceCount) {
-        LogWarning(
-            "Controller reconnect skipped native device-list rebuild: contract state unavailable");
         return false;
     }
 
@@ -234,9 +227,6 @@ bool RebuildDirectInputDeviceList(void* inputManager) {
         *g_contract->directInputList;
     const int count = *g_nativeDeviceCount;
     if (count < 0 || count > directInputList.maximumDevices) {
-        LogWarning(
-            "Controller reconnect skipped native device-list rebuild: title=%s invalid-count=%d",
-            g_contract->titleName, count);
         return false;
     }
 
@@ -315,13 +305,11 @@ bool Initialize() {
     const auto image = ImageView::FromModule(GetModuleHandleW(nullptr));
     g_contract = ContractFor(CurrentProfile().title);
     if (!image || !g_contract) {
-        LogWarning("Smart controller hotplug disabled: no native title contract");
         return false;
     }
 
     std::array<std::byte, 16> expectedStorage{};
     if (g_contract->entryPrefix.size() > expectedStorage.size()) {
-        LogWarning("Smart controller hotplug disabled: invalid entry contract size");
         return false;
     }
     std::memcpy(expectedStorage.data(), g_contract->entryPrefix.data(),
@@ -332,9 +320,6 @@ bool Initialize() {
         !ValidateCountOperand(*image, *g_contract,
                               *g_contract->directInputList,
                               expectedMutable)) {
-        LogWarning(
-            "Smart controller hotplug disabled: title=%s device-count operand mismatch",
-            g_contract->titleName);
         return false;
     }
 
@@ -342,9 +327,6 @@ bool Initialize() {
     const auto entry = image->At(g_contract->entryRva, expected.size());
     if (!entry ||
         std::memcmp(entry->data(), expected.data(), expected.size()) != 0) {
-        LogWarning(
-            "Smart controller hotplug disabled: title=%s entry contract mismatch",
-            g_contract->titleName);
         return false;
     }
 
@@ -359,9 +341,6 @@ bool Initialize() {
     }
 
     if (!installed) {
-        LogWarning(
-            "Smart controller hotplug disabled: title=%s native backend install failed",
-            g_contract->titleName);
         return false;
     }
 
@@ -392,9 +371,8 @@ void Pump() {
         return;
     }
 
-    // Fallback for controllers attached during boot (before window subclassing)
-    // or virtual drivers (Steam Input / ViGEm / Bluetooth) that expose XInput
-    // after or without WM_DEVICECHANGE. Only polls once per second while unbound.
+    // poll once a second while nothing is bound (steam input / bluetooth
+    // or pads plugged in before window subclass)
     if (g_nativeDeviceCount && *g_nativeDeviceCount == 0) {
         static DWORD nextPollTick = 0u;
         const DWORD now = GetTickCount();

@@ -1,8 +1,8 @@
 #include "game/titles/ff13_2/rendering/shadows/fixed_depth.h"
 
 #include "d3d9/device/redundant_state_filter.h"
-#include "diagnostics/log.h"
 #include "d3d9/shaders/shader_corrections.h"
+#include "display/aspect_ratio.h"
 #include "game/core/game_profile.h"
 #include "game/core/image_view.h"
 #include "game/titles/ff13_2/rendering/shadows/direct_atlas.h"
@@ -17,7 +17,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <limits>
 
 namespace novafix::game::xiii2_shadow_fixed_depth {
 namespace {
@@ -187,6 +186,42 @@ __declspec(naked) void IndexedDrawHook() {
     }
 }
 
+const RECT* ClampRectToSurface(void* wrapper, const RECT* inRect, RECT& outRect) {
+    if (!wrapper) return inRect;
+    auto* const bytes = static_cast<const std::byte*>(wrapper);
+    auto* const surf = *reinterpret_cast<IDirect3DSurface9* const*>(bytes + 32u);
+    if (!surf) return inRect;
+
+    D3DSURFACE_DESC desc{};
+    if (FAILED(surf->GetDesc(&desc)) || desc.Width == 0u || desc.Height == 0u) {
+        return inRect;
+    }
+    const LONG w = static_cast<LONG>(desc.Width);
+    const LONG h = static_cast<LONG>(desc.Height);
+    const LONG logicalW = *reinterpret_cast<const LONG*>(bytes + 12u);
+    const LONG logicalH = *reinterpret_cast<const LONG*>(bytes + 16u);
+    RECT r = inRect ? *inRect : RECT{0, 0, logicalW, logicalH};
+    if (r.left >= 0 && r.top >= 0 && r.left < r.right && r.top < r.bottom &&
+        r.right <= w && r.bottom <= h) {
+        return inRect;
+    }
+
+    // sub-720p windowed modes (e.g. Beginner's Primer) can pass 1280x720 rects
+    // against a smaller surface, causing D3DERR_INVALIDCALL and ASSERT("!hr") -> ExitProcess(13)
+    if (r.left == 0 && r.top == 0 && r.right == logicalW && r.bottom == logicalH) {
+        outRect = RECT{0, 0, w, h};
+        return &outRect;
+    }
+    if (r.left < 0) r.left = 0;
+    if (r.top < 0) r.top = 0;
+    if (r.right > w) r.right = w;
+    if (r.bottom > h) r.bottom = h;
+    if (r.left >= r.right) { r.left = 0; r.right = w; }
+    if (r.top >= r.bottom) { r.top = 0; r.bottom = h; }
+    outRect = r;
+    return &outRect;
+}
+
 int __cdecl StretchRectHook(
     void* source, const RECT* sourceRect, void* destination,
     const RECT* destinationRect, int filter) {
@@ -200,6 +235,14 @@ int __cdecl StretchRectHook(
         xiii2_shadow_direct_atlas::SuppressNativePacking(source,
                                                           destination)) {
         return 0;
+    }
+    const display::AspectRatio aspect = display::CurrentAspectRatio();
+    if (!aspect.valid || aspect.width < 1280u || aspect.height < 720u) {
+        RECT clampedSrc{};
+        RECT clampedDst{};
+        sourceRect = ClampRectToSurface(source, sourceRect, clampedSrc);
+        destinationRect = ClampRectToSurface(destination, destinationRect, clampedDst);
+        return original(source, sourceRect, destination, destinationRect, filter);
     }
     return original(source, sourceRect, destination, destinationRect, filter);
 }
@@ -216,7 +259,6 @@ BOOL CALLBACK Initialize(PINIT_ONCE, PVOID, PVOID*) {
     if (CurrentProfile().title != Title::FinalFantasyXIII2) return TRUE;
     const auto image = ImageView::FromModule(GetModuleHandleW(nullptr));
     if (!image) {
-        LogWarning("XIII-2 fixed-depth shadow unavailable: image contract missing");
         return TRUE;
     }
 
@@ -239,7 +281,6 @@ BOOL CALLBACK Initialize(PINIT_ONCE, PVOID, PVOID*) {
                                kSecurityCookieRva, *image) ||
         std::memcmp(packingCall->data(), kShadowPackingCall.data(),
                     kShadowPackingCall.size()) != 0) {
-        LogWarning("XIII-2 fixed-depth shadow unavailable: executable contract mismatch");
         return TRUE;
     }
 
@@ -266,7 +307,6 @@ BOOL CALLBACK Initialize(PINIT_ONCE, PVOID, PVOID*) {
             reinterpret_cast<void**>(&g_originalStretchRect));
     if (!packingInstalled) {
         RevertHooks();
-        LogWarning("XIII-2 fixed-depth shadow unavailable: atomic hook ownership rejected; native producer retained");
         return TRUE;
     }
 

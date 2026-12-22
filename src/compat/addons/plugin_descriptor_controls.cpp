@@ -1,7 +1,5 @@
 #include "compat/addons/plugin_descriptor.h"
 
-#include "diagnostics/log.h"
-
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -70,10 +68,6 @@ void DisableExtensionChain(plugin_controls::Control* control,
     control->presentationFlags = 0u;
 }
 
-void SetWarning(std::string* warning, std::string_view value) {
-    if (warning && warning->empty()) warning->assign(value);
-}
-
 struct ValueDisplay {
     std::string prefix;
     std::string suffix;
@@ -111,8 +105,7 @@ void BuildValueFormat(plugin_controls::Control* control,
 }
 
 void ApplyControlStateExtension(const NovaFixPluginExtension* current,
-                                plugin_controls::Control* output,
-                                std::string* warning) {
+                                plugin_controls::Control* output) {
     NovaFixPluginControlStateExtension extension{};
     DWORD exceptionCode{};
     const bool copied = TryCopyExtension(
@@ -120,16 +113,11 @@ void ApplyControlStateExtension(const NovaFixPluginExtension* current,
     if (copied && extension.readState && !output->readState) {
         output->readState = extension.readState;
         output->stateUserData = extension.userData;
-    } else if (extension.readState && output->readState) {
-        SetWarning(warning, "duplicate control state extension was ignored");
-    } else if (!extension.readState) {
-        SetWarning(warning, "control state extension is invalid");
     }
 }
 
 void ApplyStatusTextExtension(const NovaFixPluginExtension* current,
-                              plugin_controls::Control* output,
-                              std::string* warning) {
+                              plugin_controls::Control* output) {
     NovaFixPluginStatusTextExtension extension{};
     DWORD exceptionCode{};
     const bool copied = TryCopyExtension(
@@ -138,16 +126,11 @@ void ApplyStatusTextExtension(const NovaFixPluginExtension* current,
         output->readText = extension.readText;
         output->textUserData = extension.userData;
         output->refreshIntervalMs = extension.refreshIntervalMs;
-    } else if (extension.readText && output->readText) {
-        SetWarning(warning, "duplicate status text extension was ignored");
-    } else if (!extension.readText) {
-        SetWarning(warning, "status text extension is invalid");
     }
 }
 
 void ApplyColorExtension(const NovaFixPluginExtension* current,
-                         plugin_controls::Control* output,
-                         std::string* warning) {
+                         plugin_controls::Control* output) {
     NovaFixPluginColorExtension extension{};
     DWORD exceptionCode{};
     const bool copied = TryCopyExtension(
@@ -158,26 +141,17 @@ void ApplyColorExtension(const NovaFixPluginExtension* current,
         output->writeColor = extension.writeColor;
         output->colorUserData = extension.userData;
         output->colorFlags = extension.flags & NOVAFIX_PLUGIN_COLOR_ALPHA;
-    } else if (extension.readColor && extension.writeColor && output->readColor) {
-        SetWarning(warning, "duplicate color extension was ignored");
-    } else if (!extension.readColor || !extension.writeColor) {
-        SetWarning(warning, "color extension is invalid");
     }
 }
 
 void ApplyPresentationExtension(const NovaFixPluginExtension* current,
                                 plugin_controls::Control* output,
-                                bool& seen,
-                                std::string* warning) {
-    if (seen) {
-        SetWarning(warning, "duplicate presentation extension was ignored");
-        return;
-    }
+                                bool& seen) {
+    if (seen) return;
     NovaFixPluginPresentationExtension extension{};
     DWORD exceptionCode{};
     if (!TryCopyExtension(current, &extension, kPresentationExtensionV1Size,
                           &exceptionCode)) {
-        SetWarning(warning, "presentation extension is invalid");
         return;
     }
     constexpr std::uint32_t kKnownFlags =
@@ -191,30 +165,19 @@ void ApplyPresentationExtension(const NovaFixPluginExtension* current,
 
 void ApplyValueDisplayExtension(const NovaFixPluginExtension* current,
                                 ValueDisplay* valueDisplay,
-                                bool& seen,
-                                std::string* warning) {
-    if (seen) {
-        SetWarning(warning, "duplicate value display extension was ignored");
-        return;
-    }
+                                bool& seen) {
+    if (seen) return;
     NovaFixPluginValueDisplayExtension extension{};
     DWORD exceptionCode{};
     if (!TryCopyExtension(current, &extension, kValueDisplayExtensionV1Size,
                           &exceptionCode)) {
-        SetWarning(warning, "value display extension is invalid");
         return;
     }
-    if (!CopyText(extension.prefix, kMaxValueAffixLength, {},
-                  &valueDisplay->prefix) ||
-        !CopyText(extension.suffix, kMaxValueAffixLength, {},
-                  &valueDisplay->suffix)) {
-        SetWarning(warning, "value display text was replaced");
-    }
+    CopyText(extension.prefix, kMaxValueAffixLength, {}, &valueDisplay->prefix);
+    CopyText(extension.suffix, kMaxValueAffixLength, {}, &valueDisplay->suffix);
     if (extension.decimalPlaces <= 6u ||
         extension.decimalPlaces == NOVAFIX_PLUGIN_DECIMALS_DEFAULT) {
         valueDisplay->decimalPlaces = extension.decimalPlaces;
-    } else {
-        SetWarning(warning, "value display decimal count was ignored");
     }
     valueDisplay->present = true;
     seen = true;
@@ -223,7 +186,6 @@ void ApplyValueDisplayExtension(const NovaFixPluginExtension* current,
 void ReadControlExtensions(const NovaFixPluginExtension* first,
                            plugin_controls::Control* output,
                            ValueDisplay* valueDisplay,
-                           std::string* warning,
                            std::vector<const NovaFixPluginExtension*>& chain) {
     if (!output || !valueDisplay) return;
     std::array<const NovaFixPluginExtension*, kMaxExtensions> visited{};
@@ -235,7 +197,6 @@ void ReadControlExtensions(const NovaFixPluginExtension* first,
     while (current && count < kMaxExtensions) {
         if (std::find(visited.begin(), visited.begin() + count, current) !=
             visited.begin() + count) {
-            SetWarning(warning, "cyclic extension chain was truncated");
             DisableExtensionChain(output,
                 "Invalid extension chain: cycle detected. Attach each extension only once.");
             break;
@@ -246,7 +207,6 @@ void ReadControlExtensions(const NovaFixPluginExtension* first,
         NovaFixPluginExtension header{};
         DWORD exceptionCode{};
         if (!TryCopyExtensionHeader(current, &header, &exceptionCode)) {
-            SetWarning(warning, "unreadable extension chain was truncated");
             DisableExtensionChain(output, "Invalid extension chain: unreadable extension.");
             break;
         }
@@ -254,21 +214,20 @@ void ReadControlExtensions(const NovaFixPluginExtension* first,
         if (header.version >= NOVAFIX_PLUGIN_CONTROL_EXTENSION_VERSION) {
             switch (header.type) {
             case NOVAFIX_PLUGIN_EXTENSION_CONTROL_STATE:
-                ApplyControlStateExtension(current, output, warning);
+                ApplyControlStateExtension(current, output);
                 break;
             case NOVAFIX_PLUGIN_EXTENSION_STATUS_TEXT:
-                ApplyStatusTextExtension(current, output, warning);
+                ApplyStatusTextExtension(current, output);
                 break;
             case NOVAFIX_PLUGIN_EXTENSION_COLOR:
-                ApplyColorExtension(current, output, warning);
+                ApplyColorExtension(current, output);
                 break;
             case NOVAFIX_PLUGIN_EXTENSION_PRESENTATION:
-                ApplyPresentationExtension(
-                    current, output, presentationSeen, warning);
+                ApplyPresentationExtension(current, output, presentationSeen);
                 break;
             case NOVAFIX_PLUGIN_EXTENSION_VALUE_DISPLAY:
                 ApplyValueDisplayExtension(
-                    current, valueDisplay, valueDisplaySeen, warning);
+                    current, valueDisplay, valueDisplaySeen);
                 break;
             default:
                 break;
@@ -277,14 +236,12 @@ void ReadControlExtensions(const NovaFixPluginExtension* first,
         current = header.next;
     }
     if (current && count == kMaxExtensions) {
-        SetWarning(warning, "extension limit reached");
         DisableExtensionChain(output, "Invalid extension chain: cycle or extension limit exceeded.");
     }
 }
 
 bool CopyChoiceOptions(const NovaFixPluginControl& source,
-                       plugin_controls::Control* output,
-                       std::string* warning) {
+                       plugin_controls::Control* output) {
     if (!output) return false;
     const bool radio =
         source.type == NOVAFIX_PLUGIN_CONTROL_RADIO_GROUP;
@@ -320,15 +277,7 @@ bool CopyChoiceOptions(const NovaFixPluginControl& source,
         const std::string fallback =
             "Option " + std::to_string(optionIndex + 1u);
         std::string option;
-        bool truncated = false;
-        if (!CopyText(optionAddress, kMaxLabelLength, fallback, &option,
-                      &truncated) || truncated) {
-            if (warning && warning->empty()) {
-                *warning = radio
-                    ? "radio option text was replaced or truncated"
-                    : "combo option text was replaced or truncated";
-            }
-        }
+        CopyText(optionAddress, kMaxLabelLength, fallback, &option);
         output->options.push_back(std::move(option));
     }
     output->minimum = 0.0f;
@@ -339,24 +288,17 @@ bool CopyChoiceOptions(const NovaFixPluginControl& source,
 
 void SanitizeExtensionsForType(std::uint32_t type,
                                plugin_controls::Control* output,
-                               ValueDisplay& valueDisplay,
-                               std::string* warning) {
+                               ValueDisplay& valueDisplay) {
     if (valueDisplay.present &&
         type != NOVAFIX_PLUGIN_CONTROL_INT_SLIDER &&
         type != NOVAFIX_PLUGIN_CONTROL_FLOAT_SLIDER) {
-        SetWarning(warning,
-                   "value display extension was ignored for this control");
         valueDisplay = {};
     }
     if (output->readText && type != NOVAFIX_PLUGIN_CONTROL_STATUS_TEXT) {
-        SetWarning(warning,
-                   "status text extension was ignored for this control");
         output->readText = nullptr;
         output->textUserData = nullptr;
     }
     if (output->readColor && type != NOVAFIX_PLUGIN_CONTROL_COLOR) {
-        SetWarning(warning,
-                   "color extension was ignored for this control");
         output->readColor = nullptr;
         output->writeColor = nullptr;
         output->colorUserData = nullptr;
@@ -364,7 +306,6 @@ void SanitizeExtensionsForType(std::uint32_t type,
     if (type != NOVAFIX_PLUGIN_CONTROL_SECTION &&
         (output->presentationFlags &
          NOVAFIX_PLUGIN_PRESENTATION_COLLAPSED_BY_DEFAULT)) {
-        SetWarning(warning, "collapsed-by-default applies to sections only");
         output->presentationFlags &=
             ~NOVAFIX_PLUGIN_PRESENTATION_COLLAPSED_BY_DEFAULT;
     }
@@ -399,30 +340,23 @@ void ConfigureSliderRange(const NovaFixPluginControl& source,
 bool CopyControl(const void* address, std::uint32_t stride,
                  std::uint32_t index,
                  plugin_controls::Control* output,
-                 std::string* warning,
                  std::vector<const NovaFixPluginExtension*>& chain) {
     if (!address || !output) return false;
     NovaFixPluginControl source{};
     DWORD exceptionCode = 0;
     if (!TryCopyControl(address, stride, &source, &exceptionCode)) {
-        if (warning) *warning = "descriptor memory is unreadable";
         return false;
     }
 
     const std::string fallbackId = "control_" + std::to_string(index + 1u);
-    bool idTruncated = false;
-    bool labelTruncated = false;
-    const bool idReadable = CopyText(
-        source.id, kMaxIdLength, fallbackId, &output->id, &idTruncated);
+    CopyText(source.id, kMaxIdLength, fallbackId, &output->id);
     const std::string_view fallbackLabel =
         source.type == NOVAFIX_PLUGIN_CONTROL_SEPARATOR
             ? std::string_view{}
             : std::string_view(output->id);
-    const bool labelReadable = CopyText(
-        source.label, kMaxLabelLength, fallbackLabel, &output->label,
-        &labelTruncated);
-    const bool descriptionReadable = CopyText(
-        source.description, kMaxDescriptionLength, {}, &output->description);
+    CopyText(source.label, kMaxLabelLength, fallbackLabel, &output->label);
+    CopyText(source.description, kMaxDescriptionLength, {},
+             &output->description);
 
     output->type = source.type;
     output->readValue = source.readValue;
@@ -431,22 +365,15 @@ bool CopyControl(const void* address, std::uint32_t stride,
     output->userData = source.userData;
 
     ValueDisplay valueDisplay;
-    ReadControlExtensions(
-        source.extensions, output, &valueDisplay, warning, chain);
+    ReadControlExtensions(source.extensions, output, &valueDisplay, chain);
     if (!output->available) return true;
-
-    if (!idReadable || !labelReadable || !descriptionReadable) {
-        if (warning) *warning = "unreadable text was replaced with a fallback";
-    } else if (idTruncated || labelTruncated) {
-        if (warning) *warning = "overlong text was truncated";
-    }
 
     if (!IsKnownType(source.type)) {
         Disable(output, "Unsupported control type");
         return true;
     }
 
-    SanitizeExtensionsForType(source.type, output, valueDisplay, warning);
+    SanitizeExtensionsForType(source.type, output, valueDisplay);
 
     switch (source.type) {
     case NOVAFIX_PLUGIN_CONTROL_HEADER:
@@ -481,7 +408,7 @@ bool CopyControl(const void* address, std::uint32_t stride,
     }
     if (source.type == NOVAFIX_PLUGIN_CONTROL_COMBO ||
         source.type == NOVAFIX_PLUGIN_CONTROL_RADIO_GROUP) {
-        return CopyChoiceOptions(source, output, warning);
+        return CopyChoiceOptions(source, output);
     }
 
     ConfigureSliderRange(source, valueDisplay, output);
@@ -494,14 +421,7 @@ void ReadControls(const NovaFixPluginDescriptor& descriptor,
                   plugin_controls::Plugin& plugin) {
     const std::uint32_t controlCount =
         std::min(descriptor.controlCount, kMaxControls);
-    if (descriptor.controlCount > kMaxControls) {
-        LogWarning("Add-on control limit: source=%ls id=%s requested=%u used=%u",
-            plugin.source.c_str(), plugin.id.c_str(),
-            descriptor.controlCount, controlCount);
-    }
     if (controlCount && !descriptor.controls) {
-        LogWarning("Add-on controls unavailable: source=%ls id=%s reason=missing array",
-            plugin.source.c_str(), plugin.id.c_str());
         return;
     }
 
@@ -512,8 +432,6 @@ void ReadControls(const NovaFixPluginDescriptor& descriptor,
                             ? descriptor.controlStride
                             : controlStride;
         if (controlStride < kControlRequiredSize) {
-            LogWarning("Add-on controls unavailable: source=%ls id=%s reason=invalid stride",
-                       plugin.source.c_str(), plugin.id.c_str());
             return;
         }
     }
@@ -525,14 +443,9 @@ void ReadControls(const NovaFixPluginDescriptor& descriptor,
             descriptor.controls, index, controlStride);
         if (!controlAddress) break;
         plugin_controls::Control control{};
-        std::string warning;
         std::vector<const NovaFixPluginExtension*> chain;
         if (!CopyControl(controlAddress, controlStride, index,
-                         &control, &warning, chain)) {
-            LogWarning("Add-on control skipped: source=%ls id=%s index=%u reason=%s",
-                plugin.source.c_str(), plugin.id.c_str(), index,
-                warning.empty() ? "unreadable descriptor"
-                                : warning.c_str());
+                         &control, chain)) {
             continue;
         }
         for (const auto* extension : chain) {
@@ -545,19 +458,11 @@ void ReadControls(const NovaFixPluginDescriptor& descriptor,
                 DisableExtensionChain(&plugin.controls[owner->second], issue);
             }
         }
-        if (!warning.empty()) {
-            LogWarning("Add-on control fallback: source=%ls id=%s control=%s reason=%s",
-                plugin.source.c_str(), plugin.id.c_str(),
-                control.id.c_str(), warning.c_str());
-        }
         if (std::any_of(
                 plugin.controls.begin(), plugin.controls.end(),
                 [&](const plugin_controls::Control& existing) {
                     return SameId(existing.id, control.id);
                 })) {
-            LogWarning("Add-on control disabled: source=%ls id=%s control=%s reason=duplicate id",
-                       plugin.source.c_str(), plugin.id.c_str(),
-                       control.id.c_str());
             Disable(&control, "Duplicate control ID");
         }
         plugin.controls.push_back(std::move(control));

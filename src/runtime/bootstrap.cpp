@@ -118,16 +118,7 @@ BOOL CALLBACK Initialize(PINIT_ONCE, PVOID parameter, PVOID*) {
     LogInfo("Detected %s (%s, %s)",
         profile.titleName, game::ReleaseChannelName(profile.releaseChannel),
         profile.buildName);
-    Log("Game profile: support=%s capabilities=0x%016llX",
-        game::SupportName(profile.support),
-        static_cast<unsigned long long>(profile.capabilities));
-    if (profile.imageValid) {
-        Log("Executable fingerprint: machine=%04X pe=%04X timestamp=%08X image=%u text=%u hash=%016llX",
-            profile.fingerprint.machine, profile.fingerprint.optionalHeaderMagic,
-            profile.fingerprint.timeDateStamp, profile.fingerprint.imageSize,
-            profile.fingerprint.textSize,
-            static_cast<unsigned long long>(profile.fingerprint.textHash));
-    } else {
+    if (!profile.imageValid) {
         LogError("Could not read game executable: game fixes disabled");
     }
     if (profile.support == game::BuildSupport::RecognizedTitle) {
@@ -135,7 +126,6 @@ BOOL CALLBACK Initialize(PINIT_ONCE, PVOID parameter, PVOID*) {
     } else if (profile.support == game::BuildSupport::CompatibleLayout) {
         LogWarning("Modified executable detected: each fix will validate its own patch site");
     }
-    Log("Configuration storage: %ls", settings::storage::ConfigFile().c_str());
     g_attachedTitle.store(profile.title, std::memory_order_release);
     if (profile.title == game::Title::Unknown) return TRUE;
     game::language_override::Report();
@@ -146,11 +136,9 @@ BOOL CALLBACK Initialize(PINIT_ONCE, PVOID parameter, PVOID*) {
     }
 
     HMODULE pinned{};
-    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
-                               GET_MODULE_HANDLE_EX_FLAG_PIN,
-                           reinterpret_cast<LPCWSTR>(&Initialize), &pinned)) {
-        LogWarning("Could not pin module: error=%lu", GetLastError());
-    }
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                           GET_MODULE_HANDLE_EX_FLAG_PIN,
+                       reinterpret_cast<LPCWSTR>(&Initialize), &pinned);
 
     const bool nativeNotificationsSupported =
         profile.support == game::BuildSupport::ExactBuild;

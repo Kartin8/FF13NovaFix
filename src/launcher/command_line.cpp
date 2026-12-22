@@ -1,6 +1,5 @@
 #include "launcher/command_line.h"
 
-#include "diagnostics/log.h"
 #include "display/monitor_layout.h"
 #include "game/core/game_profile.h"
 #include "patch/iat_hook.h"
@@ -181,7 +180,7 @@ std::string AnsiFromWide(std::wstring_view text) {
     return result;
 }
 
-std::wstring BuildRewrittenWide(std::wstring_view original, const char* typeName) {
+std::wstring BuildRewrittenWide(std::wstring_view original) {
     const game::Title title = game::CurrentProfile().title;
     const bool rewriteGraphics =
         game::Supports(game::Capability::LauncherGraphics) &&
@@ -198,30 +197,17 @@ std::wstring BuildRewrittenWide(std::wstring_view original, const char* typeName
     const settings::GameSettings gameSettings = settings::ActiveGame();
     const SIZE monitor = rewriteGraphics
         ? display::ConfiguredMonitorSize(graphics.monitorIndex) : SIZE{};
-    std::wstring output = RewriteWide(
+    return RewriteWide(
         original, graphics, gameSettings,
         static_cast<unsigned>(monitor.cx),
         static_cast<unsigned>(monitor.cy),
         rewriteGraphics, rewriteLanguages);
-    const bool desktopSized =
-        graphics.displayMode == settings::DisplayMode::BorderlessFullscreen;
-    Log("Launch arguments applied: type=%s graphics=%u mode=%u render=%ux%u interface-language=%u voice-language=%u",
-        typeName,
-        rewriteGraphics ? 1u : 0u,
-        static_cast<unsigned>(graphics.displayMode),
-        desktopSized && monitor.cx > 0
-            ? static_cast<unsigned>(monitor.cx) : graphics.width,
-        desktopSized && monitor.cy > 0
-            ? static_cast<unsigned>(monitor.cy) : graphics.height,
-        static_cast<unsigned>(gameSettings.interfaceLanguage),
-        static_cast<unsigned>(gameSettings.voiceLanguage));
-    return output;
 }
 
 BOOL CALLBACK BuildWideCommandLine(PINIT_ONCE, PVOID, PVOID*) {
     const wchar_t* original = g_getCommandLineW ? g_getCommandLineW() : nullptr;
     if (!original) return FALSE;
-    g_wideCommandLine = BuildRewrittenWide(original, "wide");
+    g_wideCommandLine = BuildRewrittenWide(original);
     return TRUE;
 }
 
@@ -233,7 +219,7 @@ BOOL CALLBACK BuildAnsiCommandLine(PINIT_ONCE, PVOID, PVOID*) {
         g_ansiCommandLine = original;
         return TRUE;
     }
-    g_ansiCommandLine = AnsiFromWide(BuildRewrittenWide(wide, "ANSI"));
+    g_ansiCommandLine = AnsiFromWide(BuildRewrittenWide(wide));
     return TRUE;
 }
 

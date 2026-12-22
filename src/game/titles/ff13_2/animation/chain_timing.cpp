@@ -1,6 +1,5 @@
 #include "game/titles/ff13_2/animation/chain_timing.h"
 
-#include "diagnostics/log.h"
 #include "game/core/game_profile.h"
 #include "game/core/image_view.h"
 #include "patch/detour32.h"
@@ -921,7 +920,6 @@ BOOL CALLBACK InitializeOnce(PINIT_ONCE, PVOID, PVOID*) {
 
     const auto image = ImageView::FromModule(GetModuleHandleW(nullptr));
     if (!image) {
-        LogWarning("XIII-2 chain physics fix disabled: main image unavailable");
         return TRUE;
     }
 
@@ -938,7 +936,6 @@ BOOL CALLBACK InitializeOnce(PINIT_ONCE, PVOID, PVOID*) {
     if (!updateRange || !dtorRange || !vtableAddr || !fadeRange ||
         !setBoneRange || !getQuatRange || !markDirtyRange ||
         !skelVtBase || !skelVtDerived) {
-        LogWarning("XIII-2 chain physics fix disabled: RVA contract out of image bounds");
         return TRUE;
     }
 
@@ -953,7 +950,6 @@ BOOL CALLBACK InitializeOnce(PINIT_ONCE, PVOID, PVOID*) {
         memcmp(setBoneRange->data(), kBoneSetLocalRawPrefix, sizeof(kBoneSetLocalRawPrefix)) != 0 ||
         memcmp(getQuatRange->data(), kBoneGetLocalQuatPrefix, sizeof(kBoneGetLocalQuatPrefix)) != 0 ||
         memcmp(markDirtyRange->data(), kSkelMarkDirtyPrefix, sizeof(kSkelMarkDirtyPrefix)) != 0) {
-        LogWarning("XIII-2 chain physics fix disabled: executable contract mismatch");
         return TRUE;
     }
 
@@ -974,7 +970,6 @@ BOOL CALLBACK InitializeOnce(PINIT_ONCE, PVOID, PVOID*) {
             reinterpret_cast<void*>(&ChainDtorHook),
             std::as_bytes(std::span{expectedDtor}),
             reinterpret_cast<void**>(&g_originalDtor))) {
-        LogWarning("XIII-2 chain physics fix disabled: dtor detour failed");
         return TRUE;
     }
 
@@ -985,13 +980,10 @@ BOOL CALLBACK InitializeOnce(PINIT_ONCE, PVOID, PVOID*) {
             std::as_bytes(std::span{kChainUpdatePrefix}),
             reinterpret_cast<void**>(&g_originalUpdate))) {
         g_dtorDetour.RevertAndClear(g_originalDtor);
-        LogWarning("XIII-2 chain physics fix disabled: update detour failed");
         return TRUE;
     }
 
     InterlockedExchange(&g_installed, 1);
-    LogDebug("XIII-2 ChainInstance fixed-30Hz + local bone SLERP installed (update=0x%X dtor=0x%X)",
-             kChainUpdateRva, kChainDtorRva);
     return TRUE;
 }
 
@@ -1011,8 +1003,6 @@ void Pump() {
         ? 1L : 0L;
     if (g_enabled != desired) {
         InterlockedExchange(&g_enabled, desired);
-        LogDebug("XIII-2 ChainInstance fixed-30Hz physics %s",
-                 desired != 0L ? "active" : "inactive");
     }
 }
 

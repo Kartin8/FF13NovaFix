@@ -1,7 +1,6 @@
 #include "compat/addons/plugin_descriptor.h"
 
 #include "common/module_path.h"
-#include "diagnostics/log.h"
 
 #include <algorithm>
 #include <cmath>
@@ -164,38 +163,24 @@ bool IsKnownNativeMenuType(std::uint32_t type) {
 
 bool CopyNativeMenuItem(const void* address, std::uint32_t stride,
                         std::uint32_t index,
-                        plugin_controls::NativeMenuItem* output,
-                        std::string* warning) {
+                        plugin_controls::NativeMenuItem* output) {
     if (!address || !output) return false;
     NovaFixPluginNativeMenuItem source{};
     DWORD exceptionCode = 0;
     if (!TryCopyNativeMenuItem(address, stride, &source, &exceptionCode)) {
-        if (warning) *warning = "item memory is unreadable";
         return false;
     }
 
     const std::string fallbackId =
         "item_" + std::to_string(index + 1u);
-    bool idTruncated = false;
-    bool labelTruncated = false;
-    const bool idReadable = CopyText(
-        source.id, kMaxIdLength, fallbackId, &output->id, &idTruncated);
-    const bool labelReadable = CopyText(
-        source.label, kMaxLabelLength, output->id, &output->label,
-        &labelTruncated);
+    CopyText(source.id, kMaxIdLength, fallbackId, &output->id);
+    CopyText(source.label, kMaxLabelLength, output->id, &output->label);
     output->type = source.type;
     output->parentIndex = source.parentIndex;
     output->readState = source.readState;
     output->activate = source.activate;
     output->userData = source.userData;
 
-    if (!idReadable || !labelReadable) {
-        if (warning) {
-            *warning = "unreadable text was replaced with a fallback";
-        }
-    } else if (idTruncated || labelTruncated) {
-        if (warning) *warning = "overlong text was truncated";
-    }
     if (!IsKnownNativeMenuType(source.type)) {
         output->available = false;
         output->issue = "Unsupported native menu item type";
@@ -212,13 +197,11 @@ bool CopyNativeMenuItem(const void* address, std::uint32_t stride,
 
 bool CopyNativeMenu(const void* address, std::uint32_t stride,
                     std::uint32_t index,
-                    plugin_controls::NativeMenu* output,
-                    std::string* warning) {
+                    plugin_controls::NativeMenu* output) {
     if (!address || !output) return false;
     NovaFixPluginNativeMenu source{};
     DWORD exceptionCode = 0;
     if (!TryCopyNativeMenu(address, stride, &source, &exceptionCode)) {
-        if (warning) *warning = "menu memory is unreadable";
         return false;
     }
     const std::string fallbackId =
@@ -228,7 +211,6 @@ bool CopyNativeMenu(const void* address, std::uint32_t stride,
 
     if (!source.itemCount) return true;
     if (!source.items || source.itemStride < kNativeMenuItemRequiredSize) {
-        if (warning) *warning = "item array is unavailable";
         return true;
     }
     const std::uint32_t itemCount =
@@ -240,14 +222,8 @@ bool CopyNativeMenu(const void* address, std::uint32_t stride,
             source.items, itemIndex, source.itemStride);
         if (!itemAddress) break;
         plugin_controls::NativeMenuItem item{};
-        std::string itemWarning;
         if (!CopyNativeMenuItem(
-                itemAddress, source.itemStride, itemIndex,
-                &item, &itemWarning)) {
-            LogWarning("Add-on native menu item unavailable: menu=%s index=%u reason=%s",
-                output->id.c_str(), itemIndex,
-                itemWarning.empty() ? "unreadable descriptor"
-                                    : itemWarning.c_str());
+                itemAddress, source.itemStride, itemIndex, &item)) {
             item.type = NOVAFIX_PLUGIN_NATIVE_MENU_ACTION;
             item.id = "unavailable_" + std::to_string(itemIndex + 1u);
             item.label = "Unavailable item";
@@ -259,8 +235,6 @@ bool CopyNativeMenu(const void* address, std::uint32_t stride,
                 [&](const plugin_controls::NativeMenuItem& existing) {
                     return SameId(existing.id, item.id);
                 })) {
-            LogWarning("Add-on native menu item disabled: menu=%s item=%s reason=duplicate id",
-                       output->id.c_str(), item.id.c_str());
             item.available = false;
             item.issue = "Duplicate item ID";
         }
@@ -268,19 +242,9 @@ bool CopyNativeMenu(const void* address, std::uint32_t stride,
             (item.parentIndex >= 0 &&
              output->items[static_cast<std::size_t>(item.parentIndex)].type !=
                  NOVAFIX_PLUGIN_NATIVE_MENU_SUBMENU)) {
-            LogWarning("Add-on native menu item moved to root: menu=%s item=%s reason=invalid parent",
-                output->id.c_str(), item.id.c_str());
             item.parentIndex = -1;
         }
-        if (!itemWarning.empty()) {
-            LogWarning("Add-on native menu item fallback: menu=%s item=%s reason=%s",
-                output->id.c_str(), item.id.c_str(), itemWarning.c_str());
-        }
         output->items.push_back(std::move(item));
-    }
-    if (source.itemCount > kMaxNativeMenuItems) {
-        LogWarning("Add-on native menu item limit: menu=%s requested=%u used=%u",
-            output->id.c_str(), source.itemCount, itemCount);
     }
     return true;
 }
@@ -301,39 +265,22 @@ void ReadIdentity(const NovaFixPluginDescriptor& descriptor,
     const std::string fallbackName = SourceName(source);
     const std::string fallbackId =
         "addon_" + std::to_string(fallbackIndex + 1u);
-    bool idTruncated{};
-    bool nameTruncated{};
-    const bool idReadable = CopyText(
-        descriptor.id, kMaxIdLength, fallbackId, &plugin.id, &idTruncated);
-    const bool nameReadable = CopyText(
-        descriptor.name, kMaxLabelLength, fallbackName, &plugin.name,
-        &nameTruncated);
-    const bool metadataReadable =
-        CopyText(descriptor.author, kMaxLabelLength, {}, &plugin.author) &&
-        CopyText(descriptor.version, kMaxLabelLength, {}, &plugin.version) &&
-        CopyText(descriptor.description, kMaxDescriptionLength, {},
-                 &plugin.description) &&
-        CopyText(descriptor.website, kMaxDescriptionLength, {},
-                 &plugin.website);
+    CopyText(descriptor.id, kMaxIdLength, fallbackId, &plugin.id);
+    CopyText(descriptor.name, kMaxLabelLength, fallbackName, &plugin.name);
+    CopyText(descriptor.author, kMaxLabelLength, {}, &plugin.author);
+    CopyText(descriptor.version, kMaxLabelLength, {}, &plugin.version);
+    CopyText(descriptor.description, kMaxDescriptionLength, {},
+             &plugin.description);
+    CopyText(descriptor.website, kMaxDescriptionLength, {},
+             &plugin.website);
     const NovaFixPluginColor headerColor = descriptor.headerColor;
     // ABI contract: alpha zero keeps the default header color.
-    const bool colorRequested = headerColor.alpha != 0.0f;
-    if (colorRequested && IsNormalizedColor(headerColor)) {
+    if (headerColor.alpha != 0.0f && IsNormalizedColor(headerColor)) {
         plugin.headerColor = headerColor;
         plugin.hasHeaderColor = true;
         plugin.headerColorAppliesToContent =
             (descriptor.headerColorFlags &
              NOVAFIX_PLUGIN_HEADER_COLOR_APPLY_TO_CONTENT) != 0u;
-    } else if (colorRequested) {
-        const std::wstring sourceText(source);
-        LogWarning("Add-on header color ignored: source=%ls id=%s reason=invalid color",
-                   sourceText.c_str(), plugin.id.c_str());
-    }
-    if (!idReadable || !nameReadable || !metadataReadable || idTruncated ||
-        nameTruncated) {
-        const std::wstring sourceText(source);
-        LogWarning("Add-on identity sanitized: source=%ls id=%s",
-                   sourceText.c_str(), plugin.id.c_str());
     }
 }
 
@@ -351,39 +298,19 @@ void ReadNativeMenus(const NovaFixPluginDescriptor& descriptor,
                 descriptor.nativeMenuStride);
             if (!menuAddress) break;
             plugin_controls::NativeMenu menu{};
-            std::string warning;
             if (!CopyNativeMenu(menuAddress, descriptor.nativeMenuStride,
-                                menuIndex, &menu, &warning)) {
-                LogWarning("Add-on native menu skipped: source=%ls index=%u reason=%s",
-                    plugin.source.c_str(), menuIndex,
-                    warning.empty() ? "unreadable descriptor"
-                                    : warning.c_str());
+                                menuIndex, &menu)) {
                 continue;
-            }
-            if (!warning.empty()) {
-                LogWarning("Add-on native menu degraded: source=%ls menu=%s reason=%s",
-                    plugin.source.c_str(), menu.id.c_str(),
-                    warning.c_str());
             }
             if (std::any_of(
                     plugin.nativeMenus.begin(), plugin.nativeMenus.end(),
                     [&](const plugin_controls::NativeMenu& existing) {
                         return SameId(existing.id, menu.id);
                     })) {
-                LogWarning("Add-on native menu skipped: source=%ls menu=%s reason=duplicate id",
-                           plugin.source.c_str(), menu.id.c_str());
                 continue;
             }
             plugin.nativeMenus.push_back(std::move(menu));
         }
-        if (descriptor.nativeMenuCount > kMaxNativeMenus) {
-            LogWarning("Add-on native menu limit: source=%ls requested=%u used=%u",
-                plugin.source.c_str(), descriptor.nativeMenuCount,
-                menuCount);
-        }
-    } else if (descriptor.nativeMenuCount) {
-        LogWarning("Add-on native menus unavailable: source=%ls reason=invalid array",
-            plugin.source.c_str());
     }
 }
 

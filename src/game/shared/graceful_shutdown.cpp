@@ -1,10 +1,8 @@
 #include "game/shared/graceful_shutdown.h"
 
-#include "diagnostics/log.h"
 #include "game/core/game_profile.h"
 #include "game/core/image_view.h"
 #include "patch/detour32.h"
-#include "patch/memory_access.h"
 
 #include <windows.h>
 
@@ -69,18 +67,14 @@ BOOL CALLBACK InitializeFf13_2Shutdown(PINIT_ONCE, PVOID, PVOID*) {
     if (!handlerRange ||
         std::memcmp(handlerRange->data(), kFf13_2MessageHandlerPrefix.data(),
                     kFf13_2MessageHandlerPrefix.size()) != 0) {
-        LogWarning("XIII-2 graceful shutdown disabled: message-handler contract mismatch");
         return TRUE;
     }
     const std::byte* handler = handlerRange->data();
-    if (!g_ff13_2MessageDetour.Install(
-            "ff13-2-graceful-shutdown", const_cast<std::byte*>(handler),
-            reinterpret_cast<void*>(&Ff13_2MessageHandlerHook),
-            std::as_bytes(std::span{kFf13_2MessageHandlerPrefix}),
-            reinterpret_cast<void**>(&g_ff13_2OriginalMessageHandler))) {
-        LogWarning("XIII-2 graceful shutdown disabled: message-handler detour failed");
-        return TRUE;
-    }
+    (void)g_ff13_2MessageDetour.Install(
+        "ff13-2-graceful-shutdown", const_cast<std::byte*>(handler),
+        reinterpret_cast<void*>(&Ff13_2MessageHandlerHook),
+        std::as_bytes(std::span{kFf13_2MessageHandlerPrefix}),
+        reinterpret_cast<void**>(&g_ff13_2OriginalMessageHandler));
     return TRUE;
 }
 
@@ -101,9 +95,7 @@ RequestResult RequestApplicationShutdown() {
     if (profile.title == Title::FinalFantasyXIII2) {
         Initialize();
         void* application = g_ff13_2Application.load(std::memory_order_acquire);
-        if (!application || !patch::memory::IsReadable(application, sizeof(void*))) {
-            return RequestResult::NotReady;
-        }
+        if (!application) return RequestResult::NotReady;
         const auto image = ImageView::FromModule(GetModuleHandleW(nullptr));
         if (!image) return RequestResult::NotReady;
         const auto requestRange = image->At(
@@ -115,7 +107,6 @@ RequestResult RequestApplicationShutdown() {
         }
         const std::byte* request = requestRange->data();
         reinterpret_cast<Ff13_2RequestExit>(const_cast<std::byte*>(request))(application);
-        Log("XIII-2 graceful shutdown requested through the native RequestExit path");
         return RequestResult::Requested;
     }
 
@@ -127,24 +118,17 @@ RequestResult RequestApplicationShutdown() {
 
     const auto appSlotRange = image->At(kFf13GameMainSlotRva, sizeof(void*));
     if (!appSlotRange) return RequestResult::ContractMismatch;
-    const auto* appSlot = reinterpret_cast<void* const*>(appSlotRange->data());
-    if (!patch::memory::IsReadable(appSlot, sizeof(*appSlot))) {
-        return RequestResult::ContractMismatch;
-    }
-
-    void* app = *appSlot;
-    if (!patch::memory::IsReadable(app, sizeof(void*))) return RequestResult::NotReady;
+    void* app = *reinterpret_cast<void* const*>(appSlotRange->data());
+    if (!app) return RequestResult::NotReady;
 
     void** vtable = *reinterpret_cast<void***>(app);
     const std::size_t vtableBytes = (kFf13RequestExitVtableIndex + 1) * sizeof(void*);
-    if (!image->Contains(vtable, vtableBytes) || !patch::memory::IsReadable(vtable, vtableBytes)) {
+    if (!image->Contains(vtable, vtableBytes)) {
         return RequestResult::ContractMismatch;
     }
 
     void* requestExit = vtable[kFf13RequestExitVtableIndex];
-    if (!image->Contains(
-            requestExit, kFf13RequestExitPrefix.size()) ||
-        !patch::memory::IsReadable(requestExit, kFf13RequestExitPrefix.size())) {
+    if (!image->Contains(requestExit, kFf13RequestExitPrefix.size())) {
         return RequestResult::ContractMismatch;
     }
     const auto code = std::span(
@@ -156,18 +140,7 @@ RequestResult RequestApplicationShutdown() {
 
     using RequestExit = int(__thiscall*)(void*);
     reinterpret_cast<RequestExit>(requestExit)(app);
-    Log("XIII graceful shutdown requested through White.GameMain::RequestExit");
     return RequestResult::Requested;
-}
-
-const char* RequestResultName(RequestResult result) {
-    switch (result) {
-    case RequestResult::Requested: return "requested";
-    case RequestResult::Unsupported: return "unsupported";
-    case RequestResult::NotReady: return "not-ready";
-    case RequestResult::ContractMismatch: return "contract-mismatch";
-    }
-    return "unknown";
 }
 
 } // namespace novafix::game::shutdown

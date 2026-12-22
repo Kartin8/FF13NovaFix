@@ -1,7 +1,6 @@
 #include "notifications/sounds.h"
 
 #include "common/module_path.h"
-#include "diagnostics/log.h"
 #include "resource_ids.h"
 #include "settings/performance_settings.h"
 
@@ -20,7 +19,6 @@ constexpr ULONGLONG kStartupDelayMilliseconds = 1000u;
 
 std::atomic<ULONGLONG> g_firstSuccessfulPresent{};
 std::atomic_bool g_startupFinished{};
-std::atomic_bool g_loggedFailure{};
 
 bool GameOwnsForegroundWindow() {
     const HWND foreground = GetForegroundWindow();
@@ -36,9 +34,6 @@ bool PlayEmbedded(WORD resource, bool preserveExistingSound) {
         (preserveExistingSound ? SND_NOSTOP : 0u);
     if (module && PlaySoundW(MAKEINTRESOURCEW(resource), module, flags)) {
         return true;
-    }
-    if (!g_loggedFailure.exchange(true, std::memory_order_acq_rel)) {
-        LogWarning("Embedded UI sound could not be played");
     }
     return false;
 }

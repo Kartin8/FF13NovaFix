@@ -1,14 +1,12 @@
 #include "game/titles/ff13_2/ui/qte/qte_visual_bundles.h"
 
 #include "diagnostics/hook_profiler.h"
-#include "diagnostics/log.h"
 #include "game/core/image_view.h"
 #include "patch/detour32.h"
 
 #include <windows.h>
 
 #include <array>
-#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -110,7 +108,6 @@ void* volatile* g_productManagerGlobal{};
 
 SRWLOCK g_ownerLock = SRWLOCK_INIT;
 std::array<OwnerRecord, kMaximumOwners> g_owners{};
-std::atomic_bool g_ownerRegistryFullLogged{};
 
 template <typename T>
 T ReadAt(const void* object, std::size_t offset) {
@@ -694,12 +691,6 @@ void RegisterOwner(void* owner, NativeMode mode) {
     OwnerRecord* const record = ReserveOwnerLocked(owner);
     if (record) record->activeMode = mode;
     ReleaseSRWLockExclusive(&g_ownerLock);
-    if (record) {
-        g_ownerRegistryFullLogged.store(false, std::memory_order_release);
-    } else if (!g_ownerRegistryFullLogged.exchange(
-                   true, std::memory_order_acq_rel)) {
-        LogWarning("XIII-2 QTE owner registry is full: live switching will remain frozen");
-    }
 }
 
 void UnregisterOwner(void* owner) {

@@ -50,14 +50,6 @@ bool Transaction::WriteBytes(const Write& write, bool replacement,
     const std::vector<std::byte>& source = replacement ? write.replacement : write.expected;
     const memory::WriteResult result = memory::Write(destination, source);
     if (bytesWritten) *bytesWritten = result.bytesWritten;
-    if (!result.protectionsRestored) {
-        LogWarning("Memory protection restore failed: feature=%s offset=0x%zX",
-            featureName_.c_str(), write.offset);
-    }
-    if (result.bytesWritten && !result.instructionCacheFlushed) {
-        LogWarning("Instruction cache flush failed: feature=%s offset=0x%zX error=%lu",
-            featureName_.c_str(), write.offset, GetLastError());
-    }
     return result.Succeeded();
 }
 
@@ -153,15 +145,11 @@ bool Transaction::Revert() {
     for (const Write& write : writes_) {
         if (!memory::IsReadable(region_.data() + write.offset,
                                 write.replacement.size())) {
-            Log("Patch revert failed: memory unavailable feature=%s offset=0x%zX",
-                featureName_.c_str(), write.offset);
             registry::MarkFailure(claim_, registry::State::IntegrityLost);
             ReleaseSRWLockExclusive(&g_patchLock);
             return false;
         }
         if (std::memcmp(region_.data() + write.offset, write.replacement.data(), write.replacement.size()) != 0) {
-            Log("Patch revert blocked by external modification: feature=%s offset=0x%zX",
-                featureName_.c_str(), write.offset);
             registry::MarkFailure(claim_, registry::State::IntegrityLost);
             ReleaseSRWLockExclusive(&g_patchLock);
             return false;
