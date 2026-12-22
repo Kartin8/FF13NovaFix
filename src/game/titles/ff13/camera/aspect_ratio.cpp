@@ -1,9 +1,9 @@
 #include "game/titles/ff13/camera/aspect_ratio.h"
 
-#include "diagnostics/log.h"
 #include "display/aspect_ratio.h"
 #include "game/core/game_profile.h"
 #include "game/core/image_view.h"
+#include "game/shared/camera/fov_adjust.h"
 #include "game/titles/ff13/rendering/composition_aspect.h"
 #include "game/titles/ff13/rendering/movie_aspect.h"
 #include "game/titles/ff13/ui/backdrop/backdrop_capture.h"
@@ -19,18 +19,31 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <memory>
 #include <span>
-#include <utility>
 
 namespace novafix::game::ff13_aspect_ratio {
 namespace {
 
 constexpr std::uint32_t kPerspectiveRva = 0x7BC690u - 0x400000u;
+constexpr std::uint32_t kSetFovRva = 0x7BC160u - 0x400000u;
 constexpr std::uint32_t kCameraDefaultsRva = 0x7BEBC0u - 0x400000u;
 constexpr std::uint32_t kVfxProjectionRva = 0xCE3C70u - 0x400000u;
 
+constexpr std::array<std::uint32_t, 2> kFieldPerspectiveReturnRvas{
+    0x628AABu - 0x400000u,
+    0x6291EAu - 0x400000u,
+};
+constexpr std::array<std::uint32_t, 3> kBattleSetFovReturnRvas{
+    0x58D601u - 0x400000u,
+    0x59FEA1u - 0x400000u,
+    0x5A01A7u - 0x400000u,
+};
+
 constexpr std::array<std::byte, 9> kPerspectivePrefix{
+    std::byte{0x55}, std::byte{0x8B}, std::byte{0xEC}, std::byte{0x83},
+    std::byte{0xEC}, std::byte{0x18}, std::byte{0x89}, std::byte{0x4D},
+    std::byte{0xE8}};
+constexpr std::array<std::byte, 9> kSetFovPrefix{
     std::byte{0x55}, std::byte{0x8B}, std::byte{0xEC}, std::byte{0x83},
     std::byte{0xEC}, std::byte{0x18}, std::byte{0x89}, std::byte{0x4D},
     std::byte{0xE8}};
@@ -68,15 +81,19 @@ constexpr std::array<std::byte, 2> kResolutionPredicateBranch{
 constexpr std::array<std::byte, 2> kResolutionPredicateOr{
     std::byte{0x75}, std::byte{0xEC1E88u - (0xEC1E7Au + 2u)}};
 using PerspectiveFn = int (__thiscall*)(void*, float, float, float, float, int);
+using SetFovFn = int (__thiscall*)(void*, float, int);
 using CameraDefaultsFn = void* (__thiscall*)(void*);
 using VfxProjectionFn = int (__thiscall*)(void*);
 
 INIT_ONCE g_initializeOnce = INIT_ONCE_STATIC_INIT;
 std::atomic_bool g_active{};
+std::uintptr_t g_moduleBase{};
 patch::Detour32 g_perspectiveDetour;
+patch::Detour32 g_setFovDetour;
 patch::Detour32 g_cameraDefaultsDetour;
 patch::Detour32 g_vfxProjectionDetour;
 PerspectiveFn g_perspective{};
+SetFovFn g_setFov{};
 CameraDefaultsFn g_cameraDefaults{};
 VfxProjectionFn g_vfxProjection{};
 template <typename T>
@@ -87,9 +104,23 @@ T& Field(void* object, std::size_t offset) {
 int __fastcall PerspectiveHook(void* camera, void*, float fov,
                               float nearPlane, float farPlane,
                               float aspectValue, int tracked) {
+    if (Supports(Capability::FieldOfView) &&
+        camera_fov::MatchesReturnRva(
+            NOVAFIX_RETURN_ADDRESS(), g_moduleBase,
+            kFieldPerspectiveReturnRvas)) {
+        fov = camera_fov::ApplyHalfFovRadians(fov);
+    }
     const auto aspect = display::CurrentAspectRatio();
     if (aspect.valid && aspect.correctionRequired) aspectValue = aspect.value;
     return g_perspective(camera, fov, nearPlane, farPlane, aspectValue, tracked);
+}
+
+int __fastcall SetFovHook(void* camera, void*, float fov, int tracked) {
+    if (camera_fov::MatchesReturnRva(
+            NOVAFIX_RETURN_ADDRESS(), g_moduleBase, kBattleSetFovReturnRvas)) {
+        fov = camera_fov::ApplyHalfFovRadians(fov);
+    }
+    return g_setFov(camera, fov, tracked);
 }
 
 void* __fastcall CameraDefaultsHook(void* state, void*) {
@@ -120,6 +151,7 @@ BOOL CALLBACK InitializeOnce(PINIT_ONCE, PVOID, PVOID*) {
         !Supports(Capability::ArbitraryAspectRatio)) return TRUE;
     const auto image = ImageView::FromModule(GetModuleHandleW(nullptr));
     if (!image) return TRUE;
+    g_moduleBase = reinterpret_cast<std::uintptr_t>(image->Bytes().data());
 
     const auto target = [&image](std::uint32_t rva) -> void* {
         const auto range = image->At(rva, 1u);
@@ -131,6 +163,7 @@ BOOL CALLBACK InitializeOnce(PINIT_ONCE, PVOID, PVOID*) {
         ff13_ui::gui_aspect::Revert();
         g_vfxProjectionDetour.RevertAndClear(g_vfxProjection);
         g_cameraDefaultsDetour.RevertAndClear(g_cameraDefaults);
+        g_setFovDetour.RevertAndClear(g_setFov);
         g_perspectiveDetour.RevertAndClear(g_perspective);
     };
 
@@ -139,34 +172,27 @@ BOOL CALLBACK InitializeOnce(PINIT_ONCE, PVOID, PVOID*) {
             const_cast<std::byte*>(image->Bytes().data()), image->Bytes().size()),
         patch::registry::Kind::Detour);
     if (!ff13_ui::gui_aspect::RegisterMinimapAspectCalls(calls, *image)) {
-        LogWarning("XIII aspect support disabled: invalid minimap camera contract");
         return TRUE;
     }
     if (!ff13_ui::gui_aspect::RegisterMinimapCameraCalls(calls, *image)) {
-        LogWarning("XIII aspect support disabled: invalid minimap matrix contract");
         return TRUE;
     }
     for (const auto& branch : kResolutionBranches) {
         if (!calls.Add(branch.rva, branch.expected, kBranchNops)) {
-            LogWarning("XIII aspect support disabled: invalid resolution contract");
             return TRUE;
         }
     }
     if (!calls.Add(0xEC1E7Au - 0x400000u,
                    kResolutionPredicateBranch, kResolutionPredicateOr)) {
-        LogWarning("XIII aspect support disabled: invalid resolution predicate");
         return TRUE;
     }
     if (!ff13_ui::menu_aspect::RegisterProductUpdatePatch(calls, *image)) {
-        LogWarning("XIII aspect support disabled: invalid menu update dispatch");
         return TRUE;
     }
     if (!ff13_ui::backdrop_capture::RegisterAllocationCalls(calls, *image)) {
-        LogWarning("XIII aspect support disabled: invalid backdrop allocation contract");
         return TRUE;
     }
     if (!ff13_ui::backdrop_capture::RegisterFlushCalls(calls, *image)) {
-        LogWarning("XIII aspect support disabled: invalid backdrop submission contract");
         return TRUE;
     }
     if (!ff13_composition_aspect::RegisterCompositeCalls(calls, *image) ||
@@ -176,7 +202,6 @@ BOOL CALLBACK InitializeOnce(PINIT_ONCE, PVOID, PVOID*) {
         !ff13_ui::menu_aspect::RegisterNodeTransformCall(calls, *image) ||
         !ff13_ui::menu_aspect::RegisterListScissorCalls(calls, *image) ||
         !ff13_composition_aspect::RegisterSnapshotCall(calls, *image)) {
-        LogWarning("XIII aspect support disabled: invalid presentation contract");
         return TRUE;
     }
     ff13_composition_aspect::Prepare(*image);
@@ -201,16 +226,19 @@ BOOL CALLBACK InitializeOnce(PINIT_ONCE, PVOID, PVOID*) {
         !ff13_ui::menu_aspect::InstallDetours(*image) ||
         !ff13_movie_aspect::InstallPresentDetour(*image)) {
         revert();
-        LogWarning("XIII aspect support disabled: camera/UI contract mismatch");
         return TRUE;
     }
     const auto status = calls.Apply();
     if (status != patch::ApplyStatus::Applied &&
         status != patch::ApplyStatus::AlreadyApplied) {
         revert();
-        LogWarning("XIII aspect support disabled: presentation patch status=%s",
-                   patch::ApplyStatusName(status));
         return TRUE;
+    }
+    if (Supports(Capability::FieldOfView)) {
+        (void)g_setFovDetour.Install(
+            "ff13-camera-fov", target(kSetFovRva),
+            reinterpret_cast<void*>(&SetFovHook), kSetFovPrefix,
+            reinterpret_cast<void**>(&g_setFov));
     }
     g_active.store(true, std::memory_order_release);
     ff13_ui::map_alert_vfx::Install(*image);

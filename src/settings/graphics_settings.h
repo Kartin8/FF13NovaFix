@@ -37,6 +37,7 @@ struct GraphicsSettings {
     bool xiii2ShaderCorrections{true};
     bool xiii2OptimizeShadowPipeline{true};
     bool ff13HardwareShadowPcf{false};
+    float fieldOfViewOffset{0.0f};
 };
 
 void SetGraphicsTitle(game::Title title);
@@ -46,6 +47,7 @@ GraphicsSettings Stored();
 void PreviewGraphics(const GraphicsSettings& value);
 bool CorrectScreenSpaceAlignmentEnabled();
 bool RoundMinimapEnabled();
+float FieldOfViewOffset();
 bool OverridesLauncherGraphics();
 bool Save(const GraphicsSettings& value);
 

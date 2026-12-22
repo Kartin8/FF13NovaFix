@@ -1,12 +1,12 @@
 #include "game/titles/ff13/title_adapter.h"
 #include "game/titles/ff13/camera/aspect_ratio.h"
 
-#include "diagnostics/log.h"
 #include "game/core/image_view.h"
 #include "game/shared/audio/auto_se_debug_bypass.h"
 #include "game/shared/controllers/controller_hotplug.h"
 #include "game/shared/controllers/controller_vibration.h"
 #include "game/shared/timing/facial_animation_timing.h"
+#include "game/shared/timing/map_navigation_timing.h"
 #include "game/titles/ff13/ui/scissor_fix.h"
 #include "game/titles/ff13/animation/motion_blend_correction.h"
 #include "game/titles/ff13/audio/filter_hang_fix.h"
@@ -90,12 +90,8 @@ bool InitializeAutoSeDebugBypass() {
     }
     const auto image = ImageView::FromModule(GetModuleHandleW(nullptr));
     if (!image) return false;
-    const unsigned count = auto_se_debug::Install(
-        *image, kAutoSeDebugContract, g_autoSeDebugHooks);
-    if (count > 0u) {
-        Log("XIII AutoSeDebug bypass installed: %u/2", count);
-    }
-    return count > 0u;
+    return auto_se_debug::Install(
+        *image, kAutoSeDebugContract, g_autoSeDebugHooks) > 0u;
 }
 
 constexpr CapabilityMask kCapabilities =
@@ -116,7 +112,8 @@ constexpr CapabilityMask kCapabilities =
     CapabilityBit(Capability::ArbitraryAspectRatio) |
     CapabilityBit(Capability::AudioFilterHangCorrection) |
     CapabilityBit(Capability::PerformanceOptimization) |
-    CapabilityBit(Capability::NativeNotifications);
+    CapabilityBit(Capability::NativeNotifications) |
+    CapabilityBit(Capability::FieldOfView);
 
 constexpr std::array<BuildDescriptor, 2> kBuilds{{
     {
@@ -137,7 +134,7 @@ constexpr std::array<BuildDescriptor, 2> kBuilds{{
     },
 }};
 
-constexpr std::array<FeatureDescriptor, 14> kFeatures{{
+constexpr std::array<FeatureDescriptor, 15> kFeatures{{
     {"arbitrary-aspect-ratio", Capability::ArbitraryAspectRatio,
      &ff13_aspect_ratio::Initialize, nullptr, nullptr,
      &ff13_aspect_ratio::IsActive},
@@ -146,6 +143,9 @@ constexpr std::array<FeatureDescriptor, 14> kFeatures{{
      &ff13_frame_pacing_runtime::Pump, nullptr},
     {"high-fps-facial-timing", Capability::HighFpsFacialTiming,
      &facial_animation_timing::Initialize, &facial_animation_timing::Pump,
+     nullptr},
+    {"map-navigation-timing", Capability::FramePacing,
+     &map_navigation_timing::Initialize, &map_navigation_timing::Pump,
      nullptr},
     {"dynamic-prompts", Capability::DynamicPrompts,
      &ff13_prompt_mode::Initialize, nullptr, nullptr},

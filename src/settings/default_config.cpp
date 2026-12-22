@@ -66,6 +66,16 @@ void AppendBoolean(std::string& output, std::string_view key,
 }
 
 void AppendGraphics(std::string& output, game::Title title) {
+    if (title == game::Title::LightningReturns) {
+        const GraphicsSettings value{};
+        AppendLine(output, "[Graphics]");
+        AppendLine(output);
+        AppendLine(output, "; CAMERA");
+        AppendLine(output, "; -20..40 degrees (0 = default)");
+        AppendValue(output, "FieldOfViewOffset", value.fieldOfViewOffset);
+        AppendLine(output);
+        return;
+    }
     if (title != game::Title::FinalFantasyXIII &&
         title != game::Title::FinalFantasyXIII2) {
         return;
@@ -107,6 +117,11 @@ void AppendGraphics(std::string& output, game::Title title) {
     }
 
     AppendLine(output);
+    AppendLine(output, "; CAMERA");
+    AppendLine(output, "; -20..40 degrees (0 = default)");
+    AppendValue(output, "FieldOfViewOffset", value.fieldOfViewOffset);
+
+    AppendLine(output);
     AppendLine(output, "; RENDERING FIXES");
     if (title == game::Title::FinalFantasyXIII) {
         AppendBoolean(output, "HighResolutionScissorFix",
@@ -138,16 +153,16 @@ void AppendPerformance(std::string& output, game::Title title) {
     const PerformanceSettings value{};
     AppendLine(output, "[Performance]");
     AppendLine(output);
+    AppendLine(output, "; OUTPUT");
+    AppendLine(output, "; Unlimited | 15..1000");
+    AppendNamedValue(
+        output, "FrameRateLimit", value.frameRateLimit,
+        names::kFrameRateLimit);
+    AppendLine(output, "; GameDefault | Off | On");
+    AppendNamedValue(
+        output, "VSyncMode", static_cast<unsigned>(value.vsyncMode),
+        names::kVSyncMode);
     if (title != game::Title::LightningReturns) {
-        AppendLine(output, "; OUTPUT");
-        AppendLine(output, "; Unlimited | 15..1000");
-        AppendNamedValue(
-            output, "FrameRateLimit", value.frameRateLimit,
-            names::kFrameRateLimit);
-        AppendLine(output, "; GameDefault | Off | On");
-        AppendNamedValue(
-            output, "VSyncMode", static_cast<unsigned>(value.vsyncMode),
-            names::kVSyncMode);
         AppendLine(output, "; Automatic | 24..1000");
         AppendNamedValue(
             output, "RefreshRate", value.refreshRate,
@@ -157,8 +172,8 @@ void AppendPerformance(std::string& output, game::Title title) {
             output, "TripleBuffering",
             static_cast<unsigned>(value.tripleBuffering),
             names::kTripleBuffering);
-        AppendLine(output);
     }
+    AppendLine(output);
 
     AppendLine(output, "; SYSTEM");
     AppendBoolean(output, "ShowFpsCounter", value.showFpsCounter);

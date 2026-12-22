@@ -4,6 +4,7 @@
 #include "game/shared/controllers/controller_vibration.h"
 #include "game/shared/timing/facial_animation_timing.h"
 #include "game/shared/timing/map_navigation_timing.h"
+#include "game/titles/lightning_returns/camera/fov.h"
 #include "game/titles/lightning_returns/naming/chocobo_name.h"
 #include "game/titles/lightning_returns/naming/map_marker_name.h"
 #include "game/titles/lightning_returns/naming/schemata_name.h"
@@ -35,7 +36,8 @@ constexpr CapabilityMask kCapabilities =
     CapabilityBit(Capability::ChocoboRename) |
     CapabilityBit(Capability::PerformanceOptimization) |
     CapabilityBit(Capability::NativeTextEditor) |
-    CapabilityBit(Capability::NativeNotifications);
+    CapabilityBit(Capability::NativeNotifications) |
+    CapabilityBit(Capability::FieldOfView);
 
 constexpr std::array<BuildDescriptor, 1> kBuilds{{
     {
@@ -48,7 +50,9 @@ constexpr std::array<BuildDescriptor, 1> kBuilds{{
     },
 }};
 
-constexpr std::array<FeatureDescriptor, 14> kFeatures{{
+constexpr std::array<FeatureDescriptor, 15> kFeatures{{
+    {"field-of-view", Capability::FieldOfView,
+     &lr_camera_fov::Initialize, nullptr, nullptr},
     {"frame-pacing", Capability::FramePacing,
      &lr_frame_pacing::Initialize, &lr_frame_pacing::Pump, nullptr},
     {"native-addon-menu", Capability::NativeMenuExtensions,

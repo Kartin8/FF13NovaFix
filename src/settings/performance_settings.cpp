@@ -55,15 +55,15 @@ PerformanceSettings Load() {
 
     PerformanceSettings loaded{};
     if (!g_configPath.empty()) {
+        loaded.frameRateLimit = ini::ReadChoice(
+            g_configPath, L"Performance", L"FrameRateLimit",
+            names::kFrameRateLimit, loaded.frameRateLimit);
+        loaded.vsyncMode = static_cast<VSyncMode>(
+            ini::ReadChoice(
+                g_configPath, L"Performance", L"VSyncMode",
+                names::kVSyncMode,
+                static_cast<unsigned>(loaded.vsyncMode)));
         if (presentationControls) {
-            loaded.frameRateLimit = ini::ReadChoice(
-                g_configPath, L"Performance", L"FrameRateLimit",
-                names::kFrameRateLimit, loaded.frameRateLimit);
-            loaded.vsyncMode = static_cast<VSyncMode>(
-                ini::ReadChoice(
-                    g_configPath, L"Performance", L"VSyncMode",
-                    names::kVSyncMode,
-                    static_cast<unsigned>(loaded.vsyncMode)));
             loaded.refreshRate = ini::ReadChoice(
                 g_configPath, L"Performance", L"RefreshRate",
                 names::kRefreshRate, loaded.refreshRate);
@@ -72,8 +72,6 @@ PerformanceSettings Load() {
                     g_configPath, L"Performance", L"TripleBuffering",
                     names::kTripleBuffering,
                     static_cast<unsigned>(loaded.tripleBuffering)));
-        } else {
-            loaded.vsyncMode = VSyncMode::GameDefault;
         }
         loaded.showFpsCounter = ini::ReadBoolean(
             g_configPath, L"Performance", L"ShowFpsCounter",
@@ -151,11 +149,11 @@ bool SavePerformance(const PerformanceSettings& requested) {
         g_presentationControlsEnabled.load(std::memory_order_acquire);
     std::vector<ini::Entry> entries;
     entries.reserve(12);
+    AddSetting(entries, L"FrameRateLimit", value.frameRateLimit,
+               names::kFrameRateLimit);
+    AddSetting(entries, L"VSyncMode",
+               static_cast<unsigned>(value.vsyncMode), names::kVSyncMode);
     if (presentationControls) {
-        AddSetting(entries, L"FrameRateLimit", value.frameRateLimit,
-                   names::kFrameRateLimit);
-        AddSetting(entries, L"VSyncMode",
-                   static_cast<unsigned>(value.vsyncMode), names::kVSyncMode);
         AddSetting(entries, L"RefreshRate", value.refreshRate,
                    names::kRefreshRate);
         AddSetting(entries, L"TripleBuffering",

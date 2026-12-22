@@ -1,9 +1,9 @@
 #include "game/titles/ff13_2/camera/aspect_ratio.h"
 
-#include "diagnostics/log.h"
 #include "display/aspect_ratio.h"
 #include "game/core/game_profile.h"
 #include "game/core/image_view.h"
+#include "game/shared/camera/fov_adjust.h"
 #include "game/titles/ff13_2/ui/gui_aspect.h"
 #include "game/titles/ff13_2/ui/map_alert_vfx.h"
 #include "game/titles/ff13_2/ui/title_vfx_aspect.h"
@@ -25,10 +25,23 @@ namespace {
 constexpr std::uint32_t kFieldCameraLoadRva = 0x001996A0u;
 constexpr std::uint32_t kSceneCameraDefaultsRva = 0x0026B970u;
 constexpr std::uint32_t kSceneCameraPerspectiveRva = 0x00269CD0u;
+constexpr std::uint32_t kSceneCameraSetFovRva = 0x00269B60u;
 constexpr std::uint32_t kVfxCameraProjectionUpdateRva = 0x006E8C20u;
 constexpr std::size_t kFieldAspectOffset = 0x0A1Cu;
 constexpr std::size_t kSceneCameraAspectOffset = 0x30u;
 constexpr std::size_t kVfxCameraAspectOffset = 0x138u;
+
+constexpr std::array<std::uint32_t, 2> kFieldPerspectiveReturnRvas{
+    0x001991E2u,
+    0x001953C9u,
+};
+constexpr std::array<std::uint32_t, 5> kBattleSetFovReturnRvas{
+    0x0010AE36u,
+    0x0011A333u,
+    0x0011A467u,
+    0x0011A551u,
+    0x00122BC7u,
+};
 
 constexpr std::array<std::byte, 13> kFieldCameraLoadPrefix{
     std::byte{0x55}, std::byte{0x8B}, std::byte{0xEC}, std::byte{0x83},
@@ -47,6 +60,11 @@ constexpr std::array<std::byte, 16> kSceneCameraPerspectivePrefix{
     std::byte{0x74}, std::byte{0x95}, std::byte{0x01}, std::byte{0x00},
     std::byte{0x8B}, std::byte{0xF0}, std::byte{0x23}, std::byte{0x35},
 };
+constexpr std::array<std::byte, 10> kSceneCameraSetFovPrefix{
+    std::byte{0x51}, std::byte{0x56}, std::byte{0x57}, std::byte{0x8B},
+    std::byte{0xF9}, std::byte{0xE8}, std::byte{0xE6}, std::byte{0x96},
+    std::byte{0x01}, std::byte{0x00},
+};
 constexpr std::array<std::byte, 16> kVfxCameraProjectionUpdatePrefix{
     std::byte{0x83}, std::byte{0xEC}, std::byte{0x40}, std::byte{0x56},
     std::byte{0x8B}, std::byte{0xF1}, std::byte{0x0F}, std::byte{0xB7},
@@ -58,15 +76,20 @@ using SceneCameraDefaultsFn = void* (__thiscall*)(void* cameraState);
 using SceneCameraPerspectiveFn = void (__thiscall*)(
     void* sceneCamera, float fov, float nearPlane, float farPlane,
     float aspect, int tracked);
+using SceneCameraSetFovFn = int (__thiscall*)(
+    void* sceneCamera, float fov, std::uint8_t index, int tracked);
 using VfxCameraProjectionUpdateFn = int (__thiscall*)(void* camera);
 INIT_ONCE g_initializeOnce = INIT_ONCE_STATIC_INIT;
+std::uintptr_t g_moduleBase{};
 patch::Detour32 g_fieldCameraLoadDetour;
 patch::Detour32 g_sceneCameraDefaultsDetour;
 patch::Detour32 g_sceneCameraPerspectiveDetour;
+patch::Detour32 g_sceneCameraSetFovDetour;
 patch::Detour32 g_vfxCameraProjectionUpdateDetour;
 FieldCameraLoadFn g_originalFieldCameraLoad{};
 SceneCameraDefaultsFn g_originalSceneCameraDefaults{};
 SceneCameraPerspectiveFn g_originalSceneCameraPerspective{};
+SceneCameraSetFovFn g_originalSceneCameraSetFov{};
 VfxCameraProjectionUpdateFn g_originalVfxCameraProjectionUpdate{};
 
 void __fastcall FieldCameraLoadHook(void* fieldCamera, void*) {
@@ -101,11 +124,31 @@ void __fastcall SceneCameraPerspectiveHook(
     const SceneCameraPerspectiveFn original = g_originalSceneCameraPerspective;
     if (!original) return;
 
+    if (Supports(Capability::FieldOfView) &&
+        camera_fov::MatchesReturnRva(
+            NOVAFIX_RETURN_ADDRESS(), g_moduleBase,
+            kFieldPerspectiveReturnRvas)) {
+        fov = camera_fov::ApplyHalfFovRadians(fov);
+    }
+
     const display::AspectRatio aspect = display::CurrentAspectRatio();
     if (aspect.valid && aspect.correctionRequired) {
         aspectValue = aspect.value;
     }
     original(sceneCamera, fov, nearPlane, farPlane, aspectValue, tracked);
+}
+
+int __fastcall SceneCameraSetFovHook(
+    void* sceneCamera, void*, float fov, std::uint8_t index, int tracked) {
+    const SceneCameraSetFovFn original = g_originalSceneCameraSetFov;
+    if (!original) return 0;
+
+    if (index == 0u &&
+        camera_fov::MatchesReturnRva(
+            NOVAFIX_RETURN_ADDRESS(), g_moduleBase, kBattleSetFovReturnRvas)) {
+        fov = camera_fov::ApplyHalfFovRadians(fov);
+    }
+    return original(sceneCamera, fov, index, tracked);
 }
 
 int __fastcall VfxCameraProjectionUpdateHook(void* camera, void*) {
@@ -188,9 +231,9 @@ BOOL CALLBACK InitializeOnce(PINIT_ONCE, PVOID, PVOID*) {
 
     const auto image = ImageView::FromModule(GetModuleHandleW(nullptr));
     if (!image) {
-        LogWarning("XIII-2 aspect ratio correction disabled: main image is unavailable");
         return TRUE;
     }
+    g_moduleBase = reinterpret_cast<std::uintptr_t>(image->Bytes().data());
 
     const auto fieldCameraLoad = image->At(
         kFieldCameraLoadRva, kFieldCameraLoadPrefix.size());
@@ -198,6 +241,8 @@ BOOL CALLBACK InitializeOnce(PINIT_ONCE, PVOID, PVOID*) {
         kSceneCameraDefaultsRva, kSceneCameraDefaultsPrefix.size());
     const auto sceneCameraPerspective = image->At(
         kSceneCameraPerspectiveRva, kSceneCameraPerspectivePrefix.size());
+    const auto sceneCameraSetFov = image->At(
+        kSceneCameraSetFovRva, kSceneCameraSetFovPrefix.size());
     const auto vfxCameraProjectionUpdate = image->At(
         kVfxCameraProjectionUpdateRva,
         kVfxCameraProjectionUpdatePrefix.size());
@@ -215,11 +260,9 @@ BOOL CALLBACK InitializeOnce(PINIT_ONCE, PVOID, PVOID*) {
                     kVfxCameraProjectionUpdatePrefix.data(),
                     kVfxCameraProjectionUpdatePrefix.size()) != 0 ||
         !xiii2_ui::gui_aspect::MatchesContract(*image)) {
-        LogWarning("XIII-2 aspect ratio correction disabled: executable contract mismatch");
         return TRUE;
     }
     if (!xiii2_movie_aspect::Prepare(*image)) {
-        LogWarning("XIII-2 aspect ratio correction disabled: movie contract mismatch");
         return TRUE;
     }
 
@@ -231,18 +274,15 @@ BOOL CALLBACK InitializeOnce(PINIT_ONCE, PVOID, PVOID*) {
         patch::registry::Kind::Detour);
     if (!xiii2_ui::gui_aspect::RegisterMinimapAspectCalls(
             minimapCallsPatch, *image)) {
-        LogWarning("XIII-2 aspect ratio correction disabled: invalid minimap aspect contract");
         xiii2_ui::gui_aspect::ResetPreparedState();
         return TRUE;
     }
     if (!xiii2_ui::gui_aspect::RegisterMinimapMatrixCall(
             minimapCallsPatch, *image)) {
-        LogWarning("XIII-2 aspect ratio correction disabled: invalid minimap matrix contract");
         xiii2_ui::gui_aspect::ResetPreparedState();
         return TRUE;
     }
     if (!RegisterInternalResolutionPatches(minimapCallsPatch, *image)) {
-        LogWarning("XIII-2 aspect ratio correction disabled: invalid internal resolution contract");
         xiii2_ui::gui_aspect::ResetPreparedState();
         return TRUE;
     }
@@ -254,6 +294,7 @@ BOOL CALLBACK InitializeOnce(PINIT_ONCE, PVOID, PVOID*) {
         xiii2_ui::title_vfx_aspect::Revert();
         g_vfxCameraProjectionUpdateDetour.RevertAndClear(
             g_originalVfxCameraProjectionUpdate);
+        g_sceneCameraSetFovDetour.RevertAndClear(g_originalSceneCameraSetFov);
         g_sceneCameraPerspectiveDetour.RevertAndClear(
             g_originalSceneCameraPerspective);
         g_sceneCameraDefaultsDetour.RevertAndClear(
@@ -290,7 +331,6 @@ BOOL CALLBACK InitializeOnce(PINIT_ONCE, PVOID, PVOID*) {
         !xiii2_ui::title_vfx_aspect::Install(*image) ||
         !xiii2_movie_aspect::InstallPresentDetour(*image)) {
         revertHooks();
-        LogWarning("XIII-2 aspect ratio correction disabled: detour installation failed");
         return TRUE;
     }
 
@@ -298,25 +338,31 @@ BOOL CALLBACK InitializeOnce(PINIT_ONCE, PVOID, PVOID*) {
     if (minimapStatus != patch::ApplyStatus::Applied &&
         minimapStatus != patch::ApplyStatus::AlreadyApplied) {
         revertHooks();
-        LogWarning("XIII-2 aspect ratio correction disabled: minimap camera patch status=%s",
-                   patch::ApplyStatusName(minimapStatus));
         return TRUE;
     }
 
     if (!xiii2_movie_aspect::ApplyPrimitivePatch(*image)) {
         minimapCallsPatch.Revert();
         revertHooks();
-        LogWarning("XIII-2 aspect ratio correction disabled: prerender patch failed");
         return TRUE;
     }
 
     if (!xiii2_movie_aspect::ApplyCompositePatch(*image)) {
         minimapCallsPatch.Revert();
         revertHooks();
-        LogWarning("XIII-2 aspect ratio correction disabled: final composite patch failed");
         return TRUE;
     }
 
+    if (Supports(Capability::FieldOfView) && sceneCameraSetFov &&
+        std::memcmp(sceneCameraSetFov->data(), kSceneCameraSetFovPrefix.data(),
+                    kSceneCameraSetFovPrefix.size()) == 0) {
+        (void)g_sceneCameraSetFovDetour.Install(
+            "ff13-2-scene-camera-fov",
+            const_cast<std::byte*>(sceneCameraSetFov->data()),
+            reinterpret_cast<void*>(&SceneCameraSetFovHook),
+            kSceneCameraSetFovPrefix,
+            reinterpret_cast<void**>(&g_originalSceneCameraSetFov));
+    }
     xiii2_ui::map_alert_vfx::Install(*image);
     return TRUE;
 }

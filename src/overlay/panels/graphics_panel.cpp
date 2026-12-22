@@ -7,6 +7,7 @@
 #include "game/titles/ff13/rendering/shadows/hw_pcf.h"
 #include "game/titles/ff13_2/ui/minimap_layout.h"
 #include "game/titles/ff13/ui/minimap_layout.h"
+#include "game/titles/lightning_returns/ui/native_menu_bridge.h"
 #include "settings/graphics_settings.h"
 #include "overlay/panels/settings_widgets.h"
 #include "overlay/ui_state.h"
@@ -275,6 +276,36 @@ bool MinimapResetButton(const char* id, const char* tooltip) {
     return clicked;
 }
 
+void DrawCameraSettings() {
+    if (!game::Supports(game::Capability::FieldOfView)) return;
+    if (!state::CollapsingHeader("Camera", L"GraphicsCamera",
+                                 ImGuiTreeNodeFlags_DefaultOpen)) {
+        return;
+    }
+    if (!widgets::BeginSettingsTable("##CameraSettings")) return;
+    widgets::SettingRow(
+        "Field of view",
+        "Only in field and battle");
+    ImGui::SetNextItemWidth(MinimapSliderWidth());
+    const char* format =
+        g_settings.fieldOfViewOffset == 0.0f ? "Default" : "%+.0f deg";
+    if (ImGui::SliderFloat("##FieldOfViewOffset",
+            &g_settings.fieldOfViewOffset, -20.0f, 40.0f, format,
+            ImGuiSliderFlags_AlwaysClamp)) {
+        g_settings.fieldOfViewOffset =
+            std::round(g_settings.fieldOfViewOffset);
+        g_editPending = true;
+        settings::PreviewGraphics(g_settings);
+    }
+    if (ImGui::IsItemDeactivatedAfterEdit()) FinishGraphicsEdit();
+    if (MinimapResetButton("##ResetFieldOfView",
+                           "Reset field of view to default")) {
+        g_settings.fieldOfViewOffset = 0.0f;
+        SaveSettings();
+    }
+    widgets::EndSettingsTable();
+}
+
 void DrawGraphicsSettings() {
     const bool presentationAvailable = game::Supports(game::Capability::PresentationOverride);
     if (!presentationAvailable) {
@@ -413,6 +444,9 @@ void DrawGraphicsSettings() {
             widgets::EndSettingsTable();
         }
     }
+
+    ImGui::Spacing();
+    DrawCameraSettings();
 
     ImGui::Spacing();
     const bool ff13Title =
@@ -585,6 +619,15 @@ void FinishGraphicsEdit() {
 }
 
 void DrawGraphicsPanel() {
+    if (game::CurrentProfile().title == game::Title::LightningReturns) {
+        EnsureSettings();
+        if (game::lr_native_menu_bridge::Available()) {
+            game::lr_native_menu_bridge::DrawGraphicsSettings();
+            ImGui::Spacing();
+        }
+        DrawCameraSettings();
+        return;
+    }
     EnsureSettings();
     DrawGraphicsSettings();
 }

@@ -1,12 +1,12 @@
 #include "game/titles/ff13_2/title_adapter.h"
 
-#include "diagnostics/log.h"
 #include "game/core/image_view.h"
 #include "game/shared/audio/auto_se_debug_bypass.h"
 #include "game/shared/controllers/controller_hotplug.h"
 #include "game/shared/controllers/controller_vibration.h"
 #include "game/shared/graceful_shutdown.h"
 #include "game/shared/timing/facial_animation_timing.h"
+#include "game/shared/timing/map_navigation_timing.h"
 #include "game/steam/steam_cloud_safety.h"
 #include "game/titles/ff13_2/animation/chain_timing.h"
 #include "game/titles/ff13_2/animation/root_motion.h"
@@ -62,9 +62,6 @@ bool InitializeAutoSeDebugBypass() {
     if (!image) return false;
     const unsigned count = auto_se_debug::Install(
         *image, kAutoSeDebugContract, g_autoSeDebugHooks);
-    if (count > 0u) {
-        Log("XIII-2 AutoSeDebug bypass installed: %u/2", count);
-    }
     return count > 0u;
 }
 
@@ -88,7 +85,8 @@ constexpr CapabilityMask kCapabilities =
     CapabilityBit(Capability::HighResolutionHudSampling) |
     CapabilityBit(Capability::ArbitraryAspectRatio) |
     CapabilityBit(Capability::PerformanceOptimization) |
-    CapabilityBit(Capability::NativeNotifications);
+    CapabilityBit(Capability::NativeNotifications) |
+    CapabilityBit(Capability::FieldOfView);
 
 constexpr std::array<BuildDescriptor, 2> kBuilds{{
     {
@@ -109,7 +107,7 @@ constexpr std::array<BuildDescriptor, 2> kBuilds{{
     },
 }};
 
-constexpr std::array<FeatureDescriptor, 27> kFeatures{{
+constexpr std::array<FeatureDescriptor, 28> kFeatures{{
     {"arbitrary-aspect-ratio", Capability::ArbitraryAspectRatio,
      &xiii2_aspect_ratio::Initialize, nullptr, nullptr},
     {"shared-main-menu-wide-frame", Capability::ArbitraryAspectRatio,
@@ -125,6 +123,9 @@ constexpr std::array<FeatureDescriptor, 27> kFeatures{{
      &xiii2_frame_pacing_runtime::Pump, nullptr},
     {"high-fps-facial-timing", Capability::HighFpsFacialTiming,
      &facial_animation_timing::Initialize, &facial_animation_timing::Pump,
+     nullptr},
+    {"map-navigation-timing", Capability::FramePacing,
+     &map_navigation_timing::Initialize, &map_navigation_timing::Pump,
      nullptr},
     {"root-motion-delta", Capability::FramePacing,
      &xiii2_root_motion::Initialize, &xiii2_root_motion::Pump, nullptr},

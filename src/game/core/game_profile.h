@@ -61,6 +61,7 @@ enum class Capability : std::uint64_t {
     PerformanceOptimization = 1ull << 25,
     NativeTextEditor = 1ull << 26,
     NativeNotifications = 1ull << 27,
+    FieldOfView = 1ull << 28,
 };
 
 using CapabilityMask = std::uint64_t;

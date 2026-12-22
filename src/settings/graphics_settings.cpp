@@ -27,6 +27,7 @@ std::atomic_bool g_launcherIntegration{true};
 std::atomic<game::Title> g_title{game::Title::Unknown};
 std::atomic_bool g_correctScreenSpaceAlignment{true};
 std::atomic_bool g_roundMinimap{false};
+std::atomic<float> g_fieldOfViewOffset{0.0f};
 
 void ApplyLiveFields(GraphicsSettings& target,
                      const GraphicsSettings& source) {
@@ -41,6 +42,9 @@ void ApplyLiveFields(GraphicsSettings& target,
     target.minimapVerticalOffset = source.minimapVerticalOffset;
     target.anisotropicFiltering = source.anisotropicFiltering;
     target.xiii2MipLodBias = source.xiii2MipLodBias;
+    target.fieldOfViewOffset = source.fieldOfViewOffset;
+    g_fieldOfViewOffset.store(
+        source.fieldOfViewOffset, std::memory_order_release);
 }
 
 void BuildPaths() {
@@ -131,6 +135,12 @@ void Normalize(GraphicsSettings& value) {
         std::clamp(value.minimapHorizontalOffset, -16384.0f, 16384.0f);
     value.minimapVerticalOffset =
         std::clamp(value.minimapVerticalOffset, -16384.0f, 16384.0f);
+    if (!std::isfinite(value.fieldOfViewOffset)) {
+        value.fieldOfViewOffset = 0.0f;
+    }
+    value.fieldOfViewOffset =
+        std::clamp(std::round(value.fieldOfViewOffset), -20.0f, 40.0f);
+    if (value.fieldOfViewOffset == 0.0f) value.fieldOfViewOffset = 0.0f;
 }
 
 GraphicsSettings LoadSettings() {
@@ -138,68 +148,76 @@ GraphicsSettings LoadSettings() {
     GraphicsSettings loaded{};
     const bool hasConfig = !g_configPath.empty() && GetFileAttributesW(g_configPath.c_str()) != INVALID_FILE_ATTRIBUTES;
     if (hasConfig) {
-        loaded.overrideLauncherGraphics = ini::ReadBoolean(
-            g_configPath, L"Graphics", L"OverrideLauncherGraphics",
-            loaded.overrideLauncherGraphics);
-        loaded.displayMode = static_cast<DisplayMode>(
-            ini::ReadChoice(
-                g_configPath, L"Graphics", L"DisplayMode",
-                names::kDisplayMode,
-                static_cast<unsigned>(loaded.displayMode)));
-        loaded.monitorIndex = ini::ReadChoice(
-            g_configPath, L"Graphics", L"Monitor", names::kMonitor,
-            loaded.monitorIndex);
-        loaded.width = ReadUnsigned(L"Width", loaded.width);
-        loaded.height = ReadUnsigned(L"Height", loaded.height);
-        loaded.customBackBuffer = ini::ReadBoolean(
-            g_configPath, L"Graphics", L"CustomBackBuffer",
-            loaded.customBackBuffer);
-        loaded.backBufferWidth = ReadUnsigned(
-            L"BackBufferWidth", loaded.backBufferWidth);
-        loaded.backBufferHeight = ReadUnsigned(
-            L"BackBufferHeight", loaded.backBufferHeight);
-        loaded.shadowResolution = ReadUnsigned(L"ShadowResolution", loaded.shadowResolution);
-        loaded.msaaSamples = ReadUnsigned(L"MSAA", loaded.msaaSamples);
-        loaded.highResolutionScissorFix = ini::ReadBoolean(
-            g_configPath, L"Graphics", L"HighResolutionScissorFix",
-            loaded.highResolutionScissorFix);
-        loaded.optimizeUiVertexBuffer = ini::ReadBoolean(
-            g_configPath, L"Graphics", L"OptimizeUiVertexBuffer",
-            loaded.optimizeUiVertexBuffer);
-        loaded.correctScreenSpaceAlignment = ini::ReadBoolean(
-            g_configPath, L"Graphics", L"CorrectScreenSpaceAlignment",
-            loaded.correctScreenSpaceAlignment);
-        loaded.roundMinimap = ini::ReadBoolean(
-            g_configPath, L"Graphics", L"RoundMinimap",
-            loaded.roundMinimap);
-        loaded.minimapScale = ini::ReadFloat(
-            g_configPath, L"Graphics", L"MinimapScale",
-            loaded.minimapScale);
-        loaded.minimapHorizontalOffset = ini::ReadFloat(
-            g_configPath, L"Graphics", L"MinimapHorizontalOffset",
-            loaded.minimapHorizontalOffset);
-        loaded.minimapVerticalOffset = ini::ReadFloat(
-            g_configPath, L"Graphics", L"MinimapVerticalOffset",
-            loaded.minimapVerticalOffset);
-        loaded.anisotropicFiltering = ReadUnsigned(
-            L"AnisotropicFiltering", loaded.anisotropicFiltering);
-        loaded.xiii2MipLodBias = ini::ReadFloat(
-            g_configPath, L"Graphics", L"XIII2MipLodBias",
-            loaded.xiii2MipLodBias);
-        loaded.xiii2ShaderCorrections = ini::ReadBoolean(
-            g_configPath, L"Graphics", L"XIII2ShaderCorrections",
-            loaded.xiii2ShaderCorrections);
-        loaded.xiii2OptimizeShadowPipeline = ini::ReadBoolean(
-            g_configPath, L"Graphics", L"XIII2OptimizeShadowPipeline",
-            loaded.xiii2OptimizeShadowPipeline);
-        loaded.ff13HardwareShadowPcf = ini::ReadBoolean(
-            g_configPath, L"Graphics", L"HardwareShadowPcf",
-            loaded.ff13HardwareShadowPcf);
+        const game::Title title = g_title.load(std::memory_order_acquire);
+        if (title != game::Title::LightningReturns) {
+            loaded.overrideLauncherGraphics = ini::ReadBoolean(
+                g_configPath, L"Graphics", L"OverrideLauncherGraphics",
+                loaded.overrideLauncherGraphics);
+            loaded.displayMode = static_cast<DisplayMode>(
+                ini::ReadChoice(
+                    g_configPath, L"Graphics", L"DisplayMode",
+                    names::kDisplayMode,
+                    static_cast<unsigned>(loaded.displayMode)));
+            loaded.monitorIndex = ini::ReadChoice(
+                g_configPath, L"Graphics", L"Monitor", names::kMonitor,
+                loaded.monitorIndex);
+            loaded.width = ReadUnsigned(L"Width", loaded.width);
+            loaded.height = ReadUnsigned(L"Height", loaded.height);
+            loaded.customBackBuffer = ini::ReadBoolean(
+                g_configPath, L"Graphics", L"CustomBackBuffer",
+                loaded.customBackBuffer);
+            loaded.backBufferWidth = ReadUnsigned(
+                L"BackBufferWidth", loaded.backBufferWidth);
+            loaded.backBufferHeight = ReadUnsigned(
+                L"BackBufferHeight", loaded.backBufferHeight);
+            loaded.shadowResolution = ReadUnsigned(L"ShadowResolution", loaded.shadowResolution);
+            loaded.msaaSamples = ReadUnsigned(L"MSAA", loaded.msaaSamples);
+            loaded.highResolutionScissorFix = ini::ReadBoolean(
+                g_configPath, L"Graphics", L"HighResolutionScissorFix",
+                loaded.highResolutionScissorFix);
+            loaded.optimizeUiVertexBuffer = ini::ReadBoolean(
+                g_configPath, L"Graphics", L"OptimizeUiVertexBuffer",
+                loaded.optimizeUiVertexBuffer);
+            loaded.correctScreenSpaceAlignment = ini::ReadBoolean(
+                g_configPath, L"Graphics", L"CorrectScreenSpaceAlignment",
+                loaded.correctScreenSpaceAlignment);
+            loaded.roundMinimap = ini::ReadBoolean(
+                g_configPath, L"Graphics", L"RoundMinimap",
+                loaded.roundMinimap);
+            loaded.minimapScale = ini::ReadFloat(
+                g_configPath, L"Graphics", L"MinimapScale",
+                loaded.minimapScale);
+            loaded.minimapHorizontalOffset = ini::ReadFloat(
+                g_configPath, L"Graphics", L"MinimapHorizontalOffset",
+                loaded.minimapHorizontalOffset);
+            loaded.minimapVerticalOffset = ini::ReadFloat(
+                g_configPath, L"Graphics", L"MinimapVerticalOffset",
+                loaded.minimapVerticalOffset);
+            loaded.anisotropicFiltering = ReadUnsigned(
+                L"AnisotropicFiltering", loaded.anisotropicFiltering);
+            loaded.xiii2MipLodBias = ini::ReadFloat(
+                g_configPath, L"Graphics", L"XIII2MipLodBias",
+                loaded.xiii2MipLodBias);
+            loaded.xiii2ShaderCorrections = ini::ReadBoolean(
+                g_configPath, L"Graphics", L"XIII2ShaderCorrections",
+                loaded.xiii2ShaderCorrections);
+            loaded.xiii2OptimizeShadowPipeline = ini::ReadBoolean(
+                g_configPath, L"Graphics", L"XIII2OptimizeShadowPipeline",
+                loaded.xiii2OptimizeShadowPipeline);
+            loaded.ff13HardwareShadowPcf = ini::ReadBoolean(
+                g_configPath, L"Graphics", L"HardwareShadowPcf",
+                loaded.ff13HardwareShadowPcf);
+        }
+        loaded.fieldOfViewOffset = ini::ReadFloat(
+            g_configPath, L"Graphics", L"FieldOfViewOffset",
+            loaded.fieldOfViewOffset);
     }
     Normalize(loaded);
     g_correctScreenSpaceAlignment.store(
         loaded.correctScreenSpaceAlignment, std::memory_order_release);
     g_roundMinimap.store(loaded.roundMinimap, std::memory_order_release);
+    g_fieldOfViewOffset.store(
+        loaded.fieldOfViewOffset, std::memory_order_release);
     return loaded;
 }
 
@@ -220,6 +238,7 @@ void AddSetting(std::vector<ini::Entry>& entries, const wchar_t* key,
 
 void AddSetting(std::vector<ini::Entry>& entries, const wchar_t* key,
                 float value) {
+    if (value == 0.0f) value = 0.0f;
     char ascii[32]{};
     const auto formatted = std::to_chars(
         ascii, ascii + sizeof(ascii), value, std::chars_format::fixed, 2);
@@ -235,13 +254,17 @@ void AddSetting(std::vector<ini::Entry>& entries, const wchar_t* key,
 bool SaveConfig(const GraphicsSettings& value) {
     if (g_configPath.empty()) return false;
     const game::Title title = g_title.load(std::memory_order_acquire);
-    if (title == game::Title::LightningReturns) return true;
+    if (title == game::Title::LightningReturns) {
+        std::vector<ini::Entry> entries;
+        AddSetting(entries, L"FieldOfViewOffset", value.fieldOfViewOffset);
+        return ini::WriteValues(g_configPath, L"Graphics", entries);
+    }
     const bool ff13 = title == game::Title::FinalFantasyXIII;
     const bool ff13_2 = title == game::Title::FinalFantasyXIII2;
     const bool unknown = title == game::Title::Unknown;
 
     std::vector<ini::Entry> entries;
-    entries.reserve(24);
+    entries.reserve(25);
     AddSetting(entries, L"OverrideLauncherGraphics",
                value.overrideLauncherGraphics);
     AddSetting(entries, L"DisplayMode",
@@ -273,6 +296,7 @@ bool SaveConfig(const GraphicsSettings& value) {
                value.minimapHorizontalOffset);
     AddSetting(entries, L"MinimapVerticalOffset",
                value.minimapVerticalOffset);
+    AddSetting(entries, L"FieldOfViewOffset", value.fieldOfViewOffset);
     if (ff13_2 || unknown) {
         AddSetting(entries, L"XIII2MipLodBias", value.xiii2MipLodBias);
         AddSetting(entries, L"XIII2ShaderCorrections",
@@ -349,6 +373,11 @@ bool CorrectScreenSpaceAlignmentEnabled() {
 bool RoundMinimapEnabled() {
     g_store.EnsureLoaded(&LoadSettings);
     return g_roundMinimap.load(std::memory_order_acquire);
+}
+
+float FieldOfViewOffset() {
+    g_store.EnsureLoaded(&LoadSettings);
+    return g_fieldOfViewOffset.load(std::memory_order_acquire);
 }
 
 bool Save(const GraphicsSettings& requested) {
