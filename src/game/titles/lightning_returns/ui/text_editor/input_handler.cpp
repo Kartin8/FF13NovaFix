@@ -4,34 +4,29 @@
 
 #include <xinput.h>
 
-#include <array>
-#include <atomic>
-#include <cstddef>
-#include <string>
+#include <string.h>
 
 namespace novafix::game::lr_text_editor::detail {
 namespace {
 
-std::atomic_bool g_controllerConnected{};
-std::atomic<std::uint16_t> g_controllerButtons{};
-std::atomic_bool g_inputReleasePending{};
-std::atomic_uint g_releaseKeyboardKey{};
-std::atomic<std::uint16_t> g_releaseControllerButtons{};
-std::uint16_t g_previousControllerButtons{};
+volatile LONG g_controllerConnected = 0;
+volatile LONG g_controllerButtons = 0;
+volatile LONG g_inputReleasePending = 0;
+volatile LONG g_releaseKeyboardKey = 0;
+volatile LONG g_releaseControllerButtons = 0;
+uint16_t g_previousControllerButtons = 0u;
 
 UINT ActiveKeyboardAnsiCodePage() {
     const HKL layout = GetKeyboardLayout(0);
     const LANGID language = LOWORD(reinterpret_cast<ULONG_PTR>(layout));
     const LCID locale = MAKELCID(language, SORT_DEFAULT);
-    std::array<wchar_t, 16> value{};
-    if (GetLocaleInfoW(
-            locale, LOCALE_IDEFAULTANSICODEPAGE, value.data(),
-            static_cast<int>(value.size())) > 1) {
+    wchar_t value[16] = {};
+    if (GetLocaleInfoW(locale, LOCALE_IDEFAULTANSICODEPAGE, value, 16) > 1) {
         UINT codePage = 0u;
-        for (const wchar_t character : value) {
-            if (character < L'0' || character > L'9') break;
-            codePage = codePage * 10u +
-                       static_cast<UINT>(character - L'0');
+        for (size_t i = 0u; i < 16u; ++i) {
+            const wchar_t ch = value[i];
+            if (ch < L'0' || ch > L'9') break;
+            codePage = codePage * 10u + static_cast<UINT>(ch - L'0');
         }
         if (codePage != 0u) return codePage;
     }
@@ -56,41 +51,42 @@ void ResetCursorBlink(EditorState& state) {
 }
 
 bool RecordControllerState(
-    unsigned userIndex, bool connected, std::uint16_t buttons) {
+    unsigned userIndex, bool connected, uint16_t buttons) {
     if (userIndex != 0u) return false;
-    g_controllerButtons.store(
-        connected ? buttons : 0u, std::memory_order_relaxed);
-    g_controllerConnected.store(connected, std::memory_order_release);
+    InterlockedExchange(&g_controllerButtons, connected ? buttons : 0);
+    InterlockedExchange(&g_controllerConnected, connected ? 1 : 0);
     return true;
 }
 
-std::uint16_t CurrentControllerButtons() {
-    return g_controllerConnected.load(std::memory_order_acquire)
-        ? g_controllerButtons.load(std::memory_order_relaxed)
-        : 0u;
+uint16_t CurrentControllerButtons() {
+    if (InterlockedCompareExchange(&g_controllerConnected, 0, 0) == 0) {
+        return 0u;
+    }
+    return static_cast<uint16_t>(
+        InterlockedCompareExchange(&g_controllerButtons, 0, 0));
 }
 
-void SetPreviousControllerButtons(std::uint16_t buttons) {
+void SetPreviousControllerButtons(uint16_t buttons) {
     g_previousControllerButtons = buttons;
 }
 
 void HandleControllerInput(
     EditorState& state, bool focused, bool connected,
-    std::uint16_t buttons, bool oppositeConfirm) {
+    uint16_t buttons, bool oppositeConfirm) {
     if (!focused || !connected) {
         g_previousControllerButtons = connected ? buttons : 0u;
         return;
     }
 
-    const std::uint16_t pressed = static_cast<std::uint16_t>(
-        buttons & ~g_previousControllerButtons);
+    const uint16_t pressed =
+        static_cast<uint16_t>(buttons & ~g_previousControllerButtons);
     g_previousControllerButtons = buttons;
     if (!pressed) return;
 
     ResetCursorBlink(state);
-    const std::uint16_t submitButton = oppositeConfirm
+    const uint16_t submitButton = oppositeConfirm
         ? XINPUT_GAMEPAD_B : XINPUT_GAMEPAD_A;
-    const std::uint16_t cancelButton = oppositeConfirm
+    const uint16_t cancelButton = oppositeConfirm
         ? XINPUT_GAMEPAD_A : XINPUT_GAMEPAD_B;
     if (pressed & submitButton) {
         state.closeRequested = true;
@@ -108,9 +104,9 @@ void HandleControllerInput(
         }
         state.refreshRequested = true;
     } else if ((pressed & XINPUT_GAMEPAD_DPAD_RIGHT) &&
-               state.cursor < state.text.size()) {
+               state.cursor < state.textLen) {
         ++state.cursor;
-        if (state.cursor < state.text.size() &&
+        if (state.cursor < state.textLen &&
             IS_LOW_SURROGATE(state.text[state.cursor])) {
             ++state.cursor;
         }
@@ -119,54 +115,57 @@ void HandleControllerInput(
 }
 
 void BeginInputRelease(const EditorState& state) {
-    g_releaseKeyboardKey.store(
-        state.releaseKeyboardKey, std::memory_order_relaxed);
-    g_releaseControllerButtons.store(
-        state.releaseControllerButtons, std::memory_order_relaxed);
-    g_inputReleasePending.store(
-        state.releaseKeyboardKey != 0u ||
-            state.releaseControllerButtons != 0u,
-        std::memory_order_release);
+    InterlockedExchange(
+        &g_releaseKeyboardKey, static_cast<LONG>(state.releaseKeyboardKey));
+    InterlockedExchange(
+        &g_releaseControllerButtons,
+        static_cast<LONG>(state.releaseControllerButtons));
+    InterlockedExchange(
+        &g_inputReleasePending,
+        (state.releaseKeyboardKey != 0u ||
+         state.releaseControllerButtons != 0u) ? 1 : 0);
     g_previousControllerButtons = 0u;
 }
 
 void UpdateInputReleaseLatch() {
-    if (!g_inputReleasePending.load(std::memory_order_acquire)) return;
+    if (InterlockedCompareExchange(&g_inputReleasePending, 0, 0) == 0) return;
 
-    const unsigned keyboardKey =
-        g_releaseKeyboardKey.load(std::memory_order_relaxed);
-    if (keyboardKey != 0u &&
+    const LONG keyboardKey =
+        InterlockedCompareExchange(&g_releaseKeyboardKey, 0, 0);
+    if (keyboardKey != 0 &&
         (GetAsyncKeyState(static_cast<int>(keyboardKey)) & 0x8000) == 0) {
-        g_releaseKeyboardKey.store(0u, std::memory_order_relaxed);
+        InterlockedExchange(&g_releaseKeyboardKey, 0);
     }
 
-    const std::uint16_t controllerButtons =
-        g_releaseControllerButtons.load(std::memory_order_relaxed);
-    if (controllerButtons != 0u &&
-        (g_controllerButtons.load(std::memory_order_relaxed) &
-         controllerButtons) == 0u) {
-        g_releaseControllerButtons.store(0u, std::memory_order_relaxed);
+    const LONG controllerButtons =
+        InterlockedCompareExchange(&g_releaseControllerButtons, 0, 0);
+    if (controllerButtons != 0 &&
+        (InterlockedCompareExchange(&g_controllerButtons, 0, 0) &
+         controllerButtons) == 0) {
+        InterlockedExchange(&g_releaseControllerButtons, 0);
     }
 
-    if (g_releaseKeyboardKey.load(std::memory_order_relaxed) == 0u &&
-        g_releaseControllerButtons.load(std::memory_order_relaxed) == 0u) {
-        g_inputReleasePending.store(false, std::memory_order_release);
+    if (InterlockedCompareExchange(&g_releaseKeyboardKey, 0, 0) == 0 &&
+        InterlockedCompareExchange(&g_releaseControllerButtons, 0, 0) == 0) {
+        InterlockedExchange(&g_inputReleasePending, 0);
     }
 }
 
 bool InputReleasePending() {
-    return g_inputReleasePending.load(std::memory_order_acquire);
+    return InterlockedCompareExchange(&g_inputReleasePending, 0, 0) != 0;
 }
 
 bool ConsumeReleasedKeyboardMessage(const MSG& message) {
     if (!InputReleasePending() ||
-        (message.message != WM_KEYUP &&
-         message.message != WM_SYSKEYUP) ||
-        message.wParam !=
-            g_releaseKeyboardKey.load(std::memory_order_relaxed)) {
+        (message.message != WM_KEYUP && message.message != WM_SYSKEYUP)) {
         return false;
     }
-    g_releaseKeyboardKey.store(0u, std::memory_order_relaxed);
+    const unsigned releasedKey = static_cast<unsigned>(
+        InterlockedCompareExchange(&g_releaseKeyboardKey, 0, 0));
+    if (releasedKey == 0u || message.wParam != releasedKey) {
+        return false;
+    }
+    InterlockedExchange(&g_releaseKeyboardKey, 0);
     UpdateInputReleaseLatch();
     return true;
 }
@@ -211,9 +210,9 @@ bool HandleKeyboardMessage(
             }
             return true;
         case VK_RIGHT:
-            if (state.cursor < state.text.size()) {
+            if (state.cursor < state.textLen) {
                 ++state.cursor;
-                if (state.cursor < state.text.size() &&
+                if (state.cursor < state.textLen &&
                     IS_LOW_SURROGATE(state.text[state.cursor])) {
                     ++state.cursor;
                 }
@@ -225,30 +224,37 @@ bool HandleKeyboardMessage(
             state.refreshRequested = true;
             return true;
         case VK_END:
-            state.cursor = state.text.size();
+            state.cursor = state.textLen;
             state.refreshRequested = true;
             return true;
         case VK_BACK:
             if (state.cursor > 0u) {
-                std::size_t begin = state.cursor - 1u;
+                size_t begin = state.cursor - 1u;
                 if (begin > 0u && IS_LOW_SURROGATE(state.text[begin]) &&
                     IS_HIGH_SURROGATE(state.text[begin - 1u])) {
                     --begin;
                 }
-                state.text.erase(begin, state.cursor - begin);
+                const size_t removed = state.cursor - begin;
+                memmove(state.text + begin, state.text + state.cursor,
+                        (state.textLen - state.cursor + 1u) * sizeof(wchar_t));
+                state.textLen -= removed;
                 state.cursor = begin;
                 state.refreshRequested = true;
             }
             return true;
         case VK_DELETE:
-            if (state.cursor < state.text.size()) {
-                std::size_t length = 1u;
+            if (state.cursor < state.textLen) {
+                size_t removed = 1u;
                 if (IS_HIGH_SURROGATE(state.text[state.cursor]) &&
-                    state.cursor + 1u < state.text.size() &&
+                    state.cursor + 1u < state.textLen &&
                     IS_LOW_SURROGATE(state.text[state.cursor + 1u])) {
-                    length = 2u;
+                    removed = 2u;
                 }
-                state.text.erase(state.cursor, length);
+                memmove(state.text + state.cursor,
+                        state.text + state.cursor + removed,
+                        (state.textLen - state.cursor - removed + 1u) *
+                            sizeof(wchar_t));
+                state.textLen -= removed;
                 state.refreshRequested = true;
             }
             return true;
@@ -261,26 +267,29 @@ bool HandleKeyboardMessage(
         return true;
     }
 
-    std::wstring insertion;
+    wchar_t insertion[2] = {};
+    size_t insertionLen = 0u;
     if (unicodeMessage) {
-        const wchar_t character = static_cast<wchar_t>(message.wParam);
-        if (character < L' ' || character == 0x7Fu) return true;
-        if (IS_HIGH_SURROGATE(character)) {
-            state.pendingHighSurrogate = character;
+        const wchar_t ch = static_cast<wchar_t>(message.wParam);
+        if (ch < L' ' || ch == 0x7Fu) return true;
+        if (IS_HIGH_SURROGATE(ch)) {
+            state.pendingHighSurrogate = ch;
             return true;
         }
-        if (IS_LOW_SURROGATE(character) && state.pendingHighSurrogate) {
-            insertion.push_back(state.pendingHighSurrogate);
-            insertion.push_back(character);
-        } else if (!IS_LOW_SURROGATE(character)) {
-            insertion.push_back(character);
+        if (IS_LOW_SURROGATE(ch) && state.pendingHighSurrogate) {
+            insertion[0] = state.pendingHighSurrogate;
+            insertion[1] = ch;
+            insertionLen = 2u;
+        } else if (!IS_LOW_SURROGATE(ch)) {
+            insertion[0] = ch;
+            insertionLen = 1u;
         }
         state.pendingHighSurrogate = 0;
         state.pendingAnsiLeadByte = 0;
     } else {
         const char byte = static_cast<char>(message.wParam & 0xFFu);
         const UINT codePage = ActiveKeyboardAnsiCodePage();
-        std::array<char, 2> encoded{};
+        char encoded[2] = {};
         int byteCount = 1;
         if (state.pendingAnsiLeadByte) {
             encoded[0] = state.pendingAnsiLeadByte;
@@ -294,30 +303,35 @@ bool HandleKeyboardMessage(
             encoded[0] = byte;
         }
 
-        std::array<wchar_t, 2> decoded{};
-        int characters = MultiByteToWideChar(
-            codePage, MB_ERR_INVALID_CHARS, encoded.data(), byteCount,
-            decoded.data(), static_cast<int>(decoded.size()));
-        if (characters <= 0) {
-            characters = MultiByteToWideChar(
-                codePage, 0, encoded.data(), byteCount, decoded.data(),
-                static_cast<int>(decoded.size()));
+        int chars = MultiByteToWideChar(
+            codePage, MB_ERR_INVALID_CHARS, encoded, byteCount, insertion, 2);
+        if (chars <= 0) {
+            chars = MultiByteToWideChar(
+                codePage, 0, encoded, byteCount, insertion, 2);
         }
-        if (characters <= 0) return true;
-        insertion.assign(decoded.data(), static_cast<std::size_t>(characters));
+        if (chars <= 0) return true;
+        insertionLen = static_cast<size_t>(chars);
         state.pendingHighSurrogate = 0;
     }
 
-    if (insertion.size() == 1u &&
+    if (insertionLen == 1u &&
         (insertion[0] < L' ' || insertion[0] == 0x7Fu)) {
         return true;
     }
-    if (insertion.empty() ||
-        UnicodeCharacterCount(state.text) >= state.maximumCharacters) {
+    if (insertionLen == 0u ||
+        state.textLen + insertionLen >= kMaxEditorWideUnits ||
+        UnicodeCharacterCount(state.text, state.textLen) >=
+            state.maximumCharacters) {
         return true;
     }
-    state.text.insert(state.cursor, insertion);
-    state.cursor += insertion.size();
+
+    memmove(state.text + state.cursor + insertionLen,
+            state.text + state.cursor,
+            (state.textLen - state.cursor + 1u) * sizeof(wchar_t));
+    memcpy(state.text + state.cursor, insertion,
+           insertionLen * sizeof(wchar_t));
+    state.textLen += insertionLen;
+    state.cursor += insertionLen;
     state.refreshRequested = true;
     return true;
 }

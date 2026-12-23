@@ -152,7 +152,6 @@ set(NOVAFIX_SOURCES
     src/game/titles/lightning_returns/naming/schemata_name.cpp
     src/game/titles/lightning_returns/snapshot/capture_pipeline.cpp
     src/game/titles/lightning_returns/snapshot/image_capture.cpp
-    src/game/titles/lightning_returns/snapshot/message_editor_redirect.cpp
     src/game/titles/lightning_returns/snapshot/mode_controller.cpp
     src/game/titles/lightning_returns/snapshot/outerworld_menu.cpp
     src/game/titles/lightning_returns/ui/native_menu_bridge.cpp

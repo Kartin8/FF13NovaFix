@@ -83,7 +83,7 @@ constexpr std::array<FeatureDescriptor, 15> kFeatures{{
     {"native-schemata-rename", Capability::SchemataRename,
      &lr_schemata_rename::Initialize, nullptr, nullptr},
     {"native-map-marker-rename", Capability::MapMarkerRename,
-     &lr_map_marker_rename::Initialize, &lr_map_marker_rename::Pump, nullptr},
+     &lr_map_marker_rename::Initialize, nullptr, nullptr},
     {"render-opt", Capability::PerformanceOptimization,
      &lr_render_opt::Initialize, nullptr, nullptr},
     {"loader-opt", Capability::PerformanceOptimization,

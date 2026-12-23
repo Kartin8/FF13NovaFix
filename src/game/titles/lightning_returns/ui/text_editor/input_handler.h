@@ -4,7 +4,7 @@
 
 #include <windows.h>
 
-#include <cstdint>
+#include <stdint.h>
 
 namespace novafix::game::lr_text_editor::detail {
 
@@ -14,12 +14,12 @@ void InitializeInput(EditorState& state);
 void ResetCursorBlink(EditorState& state);
 
 bool RecordControllerState(
-    unsigned userIndex, bool connected, std::uint16_t buttons);
-std::uint16_t CurrentControllerButtons();
-void SetPreviousControllerButtons(std::uint16_t buttons);
+    unsigned userIndex, bool connected, uint16_t buttons);
+uint16_t CurrentControllerButtons();
+void SetPreviousControllerButtons(uint16_t buttons);
 void HandleControllerInput(
     EditorState& state, bool focused, bool connected,
-    std::uint16_t buttons, bool oppositeConfirm);
+    uint16_t buttons, bool oppositeConfirm);
 
 void BeginInputRelease(const EditorState& state);
 void UpdateInputReleaseLatch();

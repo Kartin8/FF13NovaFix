@@ -2,23 +2,17 @@
 
 #include "game/titles/lightning_returns/ui/text_editor/editor.h"
 
-#include <cstddef>
-#include <string>
-#include <string_view>
-#include <vector>
+#include <stddef.h>
 
 namespace novafix::game::lr_text_editor::detail {
 
-std::size_t UnicodeCharacterCount(std::wstring_view text);
-void TrimToMaximum(std::wstring& text, std::size_t maximumCharacters);
-bool WideToUtf8(std::wstring_view source, std::string& result);
-bool Utf8ToWide(std::string_view source, std::wstring& result);
-bool GameTextToWideString(
-    const NativeApi& api, const char* source, std::wstring& result);
-bool BuildNativeText(
-    const NativeApi& api, std::wstring_view source,
-    std::vector<char>& text);
-bool Utf8ToGameText(
-    const NativeApi& api, std::string_view source, std::string& text);
+size_t UnicodeCharacterCount(const wchar_t* text, size_t len);
+size_t TrimToMaximum(wchar_t* text, size_t len, size_t maximumCharacters);
+bool WideToUtf8(const wchar_t* src, size_t srcLen,
+                char* dst, size_t dstCap, size_t& outLen);
+bool Utf8ToWide(const char* src, size_t srcLen,
+                wchar_t* dst, size_t dstCap, size_t& outLen);
+bool BuildNativeText(const NativeApi& api, const wchar_t* src, size_t srcLen,
+                     char* dst, size_t dstCap, size_t& outLen);
 
 } // namespace novafix::game::lr_text_editor::detail
