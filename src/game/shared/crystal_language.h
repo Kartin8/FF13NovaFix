@@ -59,4 +59,12 @@ inline constexpr const T& LookupByNativeLanguageId(
     return table[static_cast<std::size_t>(language)];
 }
 
+template <typename T>
+inline constexpr const T& LookupByNativeLanguageId(
+    const T (&table)[8], int nativeId) {
+    const auto language = FromNativeLanguageId(nativeId)
+        .value_or(settings::InterfaceLanguage::English);
+    return table[static_cast<std::size_t>(language)];
+}
+
 } // namespace novafix::game
