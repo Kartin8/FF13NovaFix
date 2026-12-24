@@ -2,7 +2,6 @@
 
 #include "patch/iat_hook.h"
 #include "diagnostics/hook_profiler.h"
-#include "diagnostics/log.h"
 #include "compat/addons/native_notifications.h"
 #include "game/core/game_profile.h"
 #include "game/core/image_view.h"
@@ -189,12 +188,10 @@ DWORD WINAPI XInputGetStateHook(DWORD userIndex, XINPUT_STATE* state) {
 }
 
 void InstallXInputActivityHook() {
-    if (!PatchExecutableImportOrdinal(
-            "XINPUT1_3.dll", kXInputGetStateOrdinal,
-            reinterpret_cast<void*>(&XInputGetStateHook),
-            reinterpret_cast<void**>(&g_originalXInputGetState))) {
-        LogWarning("LR XInput activity observer unavailable: forced prompt modes still work");
-    }
+    (void)PatchExecutableImportOrdinal(
+        "XINPUT1_3.dll", kXInputGetStateOrdinal,
+        reinterpret_cast<void*>(&XInputGetStateHook),
+        reinterpret_cast<void**>(&g_originalXInputGetState));
 }
 
 char __fastcall PromptRefreshHook(void* state, void*) {
@@ -256,7 +253,6 @@ BOOL CALLBACK Initialize(PINIT_ONCE, PVOID, PVOID*) {
 
     const auto image = ImageView::FromModule(GetModuleHandleW(nullptr));
     if (!image) {
-        LogWarning("LR dynamic prompts disabled: main image unavailable");
         return TRUE;
     }
 
@@ -270,7 +266,6 @@ BOOL CALLBACK Initialize(PINIT_ONCE, PVOID, PVOID*) {
         kPlatformStateGlobalRva, sizeof(void*));
     if (!promptRefreshRange || !platformQueryRange ||
         !nativeConfirmLayout || !platformStateGlobal) {
-        LogWarning("LR dynamic prompts disabled: RVA contract is outside the image");
         return TRUE;
     }
 
@@ -288,7 +283,6 @@ BOOL CALLBACK Initialize(PINIT_ONCE, PVOID, PVOID*) {
                     promptRefreshPrefix.size()) != 0 ||
         std::memcmp(platformQuery, platformQueryPrefix.data(),
                     platformQueryPrefix.size()) != 0) {
-        LogWarning("LR dynamic prompts disabled: executable contract mismatch");
         return TRUE;
     }
     g_nativeConfirmLayout = reinterpret_cast<const std::byte*>(
@@ -301,7 +295,6 @@ BOOL CALLBACK Initialize(PINIT_ONCE, PVOID, PVOID*) {
             reinterpret_cast<void*>(&PlatformQueryHook), platformQueryPrefix,
             reinterpret_cast<void**>(&g_originalPlatformQuery))) {
         lr_prompt_guides::Revert();
-        LogWarning("LR dynamic prompts disabled: platform selector hook failed");
         return TRUE;
     }
 
@@ -309,12 +302,8 @@ BOOL CALLBACK Initialize(PINIT_ONCE, PVOID, PVOID*) {
             "lr-prompt-native-refresh", promptRefresh,
             reinterpret_cast<void*>(&PromptRefreshHook), promptRefreshPrefix,
             reinterpret_cast<void**>(&g_originalPromptRefresh))) {
-        if (!g_platformQueryDetour.RevertAndClear(
-                g_originalPlatformQuery)) {
-            LogError("LR platform selector rollback refused: live binding retained");
-        }
+        (void)g_platformQueryDetour.RevertAndClear(g_originalPlatformQuery);
         lr_prompt_guides::Revert();
-        LogWarning("LR dynamic prompts disabled: native refresh hook failed");
         return TRUE;
     }
 

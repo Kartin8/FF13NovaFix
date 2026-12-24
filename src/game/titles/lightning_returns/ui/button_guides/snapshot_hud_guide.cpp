@@ -1,6 +1,5 @@
 #include "game/titles/lightning_returns/ui/button_guides/snapshot_hud_guide.h"
 
-#include "diagnostics/log.h"
 #include "game/shared/crystal_language.h"
 
 #include <array>
@@ -21,6 +20,11 @@ constexpr std::size_t kGuiProductTransformBytes = 0x40u;
 constexpr std::size_t kGuiProductPositionXOffset = 0x58u;
 constexpr std::size_t kGuiProductPositionYOffset = 0x5Cu;
 constexpr std::size_t kGuiProductDirtyFlagsOffset = 0xA4u;
+constexpr std::size_t kGuiProductNodeIdOffset = 0x9Cu;
+constexpr std::size_t kCameraLayoutFactoryOffset = 0x58u;
+constexpr int kCameraLayoutPrefabId = 3033;
+constexpr int kLightningRowNodeId = 3044;
+constexpr int kTakeRowNodeId = 3091;
 constexpr std::size_t kTextLabelInnerPositionXOffset = 0x11Cu;
 constexpr std::size_t kTextLabelMeasuredWidthOffset = 0x1E0u;
 constexpr std::size_t kTextLabelFontConfigOffset = 0x1FCu;
@@ -77,6 +81,52 @@ void DestroyUnattachedGuiProduct(void* product) {
     VirtualDestructorFn destructor{};
     std::memcpy(&destructor, vtable, sizeof(destructor));
     if (destructor) destructor(product, 1);
+}
+
+bool DetachOwnedChild(void* parent, void* child) {
+    if (!parent || !child) return false;
+
+    void* prev{};
+    void* next{};
+    ReadObjectField(child, kGuiProductPreviousSiblingOffset, prev);
+    ReadObjectField(child, kGuiProductNextSiblingOffset, next);
+
+    if (prev) {
+        std::memcpy(static_cast<std::byte*>(prev) + kGuiProductNextSiblingOffset,
+                    &next, sizeof(next));
+    } else {
+        std::memcpy(static_cast<std::byte*>(parent) + kGuiProductFirstChildOffset,
+                    &next, sizeof(next));
+    }
+    if (next) {
+        std::memcpy(static_cast<std::byte*>(next) + kGuiProductPreviousSiblingOffset,
+                    &prev, sizeof(prev));
+    } else {
+        std::memcpy(static_cast<std::byte*>(parent) + kGuiProductLastChildOffset,
+                    &prev, sizeof(prev));
+    }
+
+    void* nullPtr = nullptr;
+    auto* const childBytes = static_cast<std::byte*>(child);
+    std::memcpy(childBytes + kGuiProductParentOffset, &nullPtr, sizeof(nullPtr));
+    std::memcpy(childBytes + kGuiProductPreviousSiblingOffset, &nullPtr, sizeof(nullPtr));
+    std::memcpy(childBytes + kGuiProductNextSiblingOffset, &nullPtr, sizeof(nullPtr));
+    return true;
+}
+
+void ClearSubtreeNodeIds(void* node) {
+    if (!node) return;
+    const std::int32_t clearedId = -1;
+    std::memcpy(static_cast<std::byte*>(node) + kGuiProductNodeIdOffset,
+                &clearedId, sizeof(clearedId));
+    void* child{};
+    ReadObjectField(node, kGuiProductFirstChildOffset, child);
+    while (child) {
+        void* next{};
+        ReadObjectField(child, kGuiProductNextSiblingOffset, next);
+        ClearSubtreeNodeIds(child);
+        child = next;
+    }
 }
 
 bool AttachOwnedChild(void* parent, void* child) {
@@ -216,8 +266,7 @@ float AlignLeftOrigin(void* container, float baseX, void* referenceLabel,
     }
 
     const float adjustment =
-        referenceInnerX - standaloneInnerX + authoredRowStepX +
-        kAuthoredOffsetX;
+        referenceInnerX - standaloneInnerX + authoredRowStepX;
     if (adjustment < -512.0f || adjustment > 512.0f) return 0.0f;
 
     const float alignedX = baseX + adjustment;
@@ -232,17 +281,9 @@ float AlignLeftOrigin(void* container, float baseX, void* referenceLabel,
 
 bool Create(void* camera, const NativeApi& api, CreatedGuide& created) {
     created = {};
-    const auto reject = [](const char* reason) {
-        Log("LR standalone Snapshot HUD guide rejected: %s",
-            reason);
+    if (!camera || !api.layoutNodeFind || !api.textLabelRebuild ||
+        !api.guiTextLabelVtable || !api.gameLanguage || !api.wideToText) {
         return false;
-    };
-    if (!camera || !api.layoutNodeFind || !api.allocate ||
-        !api.guiComponentConstructor || !api.textLabelBaseConstructor ||
-        !api.textLabelTailConstructor || !api.textLabelInitialize ||
-        !api.textLabelRebuild || !api.textLabelGeometry ||
-        !api.gameLanguage || !api.wideToText) {
-        return reject("constructor functions unavailable");
     }
 
     void* layoutRoot{};
@@ -261,11 +302,107 @@ bool Create(void* camera, const NativeApi& api, CreatedGuide& created) {
         CallVirtualNoArgument(takeLayoutNode, 16u);
     void* const takeLabel = CallVirtualNoArgument(takeNodePayload, 72u);
     if (!layoutNode || !layoutParent || !originalLabel) {
-        return reject("authored guide node, parent, or source label unavailable");
+        return false;
     }
 
     if (!BuildSource(api, created)) {
-        return reject("localized native text conversion failed");
+        return false;
+    }
+
+    // clone the whole authored row (3044) so our extra HUD guide gets the same
+    // slanted black backing plate as the 5 native rows
+    void* layoutFactory{};
+    if (api.layoutCreate &&
+        ReadObjectField(camera, kCameraLayoutFactoryOffset, layoutFactory) &&
+        layoutFactory) {
+        void* const lightningRow =
+            api.layoutNodeFind(layoutRoot, kLightningRowNodeId);
+        void* rowParent{};
+        ReadObjectField(lightningRow, kGuiProductParentOffset, rowParent);
+        if (lightningRow && rowParent) {
+            void* const takeRow =
+                api.layoutNodeFind(layoutRoot, kTakeRowNodeId);
+            void* const tempRoot =
+                api.layoutCreate(layoutFactory, kCameraLayoutPrefabId);
+            void* const clonedRow = tempRoot
+                ? api.layoutNodeFind(tempRoot, kLightningRowNodeId)
+                : nullptr;
+            void* clonedRowParent{};
+            ReadObjectField(clonedRow, kGuiProductParentOffset, clonedRowParent);
+            void* const clonedLabelNode = clonedRow
+                ? api.layoutNodeFind(clonedRow, kLightningGuideNodeId)
+                : nullptr;
+            void* const clonedPayload =
+                CallVirtualNoArgument(clonedLabelNode, 16u);
+            void* const clonedLabel = CallVirtualNoArgument(clonedPayload, 72u);
+
+            void* clonedVtable{};
+            if (clonedRow && clonedRowParent && clonedLabelNode &&
+                clonedLabel &&
+                ReadObjectField(clonedLabel, 0u, clonedVtable) &&
+                clonedVtable) {
+                DetachOwnedChild(clonedRowParent, clonedRow);
+                DestroyUnattachedGuiProduct(tempRoot);
+                ClearSubtreeNodeIds(clonedRow);
+
+                auto* const clonedRowBytes = static_cast<std::byte*>(clonedRow);
+                std::memcpy(clonedRowBytes + kGuiProductTransformOffset,
+                            static_cast<std::byte*>(lightningRow) +
+                                kGuiProductTransformOffset,
+                            kGuiProductTransformBytes);
+
+                float rowX{};
+                float rowY{};
+                ReadObjectField(lightningRow, kGuiProductPositionXOffset, rowX);
+                ReadObjectField(lightningRow, kGuiProductPositionYOffset, rowY);
+                float stepX = 16.0f;
+                float stepY = 24.0f;
+                if (takeRow) {
+                    float takeX{};
+                    float takeY{};
+                    if (ReadObjectField(takeRow, kGuiProductPositionXOffset, takeX) &&
+                        ReadObjectField(takeRow, kGuiProductPositionYOffset, takeY)) {
+                        const float dx = rowX - takeX;
+                        const float dy = takeY - rowY;
+                        if (dx >= -64.0f && dx <= 64.0f) stepX = dx;
+                        if (dy >= 8.0f && dy <= 96.0f) stepY = dy;
+                    }
+                }
+                rowX += stepX;
+                rowY -= stepY;
+                std::memcpy(clonedRowBytes + kGuiProductPositionXOffset, &rowX, sizeof(rowX));
+                std::memcpy(clonedRowBytes + kGuiProductPositionYOffset, &rowY, sizeof(rowY));
+                *reinterpret_cast<std::uint32_t*>(
+                    clonedRowBytes + kGuiProductDirtyFlagsOffset) |= 4u;
+
+                api.textLabelRebuild(clonedLabel, created.source.data(), 0);
+                float labelBaseX{};
+                ReadObjectField(clonedLabelNode, kGuiProductPositionXOffset, labelBaseX);
+                (void)AlignLeftOrigin(
+                    clonedLabelNode, labelBaseX, originalLabel, clonedLabel, 0.0f);
+                *reinterpret_cast<std::uint32_t*>(
+                    static_cast<std::byte*>(clonedLabel) + kGuiProductDirtyFlagsOffset) |= 4u;
+
+                if (AttachOwnedChild(rowParent, clonedRow)) {
+                    created.label = clonedLabel;
+                    created.vtable = clonedVtable;
+                    created.alignmentContainer = clonedLabelNode;
+                    created.alignmentReferenceLabel = originalLabel;
+                    created.alignmentBaseX = labelBaseX;
+                    created.alignmentRowStepX = 0.0f;
+                    return true;
+                }
+                DestroyUnattachedGuiProduct(clonedRow);
+            } else if (tempRoot) {
+                DestroyUnattachedGuiProduct(tempRoot);
+            }
+        }
+    }
+
+    if (!api.allocate || !api.guiComponentConstructor ||
+        !api.textLabelBaseConstructor || !api.textLabelTailConstructor ||
+        !api.textLabelInitialize || !api.textLabelGeometry) {
+        return false;
     }
 
     void* originalVtable{};
@@ -298,14 +435,14 @@ bool Create(void* camera, const NativeApi& api, CreatedGuide& created) {
         !ReadObjectField(originalLabel, kTextLabelTertiaryColorOffset,
                          tertiaryColor) ||
         !fontConfig) {
-        return reject("source label appearance contract unavailable");
+        return false;
     }
     if (!api.guiTextLabelVtable) {
-        return reject("GuiTextLabel vtable unavailable");
+        return false;
     }
 
     void* const container = api.allocate(kGuiComponentObjectBytes);
-    if (!container) return reject("container allocation failed");
+    if (!container) return false;
     api.guiComponentConstructor(container);
     auto* const containerBytes = static_cast<std::byte*>(container);
     std::memcpy(containerBytes + kGuiProductTransformOffset,
@@ -315,7 +452,7 @@ bool Create(void* camera, const NativeApi& api, CreatedGuide& created) {
     float containerY{};
     if (!ReadObjectField(container, kGuiProductPositionYOffset, containerY)) {
         DestroyUnattachedGuiProduct(container);
-        return reject("container transform unavailable");
+        return false;
     }
     const float rowAdvance =
         NativeGuideRowAdvance(layoutNode, takeLayoutNode, originalLabel);
@@ -330,7 +467,7 @@ bool Create(void* camera, const NativeApi& api, CreatedGuide& created) {
     void* const newLabel = api.allocate(kTextLabelObjectBytes);
     if (!newLabel) {
         DestroyUnattachedGuiProduct(container);
-        return reject("label allocation failed");
+        return false;
     }
     api.textLabelBaseConstructor(newLabel);
     std::memcpy(newLabel, &api.guiTextLabelVtable,
@@ -381,8 +518,9 @@ bool Create(void* camera, const NativeApi& api, CreatedGuide& created) {
 
     float containerX{};
     ReadObjectField(container, kGuiProductPositionXOffset, containerX);
+    const float fallbackRowStepX = rowStepX + kAuthoredOffsetX;
     (void)AlignLeftOrigin(
-        container, containerX, originalLabel, newLabel, rowStepX);
+        container, containerX, originalLabel, newLabel, fallbackRowStepX);
     auto* const dirtyFlags = reinterpret_cast<std::uint32_t*>(
         newBytes + kGuiProductDirtyFlagsOffset);
     *dirtyFlags |= 4u;
@@ -390,11 +528,11 @@ bool Create(void* camera, const NativeApi& api, CreatedGuide& created) {
     if (!AttachOwnedChild(container, newLabel)) {
         DestroyUnattachedGuiProduct(newLabel);
         DestroyUnattachedGuiProduct(container);
-        return reject("container rejected label child");
+        return false;
     }
     if (!AttachOwnedChild(layoutParent, container)) {
         DestroyUnattachedGuiProduct(container);
-        return reject("authored guide parent rejected container");
+        return false;
     }
 
     created.label = newLabel;
@@ -402,7 +540,7 @@ bool Create(void* camera, const NativeApi& api, CreatedGuide& created) {
     created.alignmentContainer = container;
     created.alignmentReferenceLabel = originalLabel;
     created.alignmentBaseX = containerX;
-    created.alignmentRowStepX = rowStepX;
+    created.alignmentRowStepX = fallbackRowStepX;
     return true;
 }
 

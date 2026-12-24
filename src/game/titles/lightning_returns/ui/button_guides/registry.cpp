@@ -1,7 +1,6 @@
 #include "game/titles/lightning_returns/ui/button_guides/registry.h"
 #include "game/titles/lightning_returns/ui/button_guides/snapshot_hud_guide.h"
 
-#include "diagnostics/log.h"
 #include "diagnostics/hook_profiler.h"
 #include "game/core/image_view.h"
 #include "patch/detour32.h"
@@ -31,6 +30,7 @@ constexpr std::uint32_t kTextLabelWrapperRva = 0x004849C0u;
 constexpr std::uint32_t kButtonGlyphMeasureRva = 0x004B4B60u;
 constexpr std::uint32_t kSnsCameraModeConstructorRva = 0x000486C0u;
 constexpr std::uint32_t kLayoutNodeFindRva = 0x003BEC60u;
+constexpr std::uint32_t kLayoutCreateRva = 0x0044FF40u;
 constexpr std::uint32_t kGameAllocateRva = 0x00392DB0u;
 constexpr std::uint32_t kTextLabelBaseConstructorRva = 0x00484440u;
 constexpr std::uint32_t kTextLabelTailConstructorRva = 0x003BAEC0u;
@@ -80,6 +80,9 @@ constexpr std::array<std::uint8_t, 5> kSnsCameraModeConstructorPrefix{
 constexpr std::array<std::uint8_t, 8> kLayoutNodeFindPrefix{
     0x55, 0x8B, 0xEC, 0x8B, 0x45, 0x08, 0x85, 0xC0,
 };
+constexpr std::array<std::uint8_t, 9> kLayoutCreatePrefix{
+    0x55, 0x8B, 0xEC, 0x8B, 0x45, 0x08, 0x50, 0x6A, 0xFF,
+};
 constexpr std::array<std::uint8_t, 5> kGameAllocatePrefix{
     0x55, 0x8B, 0xEC, 0x5D, 0xE9,
 };
@@ -110,6 +113,7 @@ using TextLabelWrapperFn = void (__thiscall*)(void*, const void*);
 using ButtonGlyphMeasureFn = int (__cdecl*)(std::int16_t);
 using SnsCameraModeConstructorFn = int (__thiscall*)(void*, int, int);
 using LayoutNodeFindFn = void* (__cdecl*)(void*, int);
+using LayoutCreateFn = void* (__thiscall*)(void*, int);
 using GameAllocateFn = void* (__cdecl*)(std::size_t);
 using TextLabelBaseConstructorFn = void* (__thiscall*)(void*);
 using TextLabelTailConstructorFn = void (__thiscall*)(void*);
@@ -158,6 +162,7 @@ TextLabelWrapperFn g_textLabelWrapper{};
 ButtonGlyphMeasureFn g_originalButtonGlyphMeasure{};
 SnsCameraModeConstructorFn g_originalSnsCameraModeConstructor{};
 LayoutNodeFindFn g_layoutNodeFind{};
+LayoutCreateFn g_layoutCreate{};
 GameAllocateFn g_gameAllocate{};
 TextLabelBaseConstructorFn g_textLabelBaseConstructor{};
 TextLabelTailConstructorFn g_textLabelTailConstructor{};
@@ -471,12 +476,12 @@ bool CreateAndRegisterSnapshotHudGuide(void* camera) {
         (g_guides.size() - g_freeGuideCount) < kMaximumCapturedGuides;
     ReleaseSRWLockShared(&g_guideLock);
     if (!hasCaptureSlot) {
-        LogWarning("LR standalone Snapshot HUD guide rejected: persistent-guide registry is full");
         return false;
     }
 
     const snapshot_hud_guide::NativeApi api{
         g_layoutNodeFind,
+        g_layoutCreate,
         g_gameAllocate,
         g_textLabelBaseConstructor,
         g_textLabelTailConstructor,
@@ -495,7 +500,6 @@ bool CreateAndRegisterSnapshotHudGuide(void* camera) {
     CapturedGuide* const reserved = ReserveGuideLocked(created.label);
     if (!reserved) {
         ReleaseSRWLockExclusive(&g_guideLock);
-        LogWarning("LR standalone Snapshot HUD guide rejected: persistent-guide registry is full");
         return false;
     }
     reserved->vtable = created.vtable;
@@ -594,6 +598,8 @@ void InstallSnapshotHudGuidesBestEffort(
         image, kSnsCameraModeConstructorRva, kSnsCameraModeConstructorPrefix);
     std::byte* const layoutNodeFind = MatchPrefix(
         image, kLayoutNodeFindRva, kLayoutNodeFindPrefix);
+    std::byte* const layoutCreate = MatchPrefix(
+        image, kLayoutCreateRva, kLayoutCreatePrefix);
     std::byte* const gameAllocate = MatchPrefix(
         image, kGameAllocateRva, kGameAllocatePrefix);
     std::byte* const textLabelBaseConstructor = MatchPrefix(
@@ -620,12 +626,12 @@ void InstallSnapshotHudGuidesBestEffort(
             break;
         }
     }
+    const bool hasManualFallback = gameAllocate && textLabelBaseConstructor &&
+        textLabelTailConstructor && textLabelInitialize &&
+        textLabelGeometry && guiComponentConstructor;
     if (!callSitesMatch || !snsCameraModeConstructor || !layoutNodeFind ||
-        !gameAllocate || !textLabelBaseConstructor ||
-        !textLabelTailConstructor || !textLabelInitialize ||
-        !textLabelGeometry || !guiComponentConstructor ||
+        (!layoutCreate && !hasManualFallback) ||
         !guiTextLabelVtable || !gameLanguage || !gameWideToText) {
-        LogWarning("LR Snapshot HUD button guide disabled (executable conflict); core dynamic prompts remain active");
         return;
     }
 
@@ -635,11 +641,11 @@ void InstallSnapshotHudGuidesBestEffort(
     std::memcpy(&guiTextLabelDestructor, guiTextLabelVtableAddress,
                 sizeof(guiTextLabelDestructor));
     if (guiTextLabelDestructor != textLabelDestructor) {
-        LogWarning("LR Snapshot HUD button guide disabled (vtable mismatch); core dynamic prompts remain active");
         return;
     }
 
     g_layoutNodeFind = reinterpret_cast<LayoutNodeFindFn>(layoutNodeFind);
+    g_layoutCreate = reinterpret_cast<LayoutCreateFn>(layoutCreate);
     g_gameAllocate = reinterpret_cast<GameAllocateFn>(gameAllocate);
     g_textLabelBaseConstructor =
         reinterpret_cast<TextLabelBaseConstructorFn>(textLabelBaseConstructor);
@@ -679,7 +685,6 @@ void InstallSnapshotHudGuidesBestEffort(
     }
     if (!callsDefined ||
         snapshotPatch->Apply() != patch::ApplyStatus::Applied) {
-        LogWarning("LR Snapshot HUD button guide call-site patch skipped; core dynamic prompts remain active");
         return;
     }
 
@@ -690,7 +695,6 @@ void InstallSnapshotHudGuidesBestEffort(
             std::as_bytes(std::span{kSnsCameraModeConstructorPrefix}),
             reinterpret_cast<void**>(&g_originalSnsCameraModeConstructor))) {
         (void)snapshotPatch->Revert();
-        LogWarning("LR Snapshot HUD button guide constructor hook skipped; core dynamic prompts remain active");
         return;
     }
 
@@ -710,7 +714,6 @@ bool Install(const ImageView& image) {
         image, kButtonGlyphMeasureRva, kButtonGlyphMeasurePrefix);
     if (!textLabelDestructor || !textLabelRebuild || !textLabelWrapper ||
         !buttonGlyphMeasure || !ValidateCallSite(image, kSaveLoadGuideAssignCall)) {
-        LogWarning("LR dynamic prompts disabled: core button-guide executable contract mismatch");
         return false;
     }
 
@@ -722,7 +725,6 @@ bool Install(const ImageView& image) {
             std::as_bytes(std::span{kButtonGlyphMeasurePrefix}),
             reinterpret_cast<void**>(&g_originalButtonGlyphMeasure))) {
         Revert();
-        LogWarning("LR dynamic prompts disabled: button-glyph observer hook failed");
         return false;
     }
 
@@ -732,7 +734,6 @@ bool Install(const ImageView& image) {
             std::as_bytes(std::span{kTextLabelRebuildPrefix}),
             reinterpret_cast<void**>(&g_textLabelRebuild))) {
         Revert();
-        LogWarning("LR dynamic prompts disabled: button-label lifecycle hook failed");
         return false;
     }
 
@@ -742,7 +743,6 @@ bool Install(const ImageView& image) {
             std::as_bytes(std::span{kTextLabelDestructorPrefix}),
             reinterpret_cast<void**>(&g_originalTextLabelDestructor))) {
         Revert();
-        LogWarning("LR dynamic prompts disabled: persistent guide label lifetime hook failed");
         return false;
     }
 
@@ -766,7 +766,6 @@ bool Install(const ImageView& image) {
             *saveLoadReplacement) ||
         saveLoadPatch->Apply() != patch::ApplyStatus::Applied) {
         Revert();
-        LogWarning("LR dynamic prompts disabled: SaveLoad guide call-site hook failed");
         return false;
     }
     g_saveLoadGuidePatch = std::move(saveLoadPatch);
@@ -781,40 +780,35 @@ bool Revert() {
     std::scoped_lock nativeLock(g_nativeGuideMutex);
     if (g_snapshotGuidePatch) {
         if (!g_snapshotGuidePatch->Revert()) {
-            LogError("LR Snapshot guide call-site rollback refused: live bindings retained");
             return false;
         }
         g_snapshotGuidePatch.reset();
     }
     if (g_saveLoadGuidePatch) {
         if (!g_saveLoadGuidePatch->Revert()) {
-            LogError("LR SaveLoad guide call-site rollback refused: live bindings retained");
             return false;
         }
         g_saveLoadGuidePatch.reset();
     }
     if (!g_snsCameraModeConstructorDetour.RevertAndClear(
             g_originalSnsCameraModeConstructor)) {
-        LogError("LR Snapshot guide constructor rollback refused: live bindings retained");
         return false;
     }
     if (!g_textLabelDestructorDetour.RevertAndClear(
             g_originalTextLabelDestructor)) {
-        LogError("LR persistent guide lifetime rollback refused: live bindings retained");
         return false;
     }
     if (!g_textLabelRebuildDetour.RevertAndClear(g_textLabelRebuild)) {
-        LogError("LR button-label lifecycle rollback refused: live binding retained");
         return false;
     }
     if (!g_buttonGlyphMeasureDetour.RevertAndClear(
             g_originalButtonGlyphMeasure)) {
-        LogError("LR button-glyph observer rollback refused: live binding retained");
         return false;
     }
 
     g_textLabelWrapper = nullptr;
     g_layoutNodeFind = nullptr;
+    g_layoutCreate = nullptr;
     g_gameAllocate = nullptr;
     g_textLabelBaseConstructor = nullptr;
     g_textLabelTailConstructor = nullptr;
@@ -851,9 +845,7 @@ std::size_t RebuildMissing(std::uint64_t generation) {
 
     std::scoped_lock nativeLock(g_nativeGuideMutex);
 
-    // Snapshot lightweight metadata + permanent pinned buffer pointers under
-    // lock, then release before invoking rebuild() so re-entrant hooks cannot
-    // deadlock while the native label retains a valid source pointer.
+    // copy entries under lock and unlock before rebuild() so we don't deadlock
     struct ReplayGuide {
         void* label{};
         void* vtable{};

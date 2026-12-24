@@ -2,23 +2,19 @@
 
 #include <d3d9.h>
 
-#include <cstdint>
-#include <vector>
+#include <stddef.h>
 
 namespace novafix::game::lr_snapshot::capture {
 
 struct CapturedImage {
-    UINT width{};
-    UINT height{};
-    std::vector<std::uint8_t> pixels;
-
-    bool Empty() const noexcept {
-        return !width || !height || pixels.empty();
-    }
+    UINT width;
+    UINT height;
+    BYTE* pixels;
+    size_t sizeBytes;
 };
 
-bool CaptureNativePixels(void* listener, CapturedImage& out);
+void FreeImage(CapturedImage& image);
 bool CaptureBackBufferPixels(IDirect3DDevice9* device, CapturedImage& out);
-void SaveAsync(CapturedImage image, bool highResolution);
+void SaveAsync(CapturedImage& image);
 
 } // namespace novafix::game::lr_snapshot::capture

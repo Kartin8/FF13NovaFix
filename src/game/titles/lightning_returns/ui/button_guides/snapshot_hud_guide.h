@@ -9,6 +9,7 @@ namespace novafix::game::lr_prompt_guides::snapshot_hud_guide {
 constexpr std::size_t kMaximumSourceBytes = 256u;
 
 using LayoutNodeFindFn = void* (__cdecl*)(void*, int);
+using LayoutCreateFn = void* (__thiscall*)(void*, int);
 using GameAllocateFn = void* (__cdecl*)(std::size_t);
 using TextLabelBaseConstructorFn = void* (__thiscall*)(void*);
 using TextLabelTailConstructorFn = void (__thiscall*)(void*);
@@ -22,6 +23,7 @@ using GameWideToTextFn = int (__cdecl*)(char*, const wchar_t*, short);
 
 struct NativeApi {
     LayoutNodeFindFn layoutNodeFind{};
+    LayoutCreateFn layoutCreate{};
     GameAllocateFn allocate{};
     TextLabelBaseConstructorFn textLabelBaseConstructor{};
     TextLabelTailConstructorFn textLabelTailConstructor{};
