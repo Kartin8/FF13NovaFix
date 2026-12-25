@@ -1,7 +1,7 @@
 #pragma once
 
-#include <cstddef>
-#include <cstdint>
+#include <stddef.h>
+#include <stdint.h>
 
 namespace novafix::game {
 class ImageView;
@@ -11,7 +11,7 @@ namespace novafix::game::lr_prompt_guides {
 
 bool Install(const ImageView& image);
 bool Revert();
-void BeginRefresh(std::uint64_t generation);
-std::size_t RebuildMissing(std::uint64_t generation);
+void BeginRefresh(uint32_t generation);
+size_t RebuildMissing(uint32_t generation);
 
 } // namespace novafix::game::lr_prompt_guides

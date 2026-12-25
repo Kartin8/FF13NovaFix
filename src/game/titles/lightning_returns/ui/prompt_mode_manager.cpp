@@ -1,8 +1,7 @@
 #include "game/titles/lightning_returns/ui/prompt_mode_manager.h"
 
-#include "patch/iat_hook.h"
-#include "diagnostics/hook_profiler.h"
 #include "compat/addons/native_notifications.h"
+#include "diagnostics/hook_profiler.h"
 #include "game/core/game_profile.h"
 #include "game/core/image_view.h"
 #include "game/titles/lightning_returns/ui/button_guides/registry.h"
@@ -10,123 +9,131 @@
 #include "input/activity.h"
 #include "overlay/overlay.h"
 #include "patch/detour32.h"
+#include "patch/iat_hook.h"
 #include "settings/input_settings.h"
 
 #include <windows.h>
 #include <xinput.h>
 
-#include <array>
-#include <atomic>
-#include <cstdlib>
-#include <cstddef>
-#include <cstdint>
-#include <cstring>
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
 
 namespace novafix::game::lr_prompts {
 namespace {
 
-constexpr std::uint32_t kPromptRefreshRva = 0x00086AD0u;
-constexpr std::uint32_t kPlatformQueryRva = 0x005243A0u;
-constexpr std::uint32_t kNativeConfirmLayoutRva = 0x020D9519u;
-constexpr std::uint32_t kPlatformStateGlobalRva = 0x04CF69B0u;
+constexpr uint32_t kPromptRefreshRva = 0x00086AD0u;
+constexpr uint32_t kPlatformQueryRva = 0x005243A0u;
+constexpr uint32_t kNativeConfirmLayoutRva = 0x020D9519u;
+constexpr uint32_t kPlatformStateGlobalRva = 0x04CF69B0u;
 constexpr int kPcPromptCapability = 26;
 constexpr WORD kXInputGetStateOrdinal = 2;
-constexpr std::size_t kRefreshInitializedOffset = 0x68u;
 
-constexpr std::array<std::byte, 9> kPromptRefreshPrefixTemplate{
-    std::byte{0x80}, std::byte{0x79}, std::byte{0x68}, std::byte{0x00},
-    std::byte{0xA0}, std::byte{0x00}, std::byte{0x00}, std::byte{0x00},
-    std::byte{0x00},
+constexpr BYTE kPromptRefreshPrefixTemplate[9] = {
+    0x80, 0x79, 0x68, 0x00, 0xA0, 0x00, 0x00, 0x00, 0x00,
 };
-constexpr std::array<std::byte, 12> kPlatformQueryPrefixTemplate{
-    std::byte{0x55}, std::byte{0x8B}, std::byte{0xEC}, std::byte{0x8B},
-    std::byte{0x45}, std::byte{0x08}, std::byte{0x8B}, std::byte{0x0D},
-    std::byte{0x00}, std::byte{0x00}, std::byte{0x00}, std::byte{0x00},
+constexpr BYTE kPlatformQueryPrefixTemplate[12] = {
+    0x55, 0x8B, 0xEC, 0x8B, 0x45, 0x08, 0x8B, 0x0D, 0x00, 0x00, 0x00, 0x00,
 };
+
+struct PromptRefreshState {
+    BYTE pad_00[0x68];
+    BYTE initialized;   // +0x68 (104)
+    BYTE confirmLayout; // +0x69 (105)
+};
+static_assert(offsetof(PromptRefreshState, initialized) == 0x68u);
+static_assert(offsetof(PromptRefreshState, confirmLayout) == 0x69u);
 
 using NativeMode = input::NativePromptMode;
-using PromptRefreshFn = char (__thiscall*)(void*);
+using PromptRefreshFn = char (__thiscall*)(PromptRefreshState*);
 using PlatformQueryFn = int (__cdecl*)(int);
 using XInputGetStateFn = DWORD (WINAPI*)(DWORD, XINPUT_STATE*);
 
 struct XInputSample {
-    XINPUT_STATE state{};
-    bool initialized{};
+    XINPUT_STATE state;
+    bool initialized;
 };
 
 INIT_ONCE g_initializeOnce = INIT_ONCE_STATIC_INIT;
 patch::Detour32 g_promptRefreshDetour;
 patch::Detour32 g_platformQueryDetour;
-PromptRefreshFn g_originalPromptRefresh{};
-PlatformQueryFn g_originalPlatformQuery{};
-XInputGetStateFn g_originalXInputGetState{};
-const std::byte* g_nativeConfirmLayout{};
-std::atomic_bool g_overrideActive{false};
-std::atomic<NativeMode> g_selectedMode{NativeMode::Unknown};
-std::uint64_t g_refreshGeneration{};
-std::uint64_t g_pendingGuideRefreshGeneration{};
+PromptRefreshFn g_originalPromptRefresh = nullptr;
+PlatformQueryFn g_originalPlatformQuery = nullptr;
+XInputGetStateFn g_originalXInputGetState = nullptr;
+const BYTE* g_nativeConfirmLayout = nullptr;
+
+volatile LONG g_overrideActive = 0;
+volatile LONG g_selectedMode = static_cast<LONG>(NativeMode::Unknown);
+uint32_t g_refreshGeneration = 0u;
+uint32_t g_pendingGuideRefreshGeneration = 0u;
 SRWLOCK g_xinputLock = SRWLOCK_INIT;
-std::array<XInputSample, XUSER_MAX_COUNT> g_xinputSamples{};
+XInputSample g_xinputSamples[XUSER_MAX_COUNT] = {};
+
+int AbsInt(int v) {
+    return v < 0 ? -v : v;
+}
+
+bool StickMoved(SHORT now, SHORT before, int deadzone) {
+    constexpr int kStickStep = 1024;
+    return AbsInt(static_cast<int>(now) - static_cast<int>(before)) >=
+               kStickStep &&
+           (AbsInt(static_cast<int>(now)) > deadzone ||
+            AbsInt(static_cast<int>(before)) > deadzone);
+}
+
+bool TriggerMoved(BYTE now, BYTE before) {
+    constexpr int kTriggerStep = 4;
+    return AbsInt(static_cast<int>(now) - static_cast<int>(before)) >=
+               kTriggerStep &&
+           (now > XINPUT_GAMEPAD_TRIGGER_THRESHOLD ||
+            before > XINPUT_GAMEPAD_TRIGGER_THRESHOLD);
+}
+
+bool HasXInputActivity(const XINPUT_GAMEPAD& current,
+                       const XINPUT_GAMEPAD& previous) {
+    if ((current.wButtons & ~previous.wButtons) != 0u) return true;
+
+    if (StickMoved(current.sThumbLX, previous.sThumbLX,
+                   XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE) ||
+        StickMoved(current.sThumbLY, previous.sThumbLY,
+                   XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE) ||
+        StickMoved(current.sThumbRX, previous.sThumbRX,
+                   XINPUT_GAMEPAD_RIGHT_THUMB_DEADZONE) ||
+        StickMoved(current.sThumbRY, previous.sThumbRY,
+                   XINPUT_GAMEPAD_RIGHT_THUMB_DEADZONE)) {
+        return true;
+    }
+
+    return TriggerMoved(current.bLeftTrigger, previous.bLeftTrigger) ||
+           TriggerMoved(current.bRightTrigger, previous.bRightTrigger);
+}
 
 int __cdecl PlatformQueryHook(int capability) {
-    thread_local std::uint32_t totalSampleCounter{};
+    thread_local uint32_t totalSampleCounter = 0u;
     hook_profiler::Scope totalTiming(
         hook_profiler::Point::LrPlatformQueryOwn,
         (totalSampleCounter++ & 63u) == 0u, 64u);
     if (capability == kPcPromptCapability &&
-        g_overrideActive.load(std::memory_order_acquire)) {
-        return g_selectedMode.load(std::memory_order_acquire) ==
+        InterlockedCompareExchange(&g_overrideActive, 0, 0) != 0) {
+        return static_cast<NativeMode>(
+                   InterlockedCompareExchange(&g_selectedMode, 0, 0)) ==
                        NativeMode::Keyboard
                    ? 1
                    : 0;
     }
 
-    PlatformQueryFn original = g_originalPlatformQuery;
+    const PlatformQueryFn original = g_originalPlatformQuery;
     if (!original) return 0;
-    thread_local std::uint32_t originalSampleCounter{};
+    thread_local uint32_t originalSampleCounter = 0u;
     hook_profiler::Scope originalTiming(
         hook_profiler::Point::LrPlatformQueryOriginal,
         (originalSampleCounter++ & 63u) == 0u, 64u);
     return original(capability);
 }
 
-bool HasXInputActivity(const XINPUT_GAMEPAD& current,
-                       const XINPUT_GAMEPAD& previous) {
-    if ((current.wButtons & ~previous.wButtons) != 0) return true;
-
-    constexpr int kStickStep = 1024;
-    const auto stickMoved = [](SHORT now, SHORT before, SHORT deadzone) {
-        return std::abs(static_cast<int>(now) - static_cast<int>(before)) >=
-                   kStickStep &&
-               (std::abs(static_cast<int>(now)) > deadzone ||
-                std::abs(static_cast<int>(before)) > deadzone);
-    };
-    if (stickMoved(current.sThumbLX, previous.sThumbLX,
-                   XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE) ||
-        stickMoved(current.sThumbLY, previous.sThumbLY,
-                   XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE) ||
-        stickMoved(current.sThumbRX, previous.sThumbRX,
-                   XINPUT_GAMEPAD_RIGHT_THUMB_DEADZONE) ||
-        stickMoved(current.sThumbRY, previous.sThumbRY,
-                   XINPUT_GAMEPAD_RIGHT_THUMB_DEADZONE)) {
-        return true;
-    }
-
-    constexpr int kTriggerStep = 4;
-    const auto triggerMoved = [](BYTE now, BYTE before) {
-        return std::abs(static_cast<int>(now) - static_cast<int>(before)) >=
-                   kTriggerStep &&
-               (now > XINPUT_GAMEPAD_TRIGGER_THRESHOLD ||
-                before > XINPUT_GAMEPAD_TRIGGER_THRESHOLD);
-    };
-    return triggerMoved(current.bLeftTrigger, previous.bLeftTrigger) ||
-           triggerMoved(current.bRightTrigger, previous.bRightTrigger);
-}
-
 DWORD WINAPI XInputGetStateHook(DWORD userIndex, XINPUT_STATE* state) {
-    hook_profiler::Scope totalTiming(
-        hook_profiler::Point::LrXInputOwn);
-    XInputGetStateFn original = g_originalXInputGetState;
+    hook_profiler::Scope totalTiming(hook_profiler::Point::LrXInputOwn);
+    const XInputGetStateFn original = g_originalXInputGetState;
     if (!original) return ERROR_DEVICE_NOT_CONNECTED;
 
     DWORD result = ERROR_DEVICE_NOT_CONNECTED;
@@ -135,7 +142,7 @@ DWORD WINAPI XInputGetStateHook(DWORD userIndex, XINPUT_STATE* state) {
             hook_profiler::Point::LrXInputOriginal);
         result = original(userIndex, state);
     }
-    if (userIndex >= g_xinputSamples.size()) return result;
+    if (userIndex >= XUSER_MAX_COUNT) return result;
 
     bool active = false;
     bool stateChanged = false;
@@ -158,7 +165,7 @@ DWORD WINAPI XInputGetStateHook(DWORD userIndex, XINPUT_STATE* state) {
     if (stateChanged) {
         lr_text_editor::ObserveControllerState(
             userIndex, result == ERROR_SUCCESS && state,
-            result == ERROR_SUCCESS && state
+            (result == ERROR_SUCCESS && state)
                 ? state->Gamepad.wButtons : 0u);
     }
 
@@ -169,8 +176,8 @@ DWORD WINAPI XInputGetStateHook(DWORD userIndex, XINPUT_STATE* state) {
         compat::native_notifications::BlocksGameplayInput()) {
         state->Gamepad = {};
     } else if (result == ERROR_SUCCESS && state &&
-        (overlay::CapturesControllerInput() ||
-         lr_text_editor::CapturesInput())) {
+               (overlay::CapturesControllerInput() ||
+                lr_text_editor::CapturesInput())) {
         state->Gamepad = {};
     } else if (result == ERROR_SUCCESS && state &&
                compat::native_notifications::BlocksGameplayMovement()) {
@@ -187,46 +194,37 @@ DWORD WINAPI XInputGetStateHook(DWORD userIndex, XINPUT_STATE* state) {
     return result;
 }
 
-void InstallXInputActivityHook() {
-    (void)PatchExecutableImportOrdinal(
-        "XINPUT1_3.dll", kXInputGetStateOrdinal,
-        reinterpret_cast<void*>(&XInputGetStateHook),
-        reinterpret_cast<void**>(&g_originalXInputGetState));
-}
-
-char __fastcall PromptRefreshHook(void* state, void*) {
+char __fastcall PromptRefreshHook(PromptRefreshState* state, void*) {
     hook_profiler::Scope totalTiming(
         hook_profiler::Point::LrPromptRefreshOwn);
-    PromptRefreshFn original = g_originalPromptRefresh;
+    const PromptRefreshFn original = g_originalPromptRefresh;
     if (!original) return 0;
 
-    const settings::PromptMode preference = settings::ActiveInput().promptMode;
-    const input::InputSource activity = input::LatestActivity();
-    const NativeMode desired =
-        input::ResolvePromptMode(preference, activity);
-    const NativeMode previous =
-        g_selectedMode.load(std::memory_order_acquire);
-    const bool switchRequested = desired != NativeMode::Unknown &&
-        desired != previous && state != nullptr;
+    const NativeMode desired = input::ResolvePromptMode(
+        settings::ActiveInput().promptMode, input::LatestActivity());
+    const auto previous = static_cast<NativeMode>(
+        InterlockedCompareExchange(&g_selectedMode, 0, 0));
+    const bool switchRequested =
+        desired != NativeMode::Unknown && desired != previous &&
+        state != nullptr;
     bool switched = false;
-    std::uint64_t refreshGeneration = 0u;
+    uint32_t refreshGeneration = 0u;
 
-    // Let the native layout consume the atlas change for one frame.
+    // Wait one frame so the native GUI consumes the swapped button atlas first.
     if (g_pendingGuideRefreshGeneration != 0u) {
-        const std::uint64_t pendingGeneration =
-            g_pendingGuideRefreshGeneration;
+        const uint32_t pending = g_pendingGuideRefreshGeneration;
         g_pendingGuideRefreshGeneration = 0u;
         if (!switchRequested) {
-            (void)lr_prompt_guides::RebuildMissing(pendingGeneration);
+            (void)lr_prompt_guides::RebuildMissing(pending);
         }
     }
 
     if (switchRequested) {
-        g_selectedMode.store(desired, std::memory_order_release);
-        g_overrideActive.store(true, std::memory_order_release);
-        *(static_cast<std::byte*>(state) + kRefreshInitializedOffset) =
-            std::byte{0};
-        refreshGeneration = ++g_refreshGeneration;
+        InterlockedExchange(&g_selectedMode, static_cast<LONG>(desired));
+        InterlockedExchange(&g_overrideActive, 1);
+        state->initialized = 0u;
+        if (++g_refreshGeneration == 0u) g_refreshGeneration = 1u;
+        refreshGeneration = g_refreshGeneration;
         lr_prompt_guides::BeginRefresh(refreshGeneration);
         switched = true;
     }
@@ -245,25 +243,23 @@ char __fastcall PromptRefreshHook(void* state, void*) {
     return result;
 }
 
-BOOL CALLBACK Initialize(PINIT_ONCE, PVOID, PVOID*) {
+BOOL CALLBACK InitializeFeature(PINIT_ONCE, PVOID, PVOID*) {
     if (CurrentProfile().title != Title::LightningReturns ||
         !Supports(Capability::DynamicPrompts)) {
         return TRUE;
     }
 
     const auto image = ImageView::FromModule(GetModuleHandleW(nullptr));
-    if (!image) {
-        return TRUE;
-    }
+    if (!image) return TRUE;
 
-    const auto promptRefreshRange = image->At(
-        kPromptRefreshRva, kPromptRefreshPrefixTemplate.size());
-    const auto platformQueryRange = image->At(
-        kPlatformQueryRva, kPlatformQueryPrefixTemplate.size());
-    const auto nativeConfirmLayout = image->Address32(
-        kNativeConfirmLayoutRva, sizeof(std::byte));
-    const auto platformStateGlobal = image->Address32(
-        kPlatformStateGlobalRva, sizeof(void*));
+    const auto promptRefreshRange =
+        image->At(kPromptRefreshRva, sizeof(kPromptRefreshPrefixTemplate));
+    const auto platformQueryRange =
+        image->At(kPlatformQueryRva, sizeof(kPlatformQueryPrefixTemplate));
+    const auto nativeConfirmLayout =
+        image->Address32(kNativeConfirmLayoutRva, sizeof(BYTE));
+    const auto platformStateGlobal =
+        image->Address32(kPlatformStateGlobalRva, sizeof(void*));
     if (!promptRefreshRange || !platformQueryRange ||
         !nativeConfirmLayout || !platformStateGlobal) {
         return TRUE;
@@ -273,26 +269,34 @@ BOOL CALLBACK Initialize(PINIT_ONCE, PVOID, PVOID*) {
         const_cast<std::byte*>(promptRefreshRange->data());
     std::byte* const platformQuery =
         const_cast<std::byte*>(platformQueryRange->data());
-    auto promptRefreshPrefix = kPromptRefreshPrefixTemplate;
-    auto platformQueryPrefix = kPlatformQueryPrefixTemplate;
-    std::memcpy(promptRefreshPrefix.data() + 5u, &*nativeConfirmLayout,
-                sizeof(*nativeConfirmLayout));
-    std::memcpy(platformQueryPrefix.data() + 8u, &*platformStateGlobal,
-                sizeof(*platformStateGlobal));
-    if (std::memcmp(promptRefresh, promptRefreshPrefix.data(),
-                    promptRefreshPrefix.size()) != 0 ||
-        std::memcmp(platformQuery, platformQueryPrefix.data(),
-                    platformQueryPrefix.size()) != 0) {
+
+    BYTE promptRefreshPrefix[sizeof(kPromptRefreshPrefixTemplate)];
+    BYTE platformQueryPrefix[sizeof(kPlatformQueryPrefixTemplate)];
+    memcpy(promptRefreshPrefix, kPromptRefreshPrefixTemplate,
+           sizeof(promptRefreshPrefix));
+    memcpy(platformQueryPrefix, kPlatformQueryPrefixTemplate,
+           sizeof(platformQueryPrefix));
+    memcpy(promptRefreshPrefix + 5u, &*nativeConfirmLayout,
+           sizeof(*nativeConfirmLayout));
+    memcpy(platformQueryPrefix + 8u, &*platformStateGlobal,
+           sizeof(*platformStateGlobal));
+    if (memcmp(promptRefresh, promptRefreshPrefix,
+               sizeof(promptRefreshPrefix)) != 0 ||
+        memcmp(platformQuery, platformQueryPrefix,
+               sizeof(platformQueryPrefix)) != 0) {
         return TRUE;
     }
-    g_nativeConfirmLayout = reinterpret_cast<const std::byte*>(
-        static_cast<std::uintptr_t>(*nativeConfirmLayout));
+
+    g_nativeConfirmLayout = reinterpret_cast<const BYTE*>(
+        static_cast<uintptr_t>(*nativeConfirmLayout));
 
     if (!lr_prompt_guides::Install(*image)) return TRUE;
 
     if (!g_platformQueryDetour.Install(
             "lr-prompt-platform-selector", platformQuery,
-            reinterpret_cast<void*>(&PlatformQueryHook), platformQueryPrefix,
+            reinterpret_cast<void*>(&PlatformQueryHook),
+            {reinterpret_cast<const std::byte*>(platformQueryPrefix),
+             sizeof(platformQueryPrefix)},
             reinterpret_cast<void**>(&g_originalPlatformQuery))) {
         lr_prompt_guides::Revert();
         return TRUE;
@@ -300,7 +304,9 @@ BOOL CALLBACK Initialize(PINIT_ONCE, PVOID, PVOID*) {
 
     if (!g_promptRefreshDetour.Install(
             "lr-prompt-native-refresh", promptRefresh,
-            reinterpret_cast<void*>(&PromptRefreshHook), promptRefreshPrefix,
+            reinterpret_cast<void*>(&PromptRefreshHook),
+            {reinterpret_cast<const std::byte*>(promptRefreshPrefix),
+             sizeof(promptRefreshPrefix)},
             reinterpret_cast<void**>(&g_originalPromptRefresh))) {
         (void)g_platformQueryDetour.RevertAndClear(g_originalPlatformQuery);
         lr_prompt_guides::Revert();
@@ -308,28 +314,31 @@ BOOL CALLBACK Initialize(PINIT_ONCE, PVOID, PVOID*) {
     }
 
     compat::native_notifications::SetDedicatedPumpActive(true);
-    InstallXInputActivityHook();
+    (void)PatchExecutableImportOrdinal(
+        "XINPUT1_3.dll", kXInputGetStateOrdinal,
+        reinterpret_cast<void*>(&XInputGetStateHook),
+        reinterpret_cast<void**>(&g_originalXInputGetState));
     return TRUE;
 }
 
 } // namespace
 
 bool Initialize() {
-    InitOnceExecuteOnce(&g_initializeOnce, &Initialize, nullptr, nullptr);
+    InitOnceExecuteOnce(
+        &g_initializeOnce, &InitializeFeature, nullptr, nullptr);
     return g_promptRefreshDetour.IsInstalled();
 }
 
 input::NativePromptMode CurrentMode() {
-    const NativeMode selected =
-        g_selectedMode.load(std::memory_order_acquire);
+    const auto selected = static_cast<NativeMode>(
+        InterlockedCompareExchange(&g_selectedMode, 0, 0));
     if (selected != NativeMode::Unknown) return selected;
-    const input::InputSource activity = input::LatestActivity();
     return input::ResolvePromptMode(
-        settings::ActiveInput().promptMode, activity);
+        settings::ActiveInput().promptMode, input::LatestActivity());
 }
 
 bool UsesOppositeConfirmLayout() {
-    return g_nativeConfirmLayout && *g_nativeConfirmLayout != std::byte{0};
+    return g_nativeConfirmLayout && *g_nativeConfirmLayout != 0u;
 }
 
 } // namespace novafix::game::lr_prompts
