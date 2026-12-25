@@ -44,14 +44,13 @@ Feature|XIII|XIII-2|LR
 
 Feature|Modified RVAs
 -|-
-[Frame pacing](../src/game/titles/ff13/timing/frame_pacing_runtime.cpp)|patch `0xA8D65F` (5B)
+[Frame pacing](../src/game/titles/ff13/timing/frame_pacing_runtime.cpp)|patch `0xA8D65F` (5B), detour `0xA9B350`
 [Step counter correction](../src/game/titles/ff13/timing/step_counter_correction.cpp)|patch `0x21CB5C` (4B)
 [Pipelined GPU sync](../src/game/titles/ff13/rendering/gpu_sync_opt.cpp)|detour `0xA8D440`, `0xA8D460`
 [SIMD math](../src/game/titles/ff13/rendering/simd_math_opt.cpp)|detour `0x559B0`, `0x55F00`, `0x57750`, `0x310860`, `0x311F40`, `0xB14110`
 [Hardware shadow PCF](../src/game/titles/ff13/rendering/shadows/hw_pcf_kernel.cpp)|detour `0xB4A3C0` (experimental)
 [Audio filter hang](../src/game/titles/ff13/audio/filter_hang_fix.cpp)|detour `0x8FB350`, `0x8F91A0`
 [Task debug ring guard](../src/game/titles/ff13/title_adapter.cpp)|detour `0xC00EC0`
-[Motion blending](../src/game/titles/ff13/animation/motion_blend_correction.cpp)|detour `0xB928D0`, `0xB94040`
 [Titan route](../src/game/titles/ff13/titan_route_correction.cpp)|detour `0x3D6ED0`, `0x3F1470`, `0x3DFB41`, call `0x1CD4C1`
 [Cutscene terminal frames](../src/game/titles/ff13/timing/cutscene_terminal_frame.cpp)|detour `0xBDE310`, `0xBAE200`, `0xBA4AC0`, `0xBA4270`, `0xBAE100`, `0x724290`, `0x720B30`, `0x71EA40`, `0xBDC2A0`, `0x71F970`
 [Prompt mode](../src/game/titles/ff13/ui/prompts/prompt_mode_manager.cpp)|detour `0x41FBE0`, `0xAC3230`, signature match (`+0x0`, `+0x1E0`, `+0x2B0`), write `0x2426BF4`
@@ -105,12 +104,12 @@ Feature|Modified RVAs
 Feature|Modified RVAs
 -|-
 [Field of view](../src/game/titles/lightning_returns/camera/fov.cpp)|detour `0x30A070`, `0x309EF0`
-[Frame pacing](../src/game/titles/lightning_returns/timing/frame_pacing_runtime.cpp)|detour `0x6C33B0` (skipped if already hooked), patch `0x3443B9` (6B), write `0x4D15560`, `0x4D15570` (standalone only)
+[Frame pacing](../src/game/titles/lightning_returns/timing/frame_pacing_runtime.cpp)|detour `0x6C33B0` (skipped if already hooked), `0x619860`, patch `0x3443B9` (6B), write `0x4D15560`, `0x4D15570` (standalone only)
 [Render optimization](../src/game/titles/lightning_returns/rendering/render_opt.cpp)|detour `0x665620`, `0x65FBF0`, `0x65FCB0`
 [SIMD math](../src/game/titles/lightning_returns/rendering/simd_math_opt.cpp)|detour `0x8210`, `0xACB0`, `0xBB0B0`
 [Resource loader opt](../src/game/titles/lightning_returns/resources/loader_opt.cpp)|detour `0x34B240`; call `0x34ADC2`, `0xB3880`, `0xACEFB`, `0x34B70A`, `0x34B8ED`
 [Prompt mode](../src/game/titles/lightning_returns/ui/prompt_mode_manager.cpp)|detour `0x5243A0`, `0x86AD0`, IAT `xinput1_3` ordinal 2
-[Prompt guides](../src/game/titles/lightning_returns/ui/button_guides/registry.cpp)|detour `0x4B4B60`, `0x484920`, `0x3C9C0`, `0x486C0`; call `0x8DD96`, `0x48BE1`, `0x48C9B`
+[Prompt guides](../src/game/titles/lightning_returns/ui/button_guides/registry.cpp)|detour `0x4B4B60`, `0x484920`, `0x3C9C0`, `0x486C0`
 [Add-on notification](../src/game/titles/lightning_returns/ui/addon_notification.cpp)|detour `0x4B6690`, `0x43E560`
 [Schemata naming](../src/game/titles/lightning_returns/naming/schemata_name.cpp)|detour `0x470C00`
 [White Chocobo naming](../src/game/titles/lightning_returns/naming/chocobo_name.cpp)|detour `0x5DA4C0`, `0x5DAD20`, `0x5DB940`

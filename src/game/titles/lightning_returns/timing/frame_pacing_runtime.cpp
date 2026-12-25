@@ -11,6 +11,7 @@
 
 #include <windows.h>
 
+#include <math.h>
 #include <array>
 #include <atomic>
 #include <cstddef>
@@ -22,6 +23,7 @@ namespace novafix::game::lr_frame_pacing {
 namespace {
 
 constexpr uint32_t kFrameDeltaRva = 0x006C33B0u;
+constexpr uint32_t kSetCutReferenceRateRva = 0x00619860u;
 constexpr uint32_t kHidRepeatAddRva = 0x003443B9u;
 constexpr uint32_t kPacerObjectGlobalRva = 0x04D1555Cu;
 constexpr uint32_t kPacerSubThresholdRva = 0x04D15560u;
@@ -34,6 +36,10 @@ constexpr uint32_t kMaxSimDeltaTicks = 40040u;
 constexpr std::array<std::byte, 8> kExpectedFrameDeltaPrefix{
     std::byte{0x55}, std::byte{0x8B}, std::byte{0xEC}, std::byte{0x83},
     std::byte{0xEC}, std::byte{0x08}, std::byte{0xF6}, std::byte{0x05},
+};
+
+constexpr BYTE kSetCutReferenceRatePrefix[8]{
+    0x55, 0x8B, 0xEC, 0xF3, 0x0F, 0x10, 0x45, 0x08,
 };
 
 constexpr std::array<std::byte, 8> kExpectedHidRepeatBytes{
@@ -49,10 +55,13 @@ constexpr std::array<std::byte, 6> kPatchedHidRepeatBytes{
 };
 
 using FrameDeltaFn = uint32_t*(__thiscall*)(BYTE* self, uint32_t* outTicks);
+using SetCutReferenceRateFn = int (__cdecl*)(float rate);
 
 INIT_ONCE g_initOnce = INIT_ONCE_STATIC_INIT;
 patch::Detour32 g_frameDeltaDetour;
 FrameDeltaFn g_origFrameDelta = nullptr;
+patch::Detour32 g_setCutReferenceRateDetour;
+SetCutReferenceRateFn g_origSetCutReferenceRate = nullptr;
 
 uint64_t g_qpcFreq = 0ull;
 const uint32_t* g_pacerInitFlags = nullptr;
@@ -93,6 +102,33 @@ uint32_t* __fastcall FrameDeltaHook(BYTE* self, void*, uint32_t* outTicks) {
     g_prevQpc = curQpc;
     g_hasPrevQpc = true;
     return result;
+}
+
+// ActionScheduler (0xAB76E0) writes dword_2328980 = 300000 / FrameSource->rate.
+// At 59.94/60 Hz that halves the tick step to 5005/5000 and doubles MotionAction
+// SetBlendCurve startTime relative to MotionController's 30 Hz clock.
+int __cdecl SetCutReferenceRateHook(float rate) {
+    if (isfinite(rate) && rate > 50.0f) {
+        rate *= 0.5f;
+    }
+    return g_origSetCutReferenceRate(rate);
+}
+
+void InstallCutReferenceRateFix(const ImageView& image) {
+    const auto slice = image.At(
+        kSetCutReferenceRateRva, sizeof(kSetCutReferenceRatePrefix));
+    if (!slice ||
+        memcmp(slice->data(), kSetCutReferenceRatePrefix,
+               sizeof(kSetCutReferenceRatePrefix)) != 0) {
+        return;
+    }
+    g_setCutReferenceRateDetour.Install(
+        "lr-console-cut-reference-rate",
+        const_cast<std::byte*>(slice->data()),
+        reinterpret_cast<void*>(&SetCutReferenceRateHook),
+        {reinterpret_cast<const std::byte*>(kSetCutReferenceRatePrefix),
+         sizeof(kSetCutReferenceRatePrefix)},
+        reinterpret_cast<void**>(&g_origSetCutReferenceRate));
 }
 
 void InstallHidRepeatFix(const ImageView& image) {
@@ -167,6 +203,7 @@ BOOL CALLBACK InitializeOnce(PINIT_ONCE, PVOID, PVOID*) {
     g_qpcFreq = static_cast<uint64_t>(freq.QuadPart);
 
     InstallHidRepeatFix(*image);
+    InstallCutReferenceRateFix(*image);
 
     const unsigned limit = settings::ActivePerformance().frameRateLimit;
     const auto frameDeltaSlice =
