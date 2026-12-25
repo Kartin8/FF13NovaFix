@@ -50,7 +50,6 @@ enum class Capability : std::uint64_t {
     MemorySafety = 1ull << 14,
     NativeMenuExtensions = 1ull << 15,
     SnapshotPhotoMode = 1ull << 16,
-    MotionBlendCorrection = 1ull << 17,
     TitanRouteCorrection = 1ull << 18,
     HighResolutionHudSampling = 1ull << 19,
     SchemataRename = 1ull << 20,

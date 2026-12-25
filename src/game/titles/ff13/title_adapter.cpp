@@ -8,7 +8,6 @@
 #include "game/shared/timing/facial_animation_timing.h"
 #include "game/shared/timing/map_navigation_timing.h"
 #include "game/titles/ff13/ui/scissor_fix.h"
-#include "game/titles/ff13/animation/motion_blend_correction.h"
 #include "game/titles/ff13/audio/filter_hang_fix.h"
 #include "game/titles/ff13/timing/cutscene_terminal_frame.h"
 #include "game/titles/ff13/timing/frame_pacing_runtime.h"
@@ -107,7 +106,6 @@ constexpr CapabilityMask kCapabilities =
     CapabilityBit(Capability::UiVertexBufferOptimization) |
     CapabilityBit(Capability::ScreenSpaceAlignment) |
     CapabilityBit(Capability::TextureFiltering) |
-    CapabilityBit(Capability::MotionBlendCorrection) |
     CapabilityBit(Capability::TitanRouteCorrection) |
     CapabilityBit(Capability::ArbitraryAspectRatio) |
     CapabilityBit(Capability::AudioFilterHangCorrection) |
@@ -134,7 +132,7 @@ constexpr std::array<BuildDescriptor, 2> kBuilds{{
     },
 }};
 
-constexpr std::array<FeatureDescriptor, 15> kFeatures{{
+constexpr std::array<FeatureDescriptor, 14> kFeatures{{
     {"arbitrary-aspect-ratio", Capability::ArbitraryAspectRatio,
      &ff13_aspect_ratio::Initialize, nullptr, nullptr,
      &ff13_aspect_ratio::IsActive},
@@ -160,8 +158,6 @@ constexpr std::array<FeatureDescriptor, 15> kFeatures{{
      &controller_vibration::NotifyDeviceTopologyChanged},
     {"high-resolution-scissor", Capability::HighResolutionScissor,
      &scissor_fix::Initialize, &scissor_fix::Pump, nullptr},
-    {"ff13-motion-blend", Capability::MotionBlendCorrection,
-     &ff13_motion_blend_correction::Initialize, nullptr, nullptr},
     {"ff13-titan-route", Capability::TitanRouteCorrection,
      &ff13_titan_route_correction::Initialize, nullptr, nullptr},
     {"cutscene-terminal-frame-fix", Capability::FramePacing,

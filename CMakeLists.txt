@@ -91,7 +91,6 @@ set(NOVAFIX_SOURCES
     src/game/titles/ff13/ui/menu/menu_chrome.cpp
     src/game/titles/ff13/ui/menu/menu_layout.cpp
     src/game/titles/ff13/ui/menu/menu_list_clip.cpp
-    src/game/titles/ff13/animation/motion_blend_correction.cpp
     src/game/titles/ff13/audio/filter_hang_fix.cpp
     src/game/titles/ff13/timing/cutscene_terminal_frame.cpp
     src/game/titles/ff13/timing/fast_mutex.cpp
